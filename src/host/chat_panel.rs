@@ -8,6 +8,7 @@ use tokio::time::{Duration, Instant};
 use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
 use crate::chat::page;
+use crate::chat::rules;
 use crate::chat::session::{
     extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
 };
@@ -331,6 +332,7 @@ impl Engine {
                 }
             }
             "send" => self.start_chat_turn(),
+            "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
             "tool_allow" => {
                 if let Some(pending) = self.chat.pending_approval.take() {
@@ -538,15 +540,56 @@ impl Engine {
         self.dispatch_chat_model(seq, cfg);
     }
 
-    fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
-        let (system, max_messages, tools) = if self.chat.agent_mode {
-            (
-                tools::agent_system_prompt(self.workspace_root.as_deref()),
-                60usize,
-                Some(tools::tool_schemas()),
-            )
+    /// Removes the last plain assistant reply and asks the model again with the same history
+    /// (and the attached context of that turn when still available).
+    fn retry_last_turn(&mut self) {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
+            return;
+        }
+        let Some(expanded) = self.chat.session.pop_last_assistant() else {
+            return;
+        };
+        let context = if self.chat.turn_expanded == expanded {
+            std::mem::take(&mut self.chat.turn_context)
         } else {
-            (CHAT_SYSTEM_PROMPT.to_owned(), 20usize, None)
+            Vec::new()
+        };
+        self.chat.pending_apply_target = None;
+        self.chat.turn_expanded = expanded;
+        self.chat.turn_context = context;
+        let cfg = ChatModelConfig::resolve(&self.config);
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        self.chat.stream_seq = seq;
+        self.chat.session.begin_stream();
+        if self.chat.agent_mode {
+            self.chat.agent_turn_active = true;
+            self.chat.agent_steps = 0;
+            self.chat.pending_tool_calls.clear();
+            self.chat.pending_approval = None;
+        } else {
+            self.chat.agent_turn_active = false;
+        }
+        self.render_chat_full();
+        self.dispatch_chat_model(seq, cfg);
+    }
+
+    fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
+        let base_system = if self.chat.agent_mode {
+            tools::agent_system_prompt(self.workspace_root.as_deref())
+        } else {
+            CHAT_SYSTEM_PROMPT.to_owned()
+        };
+        let loaded_rules =
+            rules::load_rules(self.workspace_root.as_deref(), &self.config.rules_file);
+        let system = rules::append_rules(base_system, loaded_rules.as_ref());
+        let (max_messages, tools) = if self.chat.agent_mode {
+            (60usize, Some(tools::tool_schemas()))
+        } else {
+            (20usize, None)
         };
         let messages = self.chat.session.build_model_messages(
             &system,
@@ -663,6 +706,7 @@ impl Engine {
             }
             if tools::needs_approval(&call.name)
                 && !self.chat.agent_always_allow.contains(&call.name)
+                && !self.config.approval_policy.allows(&call.name)
             {
                 let summary = tools::summarize_args(&call.name, &args);
                 self.chat.pending_approval = Some(PendingApproval {

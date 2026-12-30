@@ -123,6 +123,37 @@ impl MultilineMode {
     }
 }
 
+/// Which agent tools may run without an approval card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalPolicy {
+    /// Ask before every write or command (default).
+    #[default]
+    Ask,
+    /// Auto-approve file writes; shell commands still ask.
+    Edits,
+    /// Auto-approve everything, including shell commands.
+    Auto,
+}
+
+impl ApprovalPolicy {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "edits" | "edit" => Self::Edits,
+            "auto" | "all" => Self::Auto,
+            _ => Self::Ask,
+        }
+    }
+
+    /// Whether `tool` skips approval under this policy.
+    pub fn allows(self, tool: &str) -> bool {
+        match self {
+            Self::Ask => false,
+            Self::Edits => matches!(tool, "edit_file" | "create_file"),
+            Self::Auto => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum ConfigIssue {
@@ -146,6 +177,10 @@ pub struct PluginConfig {
     pub config_file: String,
     /// Optional chat model override (used by the chat panel when no `chat` role is configured).
     pub chat_model: String,
+    /// Optional rules file; empty auto-detects AGENTS.md / .winc-complete/rules.md.
+    pub rules_file: String,
+    /// Which agent tools run without an approval card.
+    pub approval_policy: ApprovalPolicy,
 }
 
 impl Default for PluginConfig {
@@ -161,6 +196,8 @@ impl Default for PluginConfig {
             disabled_languages: vec!["markdown".to_owned(), "plaintext".to_owned()],
             config_file: String::new(),
             chat_model: String::new(),
+            rules_file: String::new(),
+            approval_policy: ApprovalPolicy::Ask,
         }
     }
 }
@@ -209,6 +246,12 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("chatModel").and_then(Value::as_str) {
             cfg.chat_model = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("rulesFile").and_then(Value::as_str) {
+            cfg.rules_file = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
+            cfg.approval_policy = ApprovalPolicy::parse(v);
         }
 
         cfg
@@ -403,6 +446,8 @@ mod tests {
             "multiline": "never",
             "debounceMs": 10,
             "disabledLanguages": "Markdown, JSON",
+            "rulesFile": " docs/rules.md ",
+            "approvalPolicy": "edits",
         }));
         assert_eq!(cfg.debounce_ms, 50);
         assert_eq!(cfg.max_tokens(), 512);
@@ -411,6 +456,15 @@ mod tests {
         assert!(cfg.is_language_disabled("json"));
         assert_eq!(cfg.config_issue(false), None);
         assert_eq!(cfg.cross_file_chars(), 8192);
+        assert_eq!(cfg.rules_file, "docs/rules.md");
+        assert_eq!(cfg.approval_policy, ApprovalPolicy::Edits);
+        assert!(cfg.approval_policy.allows("edit_file"));
+        assert!(cfg.approval_policy.allows("create_file"));
+        assert!(!cfg.approval_policy.allows("run_command"));
+        assert!(!ApprovalPolicy::Ask.allows("edit_file"));
+        assert!(ApprovalPolicy::Auto.allows("run_command"));
+        assert_eq!(ApprovalPolicy::parse("ALL"), ApprovalPolicy::Auto);
+        assert_eq!(ApprovalPolicy::parse("unknown"), ApprovalPolicy::Ask);
     }
 
     #[test]

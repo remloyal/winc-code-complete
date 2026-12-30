@@ -488,6 +488,29 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
             UiLocale::Zh => "将当前编辑器选区（无选区时为文件内容）作为上下文",
         },
     )];
+    let can_retry = !session.streaming
+        && session.last_error.is_none()
+        && session
+            .current()
+            .messages
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty());
+    if can_retry {
+        actions.push(button(
+            "retry",
+            match locale {
+                UiLocale::En => "Regenerate",
+                UiLocale::Zh => "重新生成",
+            },
+            false,
+            true,
+            true,
+            match locale {
+                UiLocale::En => "Regenerate the last reply",
+                UiLocale::Zh => "重新生成上一条回复",
+            },
+        ));
+    }
     if session.streaming {
         actions.push(button(
             "stop",
@@ -597,12 +620,14 @@ mod tests {
         assert!(text.contains("\"minLines\":5"));
         assert!(text.contains("\"value\":\"next\""));
         assert!(text.contains("\"id\":\"mode\""));
+        assert!(text.contains("\"id\":\"retry\""));
         assert!(!text.contains("\"id\":\"stop\""));
 
         s.streaming = true;
         let nodes = build_nodes(&s, "m", UiLocale::Zh, false, false, None, &[]);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("\"id\":\"stop\""));
+        assert!(!text.contains("\"id\":\"retry\""));
 
         let hist = build_nodes(&s, "m", UiLocale::En, true, false, None, &[]);
         let hist_text = serde_json::to_string(&hist).unwrap();

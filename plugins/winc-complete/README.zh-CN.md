@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`dev.winc-complete`，v0.4.1）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
+> 开发预览（`dev.winc-complete`，v0.5.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
 
 ## 功能
 
@@ -30,6 +30,8 @@
 - 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。
 - **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。
 - 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
+- 普通助手回复之后会出现 **重新生成** 按钮：移除这条回复，并用相同历史（附加的上下文若仍在则一并复用）重新请求模型；Chat 与 Agent 模式均可用。
+- **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`（其次 `.winc-complete/rules.md`）。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。
 - **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
 - 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
 
@@ -48,6 +50,7 @@
 | `run_command` | **需批准** | 在工作区根目录运行 shell 命令（`winc/run`，超时 1–120 秒） |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（本对话内自动允许该工具，新建/清空/切换对话或切换模式后重置）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
+- **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
 - 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，可点 **保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`）。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
@@ -80,6 +83,8 @@
 | `disabledLanguages` | `markdown,plaintext` | 不自动触发补全的语言 id（逗号分隔） |
 | `configFile` | `""` | 可选的 Continue 风格 JSON 配置（`models` + `roles`）；`autocomplete` 角色覆盖提供方/模型/Base URL/模板 |
 | `chatModel` | `""` | 对话面板使用的模型（覆盖默认模型；`configFile` 中 `chat` 角色优先级更高） |
+| `rulesFile` | `""` | 可选的 Markdown 规则文件，注入 Chat / Agent 系统提示词；留空自动读取 `AGENTS.md`，其次 `.winc-complete/rules.md` |
+| `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
 
 ### 模型配置文件示例
 

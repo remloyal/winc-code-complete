@@ -3,6 +3,7 @@
 
 pub mod llm;
 pub mod page;
+pub mod rules;
 pub mod session;
 pub mod tools;
 

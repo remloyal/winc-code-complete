@@ -6,7 +6,7 @@
   "id": "dev.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -179,6 +179,26 @@
         "type": "string",
         "default": "",
         "placeholder": "deepseek-flash"
+      },
+      {
+        "key": "rulesFile",
+        "title": "%setting.rulesFile.title%",
+        "description": "%setting.rulesFile.description%",
+        "type": "file",
+        "default": ""
+      },
+      {
+        "key": "approvalPolicy",
+        "title": "%setting.approvalPolicy.title%",
+        "description": "%setting.approvalPolicy.description%",
+        "type": "choice",
+        "default": "ask",
+        "options": ["ask", "edits", "auto"],
+        "optionLabels": [
+          "%setting.approvalPolicy.option.ask%",
+          "%setting.approvalPolicy.option.edits%",
+          "%setting.approvalPolicy.option.auto%"
+        ]
       }
     ],
     "keybindings": [

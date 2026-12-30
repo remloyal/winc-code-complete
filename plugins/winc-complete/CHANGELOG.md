@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+### Project rules, approval policy, regenerate
+- **Project rules**: new `rulesFile` setting; when empty, `AGENTS.md` then `.winc-complete/rules.md` in the workspace root is loaded automatically. Rules (trimmed, max 6000 chars) are appended to the Chat and Agent system prompts on every turn.
+- **Approval policy**: new `approvalPolicy` choice setting — `ask` (default, every write/command asks), `edits` (auto-approve `edit_file` / `create_file`; `run_command` still asks), `auto` (auto-approve all tools including commands). The per-conversation **Always allow** button and **Deny** still work on top of it.
+- **Regenerate**: new **Regenerate** / **重新生成** button next to Send after a plain assistant reply; removes that reply and asks the model again with the same history (and attached context when still available), in both Chat and Agent modes.
+- Tests: approval-policy e2e, rules-injection e2e, retry session/page unit tests.
+
 ## 0.4.1
 
 ### Agent & Chat polish

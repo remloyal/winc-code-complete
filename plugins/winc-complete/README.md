@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`dev.winc-complete`, v0.4.1): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
+> Development preview (`dev.winc-complete`, v0.5.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
 
 ## Features
 
@@ -30,6 +30,8 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
 - **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.
 - Replies containing fenced code blocks show an **Apply code** button that replaces the attached selection (or the current editor selection/caret) with the first code block; edits are one undo unit (`Ctrl+Z`).
+- After a plain assistant reply, **Regenerate** removes that reply and asks the model again with the same history (and the attached context of that turn when still available).
+- **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md` (then `.winc-complete/rules.md`) from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars).
 - **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
 - Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
 
@@ -48,6 +50,7 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 | `run_command` | **yes** | Run a shell command in the workspace root (`winc/run`, timeout 1–120 s) |
 
 - Write/command tools pause with an approval card showing a readable preview (old/new lines for edits, content for new files, command + timeout for shell calls); choose **Allow once**, **Always allow** (auto-approve that tool for the rest of the conversation; reset by New/Clear/mode switch), or **Deny**. Denied calls are reported back to the model.
+- **Approval policy** (`approvalPolicy` setting): `ask` asks for every write/command (default); `edits` auto-approves `edit_file` and `create_file` while `run_command` still asks; `auto` auto-approves everything including shell commands. Policy-allowed calls run without an approval card; **Always allow** and **Deny** remain available on cards for calls that still ask.
 - File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
 - Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
@@ -80,6 +83,8 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 | `disabledLanguages` | `markdown,plaintext` | Comma-separated language ids where auto-trigger is skipped |
 | `configFile` | `""` | Optional Continue-style JSON config with `models` + `roles`; the `autocomplete` role overrides provider/model/base URL/template |
 | `chatModel` | `""` | Chat model override for the chat panel (`chat` role in `configFile` takes priority) |
+| `rulesFile` | `""` | Optional Markdown rules file injected into Chat/Agent system prompts; empty auto-detects `AGENTS.md` then `.winc-complete/rules.md` |
+| `approvalPolicy` | `ask` | Agent approvals: `ask` every time, `edits` auto-approve file edits, `auto` auto-approve everything including commands |
 
 ### Model config file example
 

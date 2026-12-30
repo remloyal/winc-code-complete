@@ -278,6 +278,32 @@ impl ChatSession {
         Some((expanded, context))
     }
 
+    /// Removes the last plain assistant reply so it can be regenerated. Returns the expanded
+    /// text of the last user message (used to re-attach context) when a reply was removed.
+    pub fn pop_last_assistant(&mut self) -> Option<String> {
+        if self.streaming {
+            return None;
+        }
+        let msgs = &mut self.current_mut().messages;
+        let can_pop = msgs
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty());
+        if !can_pop {
+            return None;
+        }
+        let expanded = msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())?;
+        msgs.pop();
+        self.current_mut().updated_at = unix_millis();
+        self.last_error = None;
+        self.notice = None;
+        self.save();
+        Some(expanded)
+    }
+
     /// Builds the model message list: system prompt + recent history (skipping leading
     /// orphaned tool results and repairing incomplete tool-call sequences) with `context`
     /// embedded into the newest user message.
@@ -707,6 +733,31 @@ mod tests {
         assert!(!msgs.iter().any(|m| !m.tool_calls.is_empty()));
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(path2);
+    }
+
+    #[test]
+    fn pops_last_assistant_for_retry() {
+        let (path, mut session) = temp_session("retry");
+        session.prepare_user_turn("hello").unwrap();
+        session.finish_stream(Ok("first reply".into()));
+        assert_eq!(session.current().messages.len(), 2);
+        let expanded = session.pop_last_assistant().unwrap();
+        assert_eq!(expanded, "hello");
+        assert_eq!(session.current().messages.len(), 1);
+        // Nothing left to pop when the last message is the user turn.
+        assert!(session.pop_last_assistant().is_none());
+
+        // Tool-call messages are not treated as a plain reply.
+        session.push_assistant_tool_calls(
+            String::new(),
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        assert!(session.pop_last_assistant().is_none());
+        let _ = fs::remove_file(path);
     }
 
     #[test]

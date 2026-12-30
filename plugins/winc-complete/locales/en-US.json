@@ -36,6 +36,13 @@
   "setting.configFile.description": "Optional Continue-style JSON config with a models list and roles; the autocomplete role overrides provider, model, base URL and template.",
   "setting.chatModel.title": "Chat model",
   "setting.chatModel.description": "Model used by the chat panel (overrides provider default; the chat role in configFile takes priority).",
+  "setting.rulesFile.title": "Project rules file",
+  "setting.rulesFile.description": "Optional Markdown rules file injected into Chat and Agent system prompts. Leave empty to auto-detect AGENTS.md or .winc-complete/rules.md in the workspace root.",
+  "setting.approvalPolicy.title": "Approval policy",
+  "setting.approvalPolicy.description": "Which agent tools may run without an approval card (Always allow on a card still applies). Auto-approve everything also runs shell commands without asking.",
+  "setting.approvalPolicy.option.ask": "Ask every time",
+  "setting.approvalPolicy.option.edits": "Auto-approve file edits",
+  "setting.approvalPolicy.option.auto": "Auto-approve everything (incl. commands)",
   "page.chat.title": "Winc Complete Chat",
   "button.chat.title": "Winc Complete Chat",
   "menu.addSelection.title": "Add Selection to Winc Complete Chat"
