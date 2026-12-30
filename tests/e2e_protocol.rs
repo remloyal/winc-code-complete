@@ -1,0 +1,501 @@
+//! End-to-end protocol tests: spawn the plugin binary, play the Winc host over stdio,
+//! and drive a mock FIM HTTP server.
+
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+struct Plugin {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+async fn spawn_plugin() -> Plugin {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn plugin");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    Plugin {
+        child,
+        stdin,
+        stdout,
+    }
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: &Value) {
+    let body = serde_json::to_vec(msg).unwrap();
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    writer.write_all(header.as_bytes()).await.unwrap();
+    writer.write_all(&body).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn read_frame<R: AsyncBufReadExt + AsyncReadExt + Unpin>(reader: &mut R) -> Option<Value> {
+    let mut len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if len.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = Some(v.trim().parse().ok()?);
+            }
+        }
+    }
+    let mut buf = vec![0u8; len?];
+    reader.read_exact(&mut buf).await.ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+impl Plugin {
+    async fn send(&mut self, msg: &Value) {
+        write_frame(&mut self.stdin, msg).await;
+    }
+
+    /// Reads plugin messages, automatically answering plugin→host requests with safe
+    /// defaults, until a notification matches `pred`.
+    async fn wait_notification<F>(&mut self, mut pred: F, requests: &mut Vec<Value>) -> Value
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let result = timeout(Duration::from_secs(15), async {
+            loop {
+                let Some(msg) = read_frame(&mut self.stdout).await else {
+                    panic!("plugin closed stdout before the expected notification");
+                };
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                let method = msg.get("method").and_then(Value::as_str);
+                if has_id {
+                    if let Some(method) = method {
+                        // Request from the plugin to Winc.
+                        requests.push(msg.clone());
+                        let id = msg["id"].clone();
+                        let result = match method {
+                            "winc/getSecret" => json!({ "value": null }),
+                            "winc/lspServers" => json!({ "servers": [] }),
+                            "winc/getEditor" => Value::Null,
+                            _ => Value::Null,
+                        };
+                        write_frame(
+                            &mut self.stdin,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                if method.is_some() && pred(&msg) {
+                    return msg;
+                }
+            }
+        })
+        .await;
+        result.expect("timed out waiting for expected plugin notification")
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+fn initialize_params(settings: Value) -> Value {
+    json!({
+        "protocol": 1,
+        "version": "0.4.0",
+        "capabilities": {
+            "revision": 48,
+            "notifications": ["winc/setGhostText"],
+            "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+        },
+        "plugin": "dev.winc-complete",
+        "locale": "en-US",
+        "settings": settings,
+        "workspace": { "path": "C:\\tmp\\proj" },
+        "folders": [],
+        "window": {},
+        "appearance": {}
+    })
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn read_http_request(socket: &mut TcpStream) -> Option<Value> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    serde_json::from_slice(&body).ok()
+}
+
+#[tokio::test]
+async fn e2e_custom_provider_ghost_text_and_prefix_following() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push(body);
+            let sse = concat!(
+                "data: {\"choices\":[{\"text\":\"    if a <= 1:\\n\"}]}\n\n",
+                "data: {\"choices\":[{\"text\":\"        return a\"}]}\n\n",
+                "data: {\"choices\":[{\"text\":\"\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"prompt_cache_hit_tokens\":10,\"prompt_cache_miss_tokens\":10}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut plugin = spawn_plugin().await;
+    let mut requests = Vec::new();
+
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/initialize",
+            "params": initialize_params(json!({
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "qwen2.5-coder:7b",
+                "template": "qwen-coder",
+                "contextSize": "compact",
+                "multiline": "auto",
+                "debounceMs": 50,
+                "disabledLanguages": "markdown,plaintext",
+                "customApiKey": ""
+            }))
+        }))
+        .await;
+
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "name": "main.py",
+                "path": "C:\\tmp\\proj\\main.py",
+                "language": "python",
+                "readOnly": false,
+                "modified": false,
+                "text": "def fib(a):\n    "
+            }
+        }))
+        .await;
+
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "selections": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 2 }
+            }
+        }))
+        .await;
+
+    // User types "x" at the end of line 2.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentChanged",
+            "params": {
+                "document": 1,
+                "revision": 2,
+                "modified": true,
+                "baseRevision": 1,
+                "changes": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "text": "x" }
+                ]
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 2,
+                "selections": [
+                    { "start": { "line": 2, "column": 6 }, "end": { "line": 2, "column": 6 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 2 }
+            }
+        }))
+        .await;
+
+    // Wait for the final ghost text published for revision 2.
+    let ghost = plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["revision"] == 2
+                    && msg["params"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("return a"))
+            },
+            &mut requests,
+        )
+        .await;
+    assert_eq!(ghost["params"]["document"], 1);
+    assert_eq!(ghost["params"]["position"]["line"], 2);
+    assert_eq!(ghost["params"]["position"]["column"], 6);
+    assert_eq!(ghost["params"]["text"], "    if a <= 1:\n        return a");
+
+    // Verify the compiled Continue template prompt reached the mock server.
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected exactly one FIM request");
+        let body = &bodies[0];
+        assert_eq!(body["model"], "qwen2.5-coder:7b");
+        assert_eq!(body["stream"], true);
+        assert!(
+            body.get("suffix").is_none(),
+            "template mode sends a single prompt"
+        );
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("<|fim_prefix|>def fib(a):\n    x<|fim_suffix|>"),
+            "prompt: {prompt}"
+        );
+        assert!(prompt.contains("<|file_sep|>main.py"), "prompt: {prompt}");
+        assert!(prompt.contains("recent edits"), "prompt: {prompt}");
+        assert!(prompt.ends_with("<|fim_middle|>"), "prompt: {prompt}");
+        let stop = body["stop"].as_array().unwrap();
+        assert!(stop.iter().any(|s| s == "<|fim_middle|>"));
+        assert!(stop.iter().any(|s| s == "\n\n\n"));
+    }
+
+    // User types a space matching the ghost prefix: keep remaining ghost in sync.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentChanged",
+            "params": {
+                "document": 1,
+                "revision": 3,
+                "modified": true,
+                "baseRevision": 2,
+                "changes": [
+                    { "start": { "line": 2, "column": 6 }, "end": { "line": 2, "column": 6 }, "text": " " }
+                ]
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 3,
+                "selections": [
+                    { "start": { "line": 2, "column": 7 }, "end": { "line": 2, "column": 7 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 2 }
+            }
+        }))
+        .await;
+
+    let followed = plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["revision"] == 3
+            },
+            &mut requests,
+        )
+        .await;
+    assert_eq!(followed["params"]["position"]["line"], 2);
+    assert_eq!(followed["params"]["position"]["column"], 7);
+    assert_eq!(
+        followed["params"]["text"],
+        "   if a <= 1:\n        return a"
+    );
+
+    // Accepting the ghost clears internal state without errors.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/ghostTextAccepted",
+            "params": { "document": 1, "position": { "line": 2, "column": 7 } }
+        }))
+        .await;
+
+    // Winc inserts the accepted suggestion as a document change; the plugin must update its
+    // document state but not immediately request another completion.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentChanged",
+            "params": {
+                "document": 1,
+                "revision": 4,
+                "modified": true,
+                "baseRevision": 3,
+                "changes": [
+                    {
+                        "start": { "line": 2, "column": 7 },
+                        "end": { "line": 2, "column": 7 },
+                        "text": "   if a <= 1:\n        return a"
+                    }
+                ]
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 4,
+                "selections": [
+                    { "start": { "line": 3, "column": 17 }, "end": { "line": 3, "column": 17 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 4 }
+            }
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut unexpected = Vec::new();
+    while let Ok(Some(msg)) =
+        timeout(Duration::from_millis(100), read_frame(&mut plugin.stdout)).await
+    {
+        if msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText") {
+            unexpected.push(msg);
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected ghost after accepting: {unexpected:?}"
+    );
+    assert_eq!(
+        bodies.lock().await.len(),
+        1,
+        "plugin must not request a new completion for the accepted insertion"
+    );
+
+    plugin
+        .send(&json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), plugin.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_missing_deepseek_key_shows_no_key_status() {
+    let mut plugin = spawn_plugin().await;
+    let mut requests = Vec::new();
+
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/initialize",
+            "params": initialize_params(json!({ "provider": "deepseek" }))
+        }))
+        .await;
+
+    let status = plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setStatus")
+                    && msg["params"]["text"] == "No Key"
+            },
+            &mut requests,
+        )
+        .await;
+    assert_eq!(status["params"]["text"], "No Key");
+    assert_eq!(status["params"]["id"], "winc-complete");
+
+    assert!(
+        requests.iter().any(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/getSecret")
+                && r["params"]["key"] == "deepseekApiKey"
+        }),
+        "expected a winc/getSecret request for deepseekApiKey, got: {requests:?}"
+    );
+
+    plugin
+        .send(&json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), plugin.child.wait()).await;
+    plugin.shutdown().await;
+}

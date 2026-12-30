@@ -1,0 +1,98 @@
+# Winc Complete
+
+Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://github.com/DEEIX-AI/Winc) (`>= 0.4.0`).
+
+[中文说明](./README.zh-CN.md)
+
+> Development preview (`dev.winc-complete`, v0.3.0): FIM autocomplete + Continue-style Chat panel (P0–P2).
+
+## Features
+
+- Inline ghost-text suggestions via Winc's native `winc/setGhostText` (Tab accepts, Esc dismisses).
+- Providers: **DeepSeek** FIM (`api.deepseek.com/beta`, default `deepseek-flash`), **Codestral** (`api.mistral.ai/v1/fim/completions`, default `codestral-latest`), **Ollama** local (`/api/generate`, default `qwen2.5-coder:7b`), and **Custom** OpenAI-compatible `/completions` endpoints.
+- FIM prompt templates adapted from Continue for custom endpoints: `qwen-coder`, `deepseek`, `codestral`, `starcoder`, `codellama`, `codegemma`, `granite4`, `seed-coder`, `hole-filler` (auto-selected from the model name), with multi-file context injection (Qwen `<|file_sep|>`, Codestral `+++++ path`, StarCoder `<file_sep>`).
+- **Cross-file context**: recently edited ranges, open tabs, workspace-bounded imports (Python / Rust / JS-TS / quoted includes), BM25-ranked snippets and **LSP definitions / hover** from Winc's attached language servers, assembled into a KV-cache-friendly pinned header (per 16-line bucket / 45s TTL). Three context budgets (`compact` / `balanced` / `large`).
+- **Continue-style model config**: point `configFile` at a JSON file with `models` and `roles`; the `autocomplete` role overrides provider, model, base URL, template and a declared secret key name (`deepseekApiKey` / `codestralApiKey` / `customApiKey`). The file is watched and reloaded on change.
+- Completion cache (LRU) for repeated contexts, shown as `local` hits in the status bar tooltip.
+- Debounced triggering (fast triggers are snappier; manual trigger via `Alt+\`), yields Tab to LSP completion popups when a language server is attached, skips reads on sensitive files, and honors `.winc-completeignore` (gitignore syntax).
+- API keys are stored in the system credential store (Winc `secret` settings, read via `winc/getSecret`).
+
+## Setup
+
+1. Load the plugin in Winc: **Settings → Plugins → Add Plugin → Load Development Plugin** and pick `plugins/winc-complete` (the `.winc-bin/` folder must contain the built binary).
+2. Approve the requested permissions (`file`, `edit`, `process` for `.winc-bin/winc-complete`).
+3. Configure **Settings → Plugins → Winc Complete**: choose a provider and enter its API key (DeepSeek / Codestral), or switch to **Ollama (local)**.
+
+## Chat Panel (P2)
+
+- Open with **`Ctrl+Alt+C`**, the **`Winc Complete Chat` button on the tab bar**, or right-click selected code → **Add Selection to Winc Complete Chat**.
+- Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
+- Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
+- **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.
+- Replies containing fenced code blocks show an **Apply code** button that replaces the attached selection (or the current editor selection/caret) with the first code block; edits are one undo unit (`Ctrl+Z`).
+- **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
+- Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
+
+## Shortcuts & Status Bar
+
+| Action | Shortcut | Notes |
+| --- | --- | --- |
+| Accept suggestion | `Tab` | Native Winc ghost-text acceptance |
+| Dismiss suggestion | `Esc` | Also cancels any in-flight request |
+| Trigger completion now | `Alt+\` | Bypasses disabled languages and error cooldown |
+| Pause / resume auto completion | `Alt+Shift+I` | Or click the status bar item |
+| Open chat panel | `Ctrl+Alt+C` | Side panel chat |
+
+The status bar item shows the model short name, or `No Key` / `No URL` / `No Model` / `Paused` / error labels (`Auth Error`, `Rate Limit`, `No Balance`, `API Error`, `Network Error`). Hover shows provider/model, request count, token totals and KV-cache hit ratio. Clicking an error clears its cooldown; otherwise it toggles pause.
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `provider` | `deepseek` | `deepseek`, `codestral`, `ollama`, `custom` |
+| `deepseekApiKey` / `codestralApiKey` / `customApiKey` | *(keychain)* | Stored per provider in the system credential store |
+| `baseUrl` | `""` | Custom endpoint base (e.g. `https://host/v1`) or non-default Ollama host |
+| `model` | `""` | Override the provider's default model (required for `custom`) |
+| `template` | `auto` | FIM template for custom endpoints |
+| `contextSize` | `balanced` | `compact` / `balanced` / `large` prefix, suffix and max-token budgets |
+| `multiline` | `auto` | `auto` / `always` / `never` |
+| `debounceMs` | `250` | Typing pause before requesting a completion (50–3000 ms) |
+| `disabledLanguages` | `markdown,plaintext` | Comma-separated language ids where auto-trigger is skipped |
+| `configFile` | `""` | Optional Continue-style JSON config with `models` + `roles`; the `autocomplete` role overrides provider/model/base URL/template |
+| `chatModel` | `""` | Chat model override for the chat panel (`chat` role in `configFile` takes priority) |
+
+### Model config file example
+
+```json
+{
+  "models": [
+    {
+      "roles": ["autocomplete"],
+      "provider": "custom",
+      "model": "qwen2.5-coder:7b",
+      "baseUrl": "http://localhost:8000/v1",
+      "template": "qwen-coder",
+      "apiKey": "customApiKey"
+    }
+  ]
+}
+```
+
+`apiKey` must name one of the plugin's declared secret settings (`deepseekApiKey`, `codestralApiKey`, `customApiKey`); the value itself still comes from the system credential store.
+
+## Privacy & Permissions
+
+- `file` — read the active document and workspace files for context.
+- `edit` — required by Winc to show inline ghost text (`winc/setGhostText`); the plugin never writes files.
+- `process` — runs the local `.winc-bin/winc-complete` engine over stdio JSON-RPC.
+- Sensitive files (`.env*`, keys/certificates, `id_rsa*`, config/script files named like `secret*`/`credential*`/`password*`, and `.git/`, `node_modules/`, `target/`, `.venv/`, `venv/`) never trigger completions, so their content is never sent to a model provider.
+- Add a `.winc-completeignore` file (gitignore syntax) to the workspace root to keep additional paths out of completions and cross-file context; it is reloaded automatically when saved.
+- When using a remote provider, the code prefix/suffix around the cursor, cross-file snippets, and LSP-resolved definitions are sent to that provider's API. Ollama stays on your machine.
+
+## Debugging
+
+Set `WINC_COMPLETE_LOG=debug` before starting Winc to print diagnostics to stderr.
+
+## License
+
+[MIT](./LICENSE)

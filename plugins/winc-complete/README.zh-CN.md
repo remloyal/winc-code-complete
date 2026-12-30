@@ -1,0 +1,98 @@
+# Winc Complete
+
+模型驱动的 Fill-in-the-Middle（FIM）行内代码补全插件，适用于 [Winc](https://github.com/DEEIX-AI/Winc)（`>= 0.4.0`）。
+
+[English](./README.md)
+
+> 开发预览（`dev.winc-complete`，v0.3.0）：FIM 补全 + Continue 风格对话面板（P0–P2）。
+
+## 功能
+
+- 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。
+- 提供方：**DeepSeek** FIM（`api.deepseek.com/beta`，默认 `deepseek-flash`）、**Codestral**（`api.mistral.ai/v1/fim/completions`，默认 `codestral-latest`）、**Ollama** 本地（`/api/generate`，默认 `qwen2.5-coder:7b`）、**自定义** OpenAI 兼容 `/completions` 端点。
+- 自定义端点支持参考 Continue 的 FIM 模板：`qwen-coder`、`deepseek`、`codestral`、`starcoder`、`codellama`、`codegemma`、`granite4`、`seed-coder`、`hole-filler`（`auto` 按模型名自动匹配），并支持多文件上下文注入（Qwen `<|file_sep|>`、Codestral `+++++ path`、StarCoder `<file_sep>`）。
+- **跨文件上下文**：最近编辑区间、打开标签、工作区内的 imports 解析（Python / Rust / JS-TS / 引号 include）、BM25 检索片段，以及来自 Winc 已挂载语言服务器的 **LSP 定义 / hover**；组装为 KV cache 友好的固定头部（16 行分桶 / 45 秒 TTL）。三档上下文预算（`compact` / `balanced` / `large`）。
+- **Continue 风格模型配置**：`configFile` 指向带 `models` 与 `roles` 的 JSON 文件；`autocomplete` 角色可覆盖提供方、模型、Base URL、模板以及声明的密钥名（`deepseekApiKey` / `codestralApiKey` / `customApiKey`）。文件被监听并在变更时重载。
+- 补全缓存（LRU），状态栏 tooltip 中以 `local` 显示本地命中次数。
+- 防抖触发（快速触发更灵敏，`Alt+\` 手动触发）；文档挂载 LSP 时对 `.`/`:`/`->`/标识符前缀避让，把 Tab 让给 LSP 弹窗；敏感文件不触发补全，并支持 `.winc-completeignore`（gitignore 语法）。
+- API Key 存入系统凭据库（Winc `secret` 设置，经 `winc/getSecret` 读取）。
+
+## 使用
+
+1. 在 Winc 中加载插件：**设置 → 插件 → Add Plugin → Load Development Plugin**，选择 `plugins/winc-complete`（需先让 `.winc-bin/` 里有构建好的二进制）。
+2. 批准权限（`file`、`edit`、运行 `.winc-bin/winc-complete` 的 `process`）。
+3. 在 **设置 → 插件 → Winc Complete** 选择服务提供方并填写 API Key（DeepSeek / Codestral），或选择 **Ollama（本地）**。
+
+## 对话面板（P2）
+
+- 通过 **`Ctrl+Alt+C`**、标签栏的 **`Winc Complete 对话`** 按钮，或右键选中代码 → **添加到 Winc Complete 对话** 打开。
+- `Enter` 发送（`Shift+Enter` 换行），点击 **停止** 中止正在生成的回复（保留已生成部分）。
+- 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。
+- **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。
+- 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
+- **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
+- 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
+
+## 快捷键与状态栏
+
+| 操作 | 快捷键 | 说明 |
+| --- | --- | --- |
+| 接受建议 | `Tab` | Winc 原生 ghost text 接受 |
+| 取消建议 | `Esc` | 同时取消在途请求 |
+| 立即触发补全 | `Alt+\` | 跳过禁用语言与错误冷却 |
+| 暂停 / 恢复自动补全 | `Alt+Shift+I` | 或点击状态栏 |
+| 打开对话面板 | `Ctrl+Alt+C` | 侧面板对话 |
+
+状态栏显示模型短名，或 `No Key` / `No URL` / `No Model` / `Paused` 及错误标签（`Auth Error`、`Rate Limit`、`No Balance`、`API Error`、`Network Error`）。悬停显示提供方/模型、请求数、token 与缓存命中率；出错时点击清除冷却，否则切换暂停。
+
+## 设置
+
+| 设置 | 默认 | 说明 |
+| --- | --- | --- |
+| `provider` | `deepseek` | `deepseek`、`codestral`、`ollama`、`custom` |
+| `deepseekApiKey` / `codestralApiKey` / `customApiKey` | *(凭据库)* | 每个提供方独立密钥，存入系统凭据库 |
+| `baseUrl` | `""` | 自定义端点地址（如 `https://host/v1`）或非默认 Ollama 地址 |
+| `model` | `""` | 覆盖默认模型（`custom` 必填） |
+| `template` | `auto` | 自定义端点使用的 FIM 模板 |
+| `contextSize` | `balanced` | `compact` / `balanced` / `large` 上下文与 token 预算 |
+| `multiline` | `auto` | `auto` / `always` / `never` |
+| `debounceMs` | `250` | 停止输入多久后请求补全（50–3000 毫秒） |
+| `disabledLanguages` | `markdown,plaintext` | 不自动触发补全的语言 id（逗号分隔） |
+| `configFile` | `""` | 可选的 Continue 风格 JSON 配置（`models` + `roles`）；`autocomplete` 角色覆盖提供方/模型/Base URL/模板 |
+| `chatModel` | `""` | 对话面板使用的模型（覆盖默认模型；`configFile` 中 `chat` 角色优先级更高） |
+
+### 模型配置文件示例
+
+```json
+{
+  "models": [
+    {
+      "roles": ["autocomplete"],
+      "provider": "custom",
+      "model": "qwen2.5-coder:7b",
+      "baseUrl": "http://localhost:8000/v1",
+      "template": "qwen-coder",
+      "apiKey": "customApiKey"
+    }
+  ]
+}
+```
+
+`apiKey` 只能填插件声明的密钥设置名（`deepseekApiKey`、`codestralApiKey`、`customApiKey`），真正的值仍来自系统凭据库。
+
+## 隐私与权限
+
+- `file` — 读取当前文档与工作区文件作为上下文。
+- `edit` — Winc 显示行内幽灵文本（`winc/setGhostText`）所需；插件不会写文件。
+- `process` — 通过 stdio JSON-RPC 运行本地 `.winc-bin/winc-complete` 引擎。
+- 敏感文件（`.env*`、密钥/证书、`id_rsa*`、`secret*`/`credential*`/`password*` 等配置或脚本，以及 `.git/`、`node_modules/`、`target/`、`.venv/`、`venv/`）不会触发补全，内容不会发往模型服务。
+- 可在工作区根目录放置 `.winc-completeignore`（gitignore 语法），让额外路径不参与补全与跨文件上下文；保存后自动重载。
+- 使用远程提供方时，光标前后的代码前缀/后缀、跨文件片段以及 LSP 解析出的定义会发送至对应 API；Ollama 完全在本机运行。
+
+## 调试
+
+启动 Winc 前设置 `WINC_COMPLETE_LOG=debug`，诊断日志会输出到 stderr。
+
+## 许可证
+
+[MIT](./LICENSE)

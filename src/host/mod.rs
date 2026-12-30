@@ -1,0 +1,1865 @@
+//! Winc code-plugin protocol host and autocomplete state machine.
+//!
+//! Dispatches `winc/*` notifications and response messages, tracks open documents, the
+//! caret, settings/secrets, schedules debounced FIM requests, and drives ghost text.
+
+pub mod chat_panel;
+pub mod documents;
+pub mod editor;
+pub mod ghost;
+pub mod status;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::autocomplete::cache::CompletionCache;
+use crate::autocomplete::classify::{is_fast_trigger, is_lsp_yield_trigger, TriggerPacing};
+use crate::autocomplete::context::extract_fim_context;
+use crate::autocomplete::crossfile::ContextEngine;
+use crate::autocomplete::generate::{FimClient, FimError, FimRequest, TokenUsage};
+use crate::autocomplete::lsp_context::{
+    file_uri_from_path, find_lsp_query_symbol, format_display_path, parse_lsp_hover_text,
+    parse_lsp_locations, to_lsp_position, LspDefinitionEntry, LspEncoding,
+};
+use crate::autocomplete::postprocess::{
+    advance_position, clean_completion, clean_final_completion, normalize_lf,
+};
+use crate::autocomplete::WorkerEvent;
+use crate::config::{apply_autocomplete_role, ConfigIssue, PluginConfig, Provider};
+use crate::i18n::UiLocale;
+use crate::privacy::SensitiveMatcher;
+use crate::rpc::{Position, RpcSender};
+use crate::{log_debug, log_warn};
+
+use documents::{parse_changes, DocumentStore};
+use editor::{parse_selection_changed, CursorState};
+use ghost::{ActiveGhost, GhostAdvance};
+use status::{ErrorKind, ErrorState, STATUS_ID};
+
+const MIN_GHOST_PROTOCOL_REVISION: u64 = 47;
+const DEFAULT_MAX_GHOST_BYTES: usize = 16 << 10;
+const DEFAULT_MAX_GHOST_LINES: usize = 64;
+/// Maximum age of an unanswered JSON-RPC request before it is dropped from `pending`.
+const PENDING_RPC_TTL: Duration = Duration::from_secs(10);
+/// Cooldown after transient API/network errors before auto-triggers retry.
+const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(15);
+/// Minimum interval between opportunistic `winc/getSecret` re-checks while the key is missing.
+const API_KEY_RECHECK_COOLDOWN: Duration = Duration::from_secs(2);
+/// Background poll interval / tick count so saving a secret in Settings is picked up even
+/// when Winc does not emit `winc/settingsChanged` for secret-only saves.
+const API_KEY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const API_KEY_POLL_MAX_TICKS: u8 = 60;
+
+#[derive(Debug, Clone)]
+struct Capabilities {
+    ghost_supported: bool,
+    max_ghost_bytes: usize,
+    max_ghost_lines: usize,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            ghost_supported: false,
+            max_ghost_bytes: DEFAULT_MAX_GHOST_BYTES,
+            max_ghost_lines: DEFAULT_MAX_GHOST_LINES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingTrigger {
+    document: u64,
+    revision: u64,
+    position: Position,
+    manual: bool,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
+struct PendingRpcEntry {
+    sent_at: Instant,
+    request: PendingRpcRequest,
+}
+
+#[derive(Debug)]
+enum PendingRpcRequest {
+    GetSecret {
+        provider: Provider,
+        notify_if_missing: bool,
+        retry_trigger: Option<PendingTrigger>,
+    },
+    ResyncEditor,
+    LspServers {
+        document: u64,
+    },
+    LspLookup {
+        document: u64,
+        revision: u64,
+        method: String,
+        symbol: String,
+    },
+    /// Request whose reply is not needed (e.g. `winc/watchFiles`).
+    Ignore,
+    ChatGetSecret {
+        seq: u64,
+        cfg: crate::chat::llm::ChatModelConfig,
+        messages: Vec<crate::chat::session::ChatMessage>,
+    },
+    ChatGetEditor {
+        purpose: crate::chat::ChatEditorPurpose,
+    },
+    ChatApplyEdit,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SessionStats {
+    requests: u64,
+    cache_served_local: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_hit_tokens: u64,
+    cache_miss_tokens: u64,
+}
+
+impl SessionStats {
+    fn record(&mut self, usage: &TokenUsage) {
+        self.requests += 1;
+        self.prompt_tokens += usage.prompt_tokens;
+        self.completion_tokens += usage.completion_tokens;
+        self.cache_hit_tokens += usage.cache_hit_tokens;
+        self.cache_miss_tokens += usage.cache_miss_tokens;
+    }
+}
+
+pub struct Engine {
+    rpc: RpcSender,
+    worker_tx: mpsc::UnboundedSender<WorkerEvent>,
+    fim: FimClient,
+
+    capabilities: Capabilities,
+    locale: UiLocale,
+    workspace_root: Option<PathBuf>,
+    docs: DocumentStore,
+    cursor: Option<CursorState>,
+    lsp: HashMap<u64, Option<LspEncoding>>,
+    sensitive: SensitiveMatcher,
+    context: ContextEngine,
+    cache: CompletionCache,
+
+    config: PluginConfig,
+    raw_settings: Value,
+    api_key_setting: Option<String>,
+    api_key: Option<String>,
+    api_key_loaded: bool,
+    api_key_provider: Option<Provider>,
+    api_key_recheck_at: Option<Instant>,
+    missing_key_poll: Option<(Instant, u8)>,
+
+    active_ghost: Option<ActiveGhost>,
+    /// Ghost text accepted by Winc: `(document, position, text)`. Used to avoid immediately
+    /// re-triggering a completion for the insertion of the accepted suggestion itself.
+    just_accepted: Option<(u64, Position, String)>,
+    pending_trigger: Option<PendingTrigger>,
+    awaiting_selection_for: Option<(u64, u64)>,
+    in_flight_seq: u64,
+    in_flight: Option<InFlight>,
+    in_flight_task: Option<JoinHandle<()>>,
+
+    paused: bool,
+    last_error: Option<ErrorState>,
+    stats: SessionStats,
+
+    pending: HashMap<u64, PendingRpcEntry>,
+    next_rpc_id: u64,
+
+    chat: crate::chat::ChatRuntime,
+    chat_client: Option<crate::chat::llm::ChatClient>,
+
+    exit: bool,
+}
+
+impl Engine {
+    pub fn new(
+        rpc: RpcSender,
+        fim: FimClient,
+        worker_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> Self {
+        Self {
+            rpc,
+            worker_tx,
+            fim,
+            capabilities: Capabilities::default(),
+            locale: UiLocale::En,
+            workspace_root: None,
+            docs: DocumentStore::default(),
+            cursor: None,
+            lsp: HashMap::new(),
+            sensitive: SensitiveMatcher::new(),
+            context: ContextEngine::new(),
+            cache: CompletionCache::new(64),
+            config: PluginConfig::default(),
+            raw_settings: Value::Null,
+            api_key_setting: Provider::DeepSeek.api_key_secret_key().map(str::to_owned),
+            api_key: None,
+            api_key_loaded: false,
+            api_key_provider: None,
+            api_key_recheck_at: None,
+            missing_key_poll: None,
+            active_ghost: None,
+            just_accepted: None,
+            pending_trigger: None,
+            awaiting_selection_for: None,
+            in_flight_seq: 0,
+            in_flight: None,
+            in_flight_task: None,
+            paused: false,
+            last_error: None,
+            stats: SessionStats::default(),
+            pending: HashMap::new(),
+            next_rpc_id: 0,
+            chat: crate::chat::ChatRuntime::default(),
+            chat_client: crate::chat::llm::ChatClient::new().ok(),
+            exit: false,
+        }
+    }
+
+    pub fn should_exit(&self) -> bool {
+        self.exit
+    }
+
+    pub fn cancel_in_flight(&mut self) {
+        self.in_flight_seq = self.in_flight_seq.wrapping_add(1);
+        self.in_flight = None;
+        if let Some(handle) = self.in_flight_task.take() {
+            handle.abort();
+        }
+    }
+
+    pub fn next_wake_deadline(&self) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            next = Some(next.map_or(t, |n| n.min(t)));
+        };
+        if let Some(p) = &self.pending_trigger {
+            consider(p.deadline);
+        }
+        if let Some(err) = &self.last_error {
+            if let Some(t) = err.retry_at {
+                consider(t);
+            }
+        }
+        if let Some((t, _)) = self.missing_key_poll {
+            consider(t);
+        }
+        if let Some(t) = self.chat_next_wake_deadline() {
+            consider(t);
+        }
+        next
+    }
+
+    pub fn on_timer_tick(&mut self) {
+        let now = Instant::now();
+        self.sensitive.refresh();
+
+        let retry_due = self
+            .last_error
+            .as_ref()
+            .and_then(|e| e.retry_at)
+            .is_some_and(|t| now >= t);
+        if retry_due {
+            self.last_error = None;
+            self.update_status();
+        }
+
+        if let Some((next, remaining)) = self.missing_key_poll {
+            if now >= next {
+                if !self.has_pending_secret_query() && self.api_key_setting.is_some() {
+                    self.request_api_key(false, None);
+                }
+                if remaining <= 1 {
+                    self.missing_key_poll = None;
+                } else {
+                    self.missing_key_poll = Some((now + API_KEY_POLL_INTERVAL, remaining - 1));
+                }
+            }
+        }
+
+        let trigger_due = self
+            .pending_trigger
+            .as_ref()
+            .is_some_and(|p| p.deadline <= now);
+        if trigger_due {
+            self.fire_pending_trigger();
+        }
+
+        self.evict_stale_pending_rpc();
+        self.chat_on_timer_tick();
+    }
+
+    // ---------------------------------------------------------------------
+    // Message dispatch
+    // ---------------------------------------------------------------------
+
+    pub fn handle_message(&mut self, msg: Value) {
+        if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            let method = method.to_owned();
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            self.handle_notification(&method, &params);
+        } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+            self.handle_response(id, &msg);
+        }
+    }
+
+    pub fn handle_worker_event(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::ChatDelta { seq, text } => {
+                self.chat_worker_event(seq, Some(text), None);
+            }
+            WorkerEvent::ChatDone { seq, result } => {
+                let mapped = result.map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
+                self.chat_worker_event(seq, None, Some(mapped));
+            }
+            WorkerEvent::Partial {
+                seq,
+                document,
+                revision,
+                position,
+                suffix,
+                single_line,
+                raw,
+            } => {
+                if self.in_flight.map(|f| f.seq) != Some(seq) {
+                    return;
+                }
+                if !self.is_cursor_still_at(document, revision, position) {
+                    return;
+                }
+                if let Some(cleaned) = clean_completion(
+                    &raw,
+                    &suffix,
+                    single_line,
+                    self.capabilities.max_ghost_bytes,
+                    self.capabilities.max_ghost_lines,
+                ) {
+                    self.publish_ghost(document, revision, position, cleaned);
+                }
+            }
+            WorkerEvent::Done {
+                seq,
+                document,
+                revision,
+                position,
+                suffix,
+                single_line,
+                cache_key,
+                result,
+            } => {
+                if self.in_flight.map(|f| f.seq) != Some(seq) {
+                    return;
+                }
+                self.in_flight = None;
+                self.in_flight_task = None;
+
+                match result {
+                    Ok(resp) => {
+                        if let Some(ref u) = resp.usage {
+                            self.stats.record(u);
+                            log_debug!(
+                                "usage #{}: prompt={} (hit={} miss={}) out={} ttft={}ms total={}ms",
+                                seq,
+                                u.prompt_tokens,
+                                u.cache_hit_tokens,
+                                u.cache_miss_tokens,
+                                u.completion_tokens,
+                                resp.ttft_ms.unwrap_or(resp.total_ms),
+                                resp.total_ms,
+                            );
+                        } else {
+                            self.stats.requests += 1;
+                        }
+                        self.last_error = None;
+                        self.update_status();
+                        if let Some(cleaned) = clean_final_completion(
+                            &resp.text,
+                            &suffix,
+                            single_line,
+                            self.capabilities.max_ghost_bytes,
+                            self.capabilities.max_ghost_lines,
+                        ) {
+                            log_debug!(
+                                "done #{}: ghost {} bytes ({} lines) in {}ms",
+                                seq,
+                                cleaned.len(),
+                                cleaned.split('\n').count(),
+                                resp.total_ms,
+                            );
+                            self.cache.insert(cache_key, cleaned.clone());
+                            if self.is_cursor_still_at(document, revision, position) {
+                                self.publish_ghost(document, revision, position, cleaned);
+                            }
+                        } else {
+                            log_debug!("done #{}: empty completion", seq);
+                            if self.active_ghost.as_ref().is_some_and(|g| {
+                                g.document == document
+                                    && g.revision == revision
+                                    && g.position == position
+                            }) {
+                                self.clear_ghost(true);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let detail = err.detail();
+                        log_warn!("error #{} ({}): {}", seq, err.short_label(), detail);
+                        let (kind, retry_at, arm_key_watch) = match &err {
+                            FimError::Unauthorized(_) => (ErrorKind::Auth, None, true),
+                            FimError::RateLimited(_) => (
+                                ErrorKind::RateLimit,
+                                Some(Instant::now() + TRANSIENT_ERROR_COOLDOWN),
+                                false,
+                            ),
+                            FimError::HttpStatus(402, _) => (ErrorKind::NoBalance, None, true),
+                            FimError::HttpStatus(401 | 403, _) => (ErrorKind::Auth, None, true),
+                            FimError::HttpStatus(429, _) => (
+                                ErrorKind::RateLimit,
+                                Some(Instant::now() + TRANSIENT_ERROR_COOLDOWN),
+                                false,
+                            ),
+                            FimError::HttpStatus(_, _) => (
+                                ErrorKind::Api,
+                                Some(Instant::now() + TRANSIENT_ERROR_COOLDOWN),
+                                false,
+                            ),
+                            FimError::Network(_) => (
+                                ErrorKind::Network,
+                                Some(Instant::now() + TRANSIENT_ERROR_COOLDOWN),
+                                false,
+                            ),
+                        };
+                        if arm_key_watch {
+                            self.arm_missing_key_poll();
+                        }
+                        self.last_error = Some(ErrorState {
+                            kind,
+                            detail,
+                            retry_at,
+                        });
+                        self.update_status();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Notifications
+    // ---------------------------------------------------------------------
+
+    fn handle_notification(&mut self, method: &str, params: &Value) {
+        if self.chat_handle_notification(method, params) {
+            return;
+        }
+        match method {
+            "winc/initialize" => self.on_initialize(params),
+            "winc/settingsChanged" => self.on_settings_changed(params),
+            "winc/workspaceChanged" | "winc/foldersChanged" => self.on_workspace_changed(params),
+            "winc/secretChanged" | "winc/secretsChanged" => {
+                if self.api_key_setting.is_some() {
+                    self.request_api_key(false, None);
+                }
+            }
+            "winc/filesChanged" => self.on_files_changed(params),
+            "winc/documentOpened" => self.on_document_opened(params),
+            "winc/documentChanged" => self.on_document_changed(params),
+            "winc/documentClosed" => self.on_document_closed(params),
+            "winc/documentSaved" => {}
+            "winc/selectionChanged" => self.on_selection_changed(params),
+            "winc/ghostTextAccepted" => self.on_ghost_accepted(),
+            "winc/ghostTextDismissed" => self.on_ghost_dismissed(params),
+            "winc/action" => self.on_action(params),
+            "winc/statusClicked" => self.on_status_clicked(params),
+            "winc/exit" => {
+                self.exit = true;
+                self.cancel_in_flight();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_initialize(&mut self, params: &Value) {
+        if let Some(tag) = params.get("locale").and_then(Value::as_str) {
+            self.locale = UiLocale::from_tag(tag);
+        }
+        if let Some(settings) = params.get("settings") {
+            self.raw_settings = settings.clone();
+            self.config = PluginConfig::from_settings(settings);
+            self.api_key_setting = apply_autocomplete_role(&mut self.config);
+        }
+        self.workspace_root = extract_workspace_root(params);
+        self.sensitive
+            .set_workspace_root(self.workspace_root.clone());
+        self.context.set_workspace_root(self.workspace_root.clone());
+
+        let caps = params.get("capabilities");
+        let revision = caps
+            .and_then(|c| c.get("revision"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let has_ghost = caps
+            .and_then(|c| c.get("notifications"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("winc/setGhostText")));
+
+        let mut max_ghost_bytes = DEFAULT_MAX_GHOST_BYTES;
+        let mut max_ghost_lines = DEFAULT_MAX_GHOST_LINES;
+        if let Some(limits) = caps.and_then(|c| c.get("limits")) {
+            if let Some(b) = limits.get("ghostBytes").and_then(Value::as_u64) {
+                max_ghost_bytes = (b as usize).clamp(512, DEFAULT_MAX_GHOST_BYTES);
+            }
+            if let Some(l) = limits.get("ghostLines").and_then(Value::as_u64) {
+                max_ghost_lines = (l as usize).clamp(1, DEFAULT_MAX_GHOST_LINES);
+            }
+        }
+
+        self.capabilities = Capabilities {
+            ghost_supported: revision >= MIN_GHOST_PROTOCOL_REVISION || has_ghost,
+            max_ghost_bytes,
+            max_ghost_lines,
+        };
+        log_debug!(
+            "initialized: protocol_rev={} ghost={} provider={} model={} has_root={}",
+            revision,
+            self.capabilities.ghost_supported,
+            self.config.provider.as_str(),
+            self.config.effective_model().unwrap_or("<unset>"),
+            self.workspace_root.is_some(),
+        );
+
+        self.rpc.watch_selection(true);
+        self.watch_config_file();
+        self.request_api_key(false, None);
+        self.update_status();
+
+        if !self.capabilities.ghost_supported {
+            self.rpc.show_notice(self.locale.notice_upgrade());
+        }
+    }
+
+    fn watch_config_file(&mut self) {
+        let path = self.config.config_file.trim().to_owned();
+        if path.is_empty() {
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::Ignore,
+            },
+        );
+        self.rpc.watch_files(id, &[path]);
+    }
+
+    fn on_settings_changed(&mut self, params: &Value) {
+        if let Some(settings) = params.get("settings") {
+            self.raw_settings = settings.clone();
+            let mut new_cfg = PluginConfig::from_settings(settings);
+            let new_key_setting = apply_autocomplete_role(&mut new_cfg);
+            let provider_changed = new_cfg.provider != self.config.provider;
+            let key_changed = new_key_setting != self.api_key_setting || provider_changed;
+            let behavior_changed = provider_changed
+                || new_cfg.effective_model() != self.config.effective_model()
+                || new_cfg.effective_base_url() != self.config.effective_base_url()
+                || new_cfg.template != self.config.template
+                || new_cfg.context_size != self.config.context_size
+                || new_cfg.config_file != self.config.config_file;
+            if behavior_changed {
+                self.cancel_in_flight();
+                self.clear_ghost(true);
+                self.pending_trigger = None;
+                self.stats = SessionStats::default();
+                self.cache.clear();
+                self.context.bump_epoch();
+                self.context.clear_lsp_defs();
+            }
+            if key_changed {
+                self.api_key = None;
+                self.api_key_loaded = false;
+                self.api_key_provider = None;
+                self.api_key_recheck_at = None;
+                self.missing_key_poll = None;
+                self.last_error = None;
+            }
+            let config_file_changed = new_cfg.config_file != self.config.config_file;
+            self.api_key_setting = new_key_setting;
+            self.config = new_cfg;
+            if config_file_changed {
+                self.watch_config_file();
+            }
+        }
+        self.last_error = None;
+        self.request_api_key(false, None);
+        self.update_status();
+        self.chat_on_settings_changed();
+    }
+
+    fn on_files_changed(&mut self, _params: &Value) {
+        self.sensitive.refresh();
+        let mut new_cfg = PluginConfig::from_settings(&self.raw_settings);
+        let new_key_setting = apply_autocomplete_role(&mut new_cfg);
+        let behavior_changed = new_cfg.provider != self.config.provider
+            || new_cfg.effective_model() != self.config.effective_model()
+            || new_cfg.effective_base_url() != self.config.effective_base_url()
+            || new_cfg.template != self.config.template;
+        if !behavior_changed {
+            self.api_key_setting = new_key_setting;
+            self.config = new_cfg;
+            return;
+        }
+        self.cancel_in_flight();
+        self.clear_ghost(true);
+        self.pending_trigger = None;
+        self.cache.clear();
+        self.context.bump_epoch();
+        self.context.clear_lsp_defs();
+        if new_cfg.provider != self.config.provider || new_key_setting != self.api_key_setting {
+            self.api_key = None;
+            self.api_key_loaded = false;
+            self.api_key_provider = None;
+            self.api_key_recheck_at = None;
+            self.missing_key_poll = None;
+            self.last_error = None;
+        }
+        self.api_key_setting = new_key_setting;
+        self.config = new_cfg;
+        self.request_api_key(false, None);
+        self.update_status();
+    }
+
+    fn on_workspace_changed(&mut self, params: &Value) {
+        self.workspace_root = extract_workspace_root(params);
+        self.sensitive
+            .set_workspace_root(self.workspace_root.clone());
+        self.context.set_workspace_root(self.workspace_root.clone());
+        self.lsp.clear();
+        let ids = self.docs.ids();
+        for id in ids {
+            self.request_lsp_servers(id);
+        }
+        self.update_status();
+    }
+
+    fn on_document_opened(&mut self, params: &Value) {
+        if let Some(id) = self.docs.open_from_params(params) {
+            self.sensitive.refresh();
+            self.context.bump_epoch();
+            self.lsp.remove(&id);
+            self.request_lsp_servers(id);
+            if let Some(doc) = self.docs.get(id) {
+                log_debug!(
+                    "document opened: id={} rev={} lang={} chars={}",
+                    doc.id,
+                    doc.revision,
+                    doc.language,
+                    doc.rope.len_chars()
+                );
+            }
+            self.update_status();
+        }
+    }
+
+    fn on_document_closed(&mut self, params: &Value) {
+        let Some(doc_id) = params.get("document").and_then(Value::as_u64) else {
+            return;
+        };
+        self.docs.close(doc_id);
+        self.lsp.remove(&doc_id);
+        self.context.bump_epoch();
+        if self
+            .active_ghost
+            .as_ref()
+            .is_some_and(|g| g.document == doc_id)
+        {
+            self.active_ghost = None;
+        }
+        if self
+            .pending_trigger
+            .as_ref()
+            .is_some_and(|p| p.document == doc_id)
+        {
+            self.pending_trigger = None;
+        }
+        if self.cursor.as_ref().is_some_and(|c| c.document == doc_id) {
+            self.cursor = None;
+            self.cancel_in_flight();
+            self.update_status();
+        }
+    }
+
+    fn on_document_changed(&mut self, params: &Value) {
+        let Some(doc_id) = params.get("document").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(revision) = params.get("revision").and_then(Value::as_u64) else {
+            return;
+        };
+        self.sensitive.refresh();
+
+        let mut single_insert: Option<(Position, String)> = None;
+        let mut inserted_any = false;
+        let mut synced = false;
+
+        if let Some(doc) = self.docs.get_mut(doc_id) {
+            if let Some(full_text) = params.get("text").and_then(Value::as_str) {
+                doc.apply_full_text(revision, full_text);
+                inserted_any = !full_text.is_empty();
+                synced = true;
+            } else if let Some(changes_val) = params.get("changes") {
+                if let Some(changes) = parse_changes(changes_val) {
+                    inserted_any = changes.iter().any(|c| !c.text.is_empty());
+                    if changes.len() == 1
+                        && changes[0].start == changes[0].end
+                        && !changes[0].text.is_empty()
+                    {
+                        single_insert = Some((changes[0].start, changes[0].text.clone()));
+                    }
+                    let base = params.get("baseRevision").and_then(Value::as_u64);
+                    synced = doc.apply_changes(revision, base, &changes);
+                }
+            }
+        }
+
+        if !synced {
+            self.active_ghost = None;
+            self.just_accepted = None;
+            self.cancel_in_flight();
+            self.request_resync_editor();
+            return;
+        }
+
+        let edit_mark = single_insert.as_ref().map(|(pos, _)| *pos);
+        let single_insert_info = single_insert.map(|(insert_pos, inserted)| {
+            let normalized = normalize_lf(&inserted);
+            let new_pos = advance_position(insert_pos, &normalized);
+            let pacing = self.classify_trigger_pacing(doc_id, new_pos, &normalized);
+            (insert_pos, inserted, new_pos, pacing)
+        });
+
+        // If this change is Winc inserting the suggestion the user just accepted, update the
+        // cursor but do not immediately ask for another completion; the next keystroke will.
+        let accepted_insert =
+            single_insert_info
+                .as_ref()
+                .is_some_and(|(insert_pos, inserted, _, _)| {
+                    self.just_accepted.as_ref().is_some_and(|(doc, pos, text)| {
+                        *doc == doc_id
+                            && pos == insert_pos
+                            && normalize_lf(inserted) == text.as_str()
+                    })
+                });
+        self.just_accepted = None;
+        if !accepted_insert {
+            if let Some(pos) = edit_mark {
+                self.context.record_edit(doc_id, pos);
+            }
+        }
+
+        // Keep prefix-eating in lockstep with Winc's native ghost following, except when
+        // yielding to an LSP completion point (where leftover ghost must not steal Tab).
+        if let Some((insert_pos, ref inserted, new_pos, pacing)) = single_insert_info {
+            if pacing == TriggerPacing::SuppressForLsp {
+                if self
+                    .active_ghost
+                    .as_ref()
+                    .is_some_and(|g| g.document == doc_id)
+                {
+                    self.active_ghost = None;
+                    self.rpc.set_ghost_text(doc_id, revision, new_pos, "");
+                }
+            } else if let Some(ghost) = self.active_ghost.clone() {
+                match ghost.follow_single_insert(doc_id, revision, insert_pos, inserted) {
+                    GhostAdvance::MatchedRemaining(next_ghost) => {
+                        let next_pos = next_ghost.position;
+                        let next_text = next_ghost.text.clone();
+                        self.active_ghost = Some(next_ghost);
+                        self.cursor = Some(CursorState {
+                            document: doc_id,
+                            revision,
+                            position: next_pos,
+                            has_selection: false,
+                            multi_cursor: false,
+                        });
+                        self.pending_trigger = None;
+                        self.rpc
+                            .set_ghost_text(doc_id, revision, next_pos, &next_text);
+                        return;
+                    }
+                    GhostAdvance::Completed | GhostAdvance::Mismatch => {
+                        self.active_ghost = None;
+                    }
+                }
+            }
+        } else if self
+            .active_ghost
+            .as_ref()
+            .is_some_and(|g| g.document == doc_id)
+        {
+            self.active_ghost = None;
+        }
+
+        self.cancel_in_flight();
+
+        if let Some((_, _, new_pos, pacing)) = single_insert_info {
+            self.cursor = Some(CursorState {
+                document: doc_id,
+                revision,
+                position: new_pos,
+                has_selection: false,
+                multi_cursor: false,
+            });
+            self.awaiting_selection_for = None;
+            self.maybe_recheck_missing_key();
+            if !accepted_insert {
+                self.schedule_trigger(doc_id, revision, new_pos, false, pacing);
+            }
+        } else if inserted_any {
+            self.pending_trigger = None;
+            self.awaiting_selection_for = Some((doc_id, revision));
+        } else {
+            // Pure deletion: don't immediately re-suggest the code the user just removed.
+            self.pending_trigger = None;
+            self.awaiting_selection_for = None;
+        }
+    }
+
+    fn on_selection_changed(&mut self, params: &Value) {
+        let Some(parsed) = parse_selection_changed(params) else {
+            return;
+        };
+        let Some(new_cursor) = parsed else {
+            self.cursor = None;
+            self.pending_trigger = None;
+            self.awaiting_selection_for = None;
+            self.active_ghost = None;
+            self.cancel_in_flight();
+            self.update_status();
+            return;
+        };
+
+        let doc_switched = self
+            .cursor
+            .as_ref()
+            .is_none_or(|prev| prev.document != new_cursor.document);
+        let same_spot = self.cursor.as_ref().is_some_and(|prev| prev == &new_cursor);
+        self.cursor = Some(new_cursor.clone());
+
+        if doc_switched {
+            self.update_status();
+        }
+        self.maybe_recheck_missing_key();
+
+        if self.awaiting_selection_for == Some((new_cursor.document, new_cursor.revision)) {
+            self.awaiting_selection_for = None;
+            if !new_cursor.has_selection && !new_cursor.multi_cursor {
+                self.schedule_trigger(
+                    new_cursor.document,
+                    new_cursor.revision,
+                    new_cursor.position,
+                    false,
+                    TriggerPacing::Normal,
+                );
+            }
+            return;
+        }
+
+        if let Some(ref mut pending) = self.pending_trigger {
+            if pending.document == new_cursor.document && pending.revision == new_cursor.revision {
+                if new_cursor.has_selection || new_cursor.multi_cursor {
+                    self.pending_trigger = None;
+                } else {
+                    pending.position = new_cursor.position;
+                }
+            }
+        }
+
+        if same_spot {
+            return;
+        }
+
+        if let Some(ref ghost) = self.active_ghost {
+            if ghost.document != new_cursor.document
+                || ghost.revision != new_cursor.revision
+                || ghost.position != new_cursor.position
+                || new_cursor.has_selection
+                || new_cursor.multi_cursor
+            {
+                self.active_ghost = None;
+                self.cancel_in_flight();
+                self.pending_trigger = None;
+            }
+        }
+    }
+
+    fn on_ghost_accepted(&mut self) {
+        let accepted = self.active_ghost.take();
+        self.just_accepted = accepted.map(|g| (g.document, g.position, g.text));
+        self.pending_trigger = None;
+        self.awaiting_selection_for = None;
+        self.cancel_in_flight();
+        self.last_error = None;
+        self.update_status();
+    }
+
+    fn on_ghost_dismissed(&mut self, params: &Value) {
+        let doc_id = params.get("document").and_then(Value::as_u64);
+        if self
+            .active_ghost
+            .as_ref()
+            .is_some_and(|g| doc_id.is_none_or(|id| id == g.document))
+        {
+            self.active_ghost = None;
+        }
+        self.just_accepted = None;
+        let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
+        if reason == "escape" {
+            self.pending_trigger = None;
+            self.cancel_in_flight();
+        }
+    }
+
+    fn on_action(&mut self, params: &Value) {
+        let Some(action) = params.get("action").and_then(Value::as_str) else {
+            return;
+        };
+        match action {
+            "trigger" => {
+                if let Some(c) = self.cursor.clone() {
+                    if !c.has_selection && !c.multi_cursor {
+                        self.last_error = None;
+                        self.schedule_trigger(
+                            c.document,
+                            c.revision,
+                            c.position,
+                            true,
+                            TriggerPacing::Fast,
+                        );
+                    }
+                }
+            }
+            "toggle" => self.toggle_paused(),
+            _ => {}
+        }
+    }
+
+    fn on_status_clicked(&mut self, params: &Value) {
+        let Some(id) = params.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        if id != STATUS_ID {
+            return;
+        }
+        if let Some(err) = &self.last_error {
+            if err.is_active(Instant::now()) {
+                self.last_error = None;
+                self.pending_trigger = None;
+                self.update_status();
+                return;
+            }
+        }
+        self.toggle_paused();
+    }
+
+    fn toggle_paused(&mut self) {
+        self.paused = !self.paused;
+        if !self.is_auto_enabled() {
+            self.pending_trigger = None;
+            self.cancel_in_flight();
+            self.clear_ghost(true);
+        }
+        self.update_status();
+    }
+
+    // ---------------------------------------------------------------------
+    // Responses
+    // ---------------------------------------------------------------------
+
+    fn handle_response(&mut self, id: u64, msg: &Value) {
+        let Some(entry) = self.pending.remove(&id) else {
+            return;
+        };
+        if matches!(
+            &entry.request,
+            PendingRpcRequest::ChatGetSecret { .. }
+                | PendingRpcRequest::ChatGetEditor { .. }
+                | PendingRpcRequest::ChatApplyEdit
+        ) {
+            self.chat_handle_response(entry.request, msg);
+            return;
+        }
+        match entry.request {
+            PendingRpcRequest::GetSecret {
+                provider,
+                notify_if_missing,
+                retry_trigger,
+            } => self.on_api_key_response(provider, msg, notify_if_missing, retry_trigger),
+            PendingRpcRequest::ResyncEditor => {
+                if let Some(result) = msg.get("result").filter(|r| r.is_object()) {
+                    if let Some(doc_id) = self.docs.open_from_params(result) {
+                        log_debug!("resynced document {}", doc_id);
+                        self.update_status();
+                    }
+                }
+            }
+            PendingRpcRequest::LspServers { document } => {
+                let encoding = msg
+                    .get("result")
+                    .and_then(|r| r.get("servers"))
+                    .and_then(Value::as_array)
+                    .and_then(|list| list.first())
+                    .map(|server| {
+                        LspEncoding::from_name(
+                            server
+                                .get("encoding")
+                                .and_then(Value::as_str)
+                                .unwrap_or("utf-16"),
+                        )
+                    });
+                if self.docs.get(document).is_some() {
+                    log_debug!(
+                        "lsp attached for document {}: {}",
+                        document,
+                        encoding.is_some()
+                    );
+                    self.lsp.insert(document, encoding);
+                }
+            }
+            PendingRpcRequest::LspLookup {
+                document,
+                revision,
+                method,
+                symbol,
+            } => self.on_lsp_lookup_response(document, revision, &method, symbol, msg),
+            PendingRpcRequest::Ignore => {}
+            PendingRpcRequest::ChatGetSecret { .. }
+            | PendingRpcRequest::ChatGetEditor { .. }
+            | PendingRpcRequest::ChatApplyEdit => unreachable!("handled above"),
+        }
+    }
+
+    fn on_lsp_lookup_response(
+        &mut self,
+        document: u64,
+        _revision: u64,
+        method: &str,
+        symbol: String,
+        msg: &Value,
+    ) {
+        let Some(result_obj) = msg.get("result") else {
+            return;
+        };
+        let Some(lsp_result) = result_obj.get("result") else {
+            return;
+        };
+        if lsp_result.is_null() {
+            return;
+        }
+        if method == "textDocument/hover" {
+            if let Some(text) = parse_lsp_hover_text(lsp_result) {
+                if let Some(doc) = self.docs.get(document) {
+                    let path = doc.path.clone().unwrap_or_default();
+                    let display_path = doc
+                        .path
+                        .as_deref()
+                        .map(|p| format_display_path(p, self.workspace_root.as_deref()))
+                        .unwrap_or_else(|| doc.name.clone());
+                    self.context.record_lsp_definition(LspDefinitionEntry {
+                        symbol,
+                        path,
+                        display_path,
+                        start_line: 0,
+                        content: text,
+                        hover: true,
+                    });
+                }
+            }
+            return;
+        }
+
+        self.sensitive.refresh();
+        let locations = parse_lsp_locations(lsp_result);
+        let root = self.workspace_root.clone();
+        for location in locations.into_iter().take(2) {
+            let name = location
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if self.sensitive.is_sensitive(Some(&location.path), name) {
+                continue;
+            }
+            let content = if let Some(open) = self
+                .docs
+                .iter()
+                .find(|(_, d)| d.path.as_deref() == Some(location.path.as_path()))
+                .map(|(_, d)| d)
+            {
+                extract_rope_lines(&open.rope, location.start_line, location.end_line)
+            } else {
+                match self.context.read_disk_cached(&location.path) {
+                    Some(text) => extract_text_lines(&text, location.start_line, location.end_line),
+                    None => continue,
+                }
+            };
+            if content.trim().is_empty() {
+                continue;
+            }
+            let display_path = format_display_path(&location.path, root.as_deref());
+            self.context.record_lsp_definition(LspDefinitionEntry {
+                symbol: symbol.clone(),
+                path: location.path,
+                display_path,
+                start_line: location.start_line,
+                content,
+                hover: false,
+            });
+        }
+    }
+
+    fn on_api_key_response(
+        &mut self,
+        provider: Provider,
+        msg: &Value,
+        notify_if_missing: bool,
+        retry_trigger: Option<PendingTrigger>,
+    ) {
+        if provider != self.config.provider {
+            return;
+        }
+        let old_key = self.api_key.clone();
+        let value = msg
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|v| !v.trim().is_empty());
+        self.api_key = value;
+        self.api_key_loaded = true;
+        self.api_key_provider = Some(provider);
+        self.api_key_recheck_at = Some(Instant::now() + API_KEY_RECHECK_COOLDOWN);
+
+        if self.api_key.is_some() && self.api_key != old_key {
+            self.last_error = None;
+            self.missing_key_poll = None;
+            if let Some(t) = retry_trigger {
+                self.resume_trigger(t);
+            }
+        } else if self.api_key.is_none() && notify_if_missing {
+            self.rpc
+                .show_notice(&self.locale.notice_missing_key(provider.display_name()));
+        }
+        self.update_status();
+    }
+
+    // ---------------------------------------------------------------------
+    // Triggers and requests
+    // ---------------------------------------------------------------------
+
+    fn is_auto_enabled(&self) -> bool {
+        !self.paused
+    }
+
+    fn is_auto_backed_off(&self) -> bool {
+        self.last_error
+            .as_ref()
+            .is_some_and(|e| e.is_active(Instant::now()))
+    }
+
+    fn has_attached_lsp(&self, document: u64) -> bool {
+        self.lsp.get(&document).is_some_and(|v| v.is_some())
+    }
+
+    fn lsp_encoding(&self, document: u64) -> LspEncoding {
+        self.lsp.get(&document).and_then(|v| *v).unwrap_or_default()
+    }
+
+    /// Asks Winc's attached language server for definitions / hover of the symbol under
+    /// the cursor; results are cached in the context engine and injected into later prompts.
+    fn prefetch_lsp_context(&mut self, document: u64, revision: u64, position: Position) {
+        if !self.has_attached_lsp(document) || self.is_doc_sensitive(document) {
+            return;
+        }
+        let prepared = {
+            let Some(doc) = self.docs.get(document) else {
+                return;
+            };
+            let Some(target) = find_lsp_query_symbol(doc, position) else {
+                return;
+            };
+            let Some(path) = doc.path.clone() else {
+                return;
+            };
+            let encoding = self.lsp_encoding(document);
+            let Some((line, character)) = to_lsp_position(doc, target.position, encoding) else {
+                return;
+            };
+            (target.symbol, file_uri_from_path(&path), line, character)
+        };
+        let (symbol, uri, line, character) = prepared;
+        if self.context.has_recent_lsp_symbol(&symbol) {
+            return;
+        }
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character }
+        });
+        for method in [
+            "textDocument/typeDefinition",
+            "textDocument/definition",
+            "textDocument/hover",
+        ] {
+            let already_pending = self.pending.values().any(|e| {
+                matches!(
+                    &e.request,
+                    PendingRpcRequest::LspLookup {
+                        document: d,
+                        method: m,
+                        symbol: s,
+                        ..
+                    } if *d == document && m == method && s == &symbol
+                )
+            });
+            if already_pending {
+                continue;
+            }
+            let id = self.alloc_id();
+            self.pending.insert(
+                id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    request: PendingRpcRequest::LspLookup {
+                        document,
+                        revision,
+                        method: method.to_owned(),
+                        symbol: symbol.clone(),
+                    },
+                },
+            );
+            self.rpc
+                .lsp_request(id, document, revision, method, params.clone());
+        }
+    }
+
+    fn classify_trigger_pacing(
+        &self,
+        document: u64,
+        position: Position,
+        inserted: &str,
+    ) -> TriggerPacing {
+        if is_fast_trigger(inserted) {
+            return TriggerPacing::Fast;
+        }
+        if self.has_attached_lsp(document)
+            && self
+                .docs
+                .get(document)
+                .is_some_and(|doc| is_lsp_yield_trigger(doc, position, inserted))
+        {
+            return TriggerPacing::SuppressForLsp;
+        }
+        TriggerPacing::Normal
+    }
+
+    fn schedule_trigger(
+        &mut self,
+        document: u64,
+        revision: u64,
+        position: Position,
+        manual: bool,
+        pacing: TriggerPacing,
+    ) {
+        if !self.capabilities.ghost_supported {
+            return;
+        }
+        if !manual && !self.is_auto_enabled() {
+            return;
+        }
+        if self.is_doc_sensitive(document) {
+            self.pending_trigger = None;
+            if manual {
+                self.rpc.show_notice(self.locale.notice_protected_file());
+            }
+            self.update_status();
+            return;
+        }
+        if !manual && self.is_auto_backed_off() {
+            return;
+        }
+        let Some(doc) = self.docs.get(document) else {
+            return;
+        };
+        if doc.read_only || doc.desynced {
+            return;
+        }
+        if !manual && self.config.is_language_disabled(&doc.language) {
+            return;
+        }
+        if !manual && pacing == TriggerPacing::SuppressForLsp {
+            self.pending_trigger = None;
+            log_debug!(
+                "auto-trigger suppressed (lsp): doc={} rev={} pos={}:{}",
+                document,
+                revision,
+                position.line,
+                position.column,
+            );
+            self.prefetch_lsp_context(document, revision, position);
+            return;
+        }
+
+        let delay_ms = if manual {
+            0
+        } else {
+            match pacing {
+                TriggerPacing::Fast => (self.config.debounce_ms * 3 / 4).max(120),
+                TriggerPacing::Normal | TriggerPacing::SuppressForLsp => self.config.debounce_ms,
+            }
+        };
+        self.pending_trigger = Some(PendingTrigger {
+            document,
+            revision,
+            position,
+            manual,
+            deadline: Instant::now() + Duration::from_millis(delay_ms),
+        });
+        // Overlap the LSP lookup with the typing debounce window.
+        self.prefetch_lsp_context(document, revision, position);
+    }
+
+    fn resume_trigger(&mut self, t: PendingTrigger) {
+        let doc_ok = self
+            .docs
+            .get(t.document)
+            .is_some_and(|d| d.revision == t.revision && !d.read_only && !d.desynced);
+        let cursor_ok = self.cursor.as_ref().is_none_or(|c| {
+            c.document == t.document
+                && c.position == t.position
+                && !c.has_selection
+                && !c.multi_cursor
+        });
+        if !doc_ok || !cursor_ok || self.is_doc_sensitive(t.document) {
+            return;
+        }
+        self.pending_trigger = Some(PendingTrigger {
+            deadline: Instant::now(),
+            ..t
+        });
+    }
+
+    fn has_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    fn current_config_issue(&self) -> Option<ConfigIssue> {
+        if self.config.provider.requires_api_key() && !self.api_key_loaded {
+            if self.config.effective_base_url().is_none() {
+                return Some(ConfigIssue::MissingBaseUrl);
+            }
+            if self.config.effective_model().is_none() {
+                return Some(ConfigIssue::MissingModel);
+            }
+            return None;
+        }
+        let has_key = if self.config.provider.requires_api_key() {
+            self.has_key()
+        } else {
+            true
+        };
+        self.config.config_issue(has_key)
+    }
+
+    fn fire_pending_trigger(&mut self) {
+        self.evict_stale_pending_rpc();
+        let Some(trigger) = self.pending_trigger.take() else {
+            return;
+        };
+        if self.is_doc_sensitive(trigger.document) {
+            if trigger.manual {
+                self.rpc.show_notice(self.locale.notice_protected_file());
+            }
+            self.update_status();
+            return;
+        }
+        if !trigger.manual && self.is_auto_backed_off() {
+            return;
+        }
+        let Some(doc) = self.docs.get(trigger.document).cloned() else {
+            return;
+        };
+        if doc.revision != trigger.revision || doc.read_only || doc.desynced {
+            return;
+        }
+        if let Some(ref c) = self.cursor {
+            if c.document != trigger.document
+                || c.position != trigger.position
+                || c.has_selection
+                || c.multi_cursor
+            {
+                return;
+            }
+        }
+
+        // Waiting for the keychain read of the active provider's secret.
+        if self.config.provider.requires_api_key()
+            && !self.api_key_loaded
+            && self.config.effective_base_url().is_some()
+            && self.config.effective_model().is_some()
+        {
+            if !self.has_pending_secret_query() {
+                self.request_api_key(trigger.manual, Some(trigger));
+            }
+            self.update_status();
+            return;
+        }
+
+        let api_key = self.api_key.clone().unwrap_or_default();
+        if let Some(issue) = self.current_config_issue() {
+            if issue == ConfigIssue::MissingApiKey {
+                self.arm_missing_key_poll();
+                self.maybe_recheck_missing_key();
+                self.update_status();
+                return;
+            }
+            if trigger.manual {
+                let notice = self
+                    .locale
+                    .notice_config_issue(issue, self.config.provider.display_name());
+                self.rpc.show_notice(&notice);
+            }
+            self.update_status();
+            return;
+        }
+
+        let (Some(base_url), Some(model_name)) = (
+            self.config.effective_base_url().map(ToOwned::to_owned),
+            self.config.effective_model().map(ToOwned::to_owned),
+        ) else {
+            self.update_status();
+            return;
+        };
+
+        let Some(ctx) = extract_fim_context(
+            &doc,
+            trigger.position,
+            self.config.prefix_chars(),
+            self.config.suffix_chars(),
+            self.config.multiline,
+        ) else {
+            return;
+        };
+
+        if !trigger.manual && ctx.prefix.trim().is_empty() && ctx.suffix.trim().is_empty() {
+            return;
+        }
+
+        let context_header = if self.config.cross_file_chars() >= 128 {
+            self.context.build_header(
+                &doc,
+                trigger.position,
+                &self.docs,
+                &self.sensitive,
+                self.config.cross_file_chars(),
+                trigger.manual,
+            )
+        } else {
+            String::new()
+        };
+        let file_path = doc
+            .path
+            .as_deref()
+            .map(|p| format_display_path(p, self.workspace_root.as_deref()))
+            .unwrap_or_else(|| doc.name.clone());
+        let repo_name = self
+            .workspace_root
+            .as_ref()
+            .and_then(|r| r.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let cache_key = CompletionCache::make_key(
+            self.config.provider.as_str(),
+            &base_url,
+            &model_name,
+            &self.config.template,
+            &context_header,
+            &ctx.prefix,
+            &ctx.suffix,
+            ctx.single_line,
+        );
+        if !trigger.manual {
+            if let Some(cached) = self.cache.get(cache_key) {
+                self.stats.cache_served_local += 1;
+                log_debug!(
+                    "cache hit: doc={} rev={}",
+                    trigger.document,
+                    trigger.revision
+                );
+                self.publish_ghost(trigger.document, trigger.revision, trigger.position, cached);
+                self.update_status();
+                return;
+            }
+        }
+
+        self.cancel_in_flight();
+        let seq = self.in_flight_seq;
+        self.in_flight = Some(InFlight { seq });
+
+        let fim_req = FimRequest {
+            provider: self.config.provider,
+            base_url,
+            api_key,
+            model: model_name,
+            template: self.config.template.clone(),
+            prefix: ctx.prefix,
+            suffix: ctx.suffix,
+            context: context_header,
+            file_path,
+            repo_name,
+            max_tokens: self.config.max_tokens(),
+            single_line: ctx.single_line,
+            max_bytes: self.capabilities.max_ghost_bytes,
+            max_lines: self.capabilities.max_ghost_lines,
+        };
+
+        self.last_error = None;
+        self.update_status();
+        log_debug!(
+            "req #{}: doc={} rev={} pos={}:{} model={} single_line={} prompt_bytes={} suffix_bytes={} ctx_bytes={}",
+            seq,
+            trigger.document,
+            trigger.revision,
+            trigger.position.line,
+            trigger.position.column,
+            fim_req.model,
+            fim_req.single_line,
+            fim_req.prefix.len(),
+            fim_req.suffix.len(),
+            fim_req.context.len(),
+        );
+
+        let client = self.fim.clone();
+        let worker_tx = self.worker_tx.clone();
+        let document = trigger.document;
+        let revision = trigger.revision;
+        let position = trigger.position;
+        let single_line = fim_req.single_line;
+
+        let handle = tokio::spawn(async move {
+            let partial_tx = worker_tx.clone();
+            let partial_suffix = fim_req.suffix.clone();
+            let result = client
+                .complete_streaming(&fim_req, move |partial| {
+                    let _ = partial_tx.send(WorkerEvent::Partial {
+                        seq,
+                        document,
+                        revision,
+                        position,
+                        suffix: partial_suffix.clone(),
+                        single_line,
+                        raw: partial.to_owned(),
+                    });
+                })
+                .await;
+            let _ = worker_tx.send(WorkerEvent::Done {
+                seq,
+                document,
+                revision,
+                position,
+                suffix: fim_req.suffix.clone(),
+                single_line,
+                cache_key,
+                result,
+            });
+        });
+
+        self.in_flight_task = Some(handle);
+    }
+
+    fn is_cursor_still_at(&self, document: u64, revision: u64, position: Position) -> bool {
+        let Some(doc) = self.docs.get(document) else {
+            return false;
+        };
+        if doc.revision != revision || doc.read_only {
+            return false;
+        }
+        self.cursor.as_ref().is_none_or(|c| {
+            c.document == document && c.position == position && !c.has_selection && !c.multi_cursor
+        })
+    }
+
+    fn publish_ghost(&mut self, document: u64, revision: u64, position: Position, text: String) {
+        if self.active_ghost.as_ref().is_some_and(|g| {
+            g.document == document
+                && g.revision == revision
+                && g.position == position
+                && g.text == text
+        }) {
+            return;
+        }
+        self.active_ghost = Some(ActiveGhost {
+            document,
+            revision,
+            position,
+            text: text.clone(),
+        });
+        self.rpc.set_ghost_text(document, revision, position, &text);
+    }
+
+    fn clear_ghost(&mut self, notify_editor: bool) {
+        if let Some(ghost) = self.active_ghost.take() {
+            if notify_editor {
+                if let Some(doc) = self.docs.get(ghost.document) {
+                    self.rpc
+                        .set_ghost_text(ghost.document, doc.revision, ghost.position, "");
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Secrets and status
+    // ---------------------------------------------------------------------
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_rpc_id = self.next_rpc_id.wrapping_add(1);
+        self.next_rpc_id
+    }
+
+    fn request_api_key(&mut self, notify_if_missing: bool, retry_trigger: Option<PendingTrigger>) {
+        let Some(key_name) = self.api_key_setting.clone() else {
+            self.api_key = None;
+            self.api_key_loaded = true;
+            self.api_key_provider = Some(self.config.provider);
+            self.missing_key_poll = None;
+            if let Some(t) = retry_trigger {
+                self.resume_trigger(t);
+            }
+            self.update_status();
+            return;
+        };
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::GetSecret {
+                    provider: self.config.provider,
+                    notify_if_missing,
+                    retry_trigger,
+                },
+            },
+        );
+        self.rpc.get_secret(id, &key_name);
+    }
+
+    fn has_pending_secret_query(&self) -> bool {
+        self.pending
+            .values()
+            .any(|e| matches!(e.request, PendingRpcRequest::GetSecret { .. }))
+    }
+
+    fn arm_missing_key_poll(&mut self) {
+        if self.api_key_setting.is_some() {
+            self.missing_key_poll = Some((
+                Instant::now() + API_KEY_POLL_INTERVAL,
+                API_KEY_POLL_MAX_TICKS,
+            ));
+        }
+    }
+
+    fn maybe_recheck_missing_key(&mut self) {
+        if !self.config.provider.requires_api_key() || self.has_key() {
+            return;
+        }
+        if self.has_pending_secret_query() {
+            return;
+        }
+        if self.api_key_recheck_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.request_api_key(false, None);
+    }
+
+    fn request_resync_editor(&mut self) {
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ResyncEditor,
+            },
+        );
+        self.rpc.get_editor(id, true);
+    }
+
+    fn request_lsp_servers(&mut self, document: u64) {
+        if self.is_doc_sensitive(document) {
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::LspServers { document },
+            },
+        );
+        self.rpc.lsp_servers(id, document);
+    }
+
+    fn evict_stale_pending_rpc(&mut self) {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, e| now.duration_since(e.sent_at) < PENDING_RPC_TTL);
+    }
+
+    fn is_doc_sensitive(&self, id: u64) -> bool {
+        self.docs
+            .get(id)
+            .is_some_and(|doc| self.sensitive.is_sensitive(doc.path.as_deref(), &doc.name))
+    }
+
+    fn update_status(&mut self) {
+        let (text, tooltip) = self.status_text();
+        self.rpc.set_status(STATUS_ID, Some(&text), Some(&tooltip));
+    }
+
+    fn status_text(&self) -> (String, String) {
+        let now = Instant::now();
+        let provider = self.config.provider;
+        let model = self.config.effective_model().unwrap_or("");
+        let base_tip = format!(
+            "Winc Complete · {}/{} · ctx {} · req {} · local {} · tokens {}+{} · cache hit {}/{}",
+            provider.as_str(),
+            if model.is_empty() { "<unset>" } else { model },
+            self.config.context_size.as_str(),
+            self.stats.requests,
+            self.stats.cache_served_local,
+            self.stats.prompt_tokens,
+            self.stats.completion_tokens,
+            self.stats.cache_hit_tokens,
+            self.stats.cache_hit_tokens + self.stats.cache_miss_tokens,
+        );
+
+        if !self.capabilities.ghost_supported {
+            return (self.locale.upgrade_winc().to_owned(), base_tip);
+        }
+        if self.paused {
+            return (self.locale.paused().to_owned(), base_tip);
+        }
+        if let Some(issue) = self.current_config_issue() {
+            let label = match issue {
+                ConfigIssue::MissingApiKey => self.locale.no_key(),
+                ConfigIssue::MissingBaseUrl => self.locale.no_url(),
+                ConfigIssue::MissingModel => self.locale.no_model(),
+            };
+            return (label.to_owned(), base_tip);
+        }
+        if let Some(err) = &self.last_error {
+            if err.is_active(now) {
+                return (
+                    err.kind.label(self.locale).to_owned(),
+                    format!("{base_tip}\n{}", err.detail),
+                );
+            }
+        }
+        let short = if model.is_empty() {
+            provider.display_name().to_owned()
+        } else {
+            truncate_chars(model, 24)
+        };
+        (short, base_tip)
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn extract_rope_lines(rope: &ropey::Rope, start_line: usize, end_line: usize) -> String {
+    let len_lines = rope.len_lines();
+    let start_idx = start_line.saturating_sub(1).min(len_lines);
+    let end_idx = end_line.max(start_line).min(len_lines);
+    if start_idx >= end_idx || start_idx >= len_lines {
+        return String::new();
+    }
+    let start_char = rope.line_to_char(start_idx);
+    let end_char = if end_idx >= len_lines {
+        rope.len_chars()
+    } else {
+        rope.line_to_char(end_idx)
+    };
+    if start_char >= end_char {
+        return String::new();
+    }
+    rope.slice(start_char..end_char).to_string()
+}
+
+fn extract_text_lines(text: &str, start_line: usize, end_line: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start_idx = start_line.saturating_sub(1).min(lines.len());
+    let end_idx = end_line.max(start_line).min(lines.len());
+    if start_idx >= end_idx {
+        return String::new();
+    }
+    lines[start_idx..end_idx].join("\n")
+}
+
+fn extract_workspace_root(params: &Value) -> Option<PathBuf> {
+    if let Some(ws) = params.get("workspace") {
+        if let Some(s) = ws.as_str().filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(s));
+        }
+        if let Some(s) = ws
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(s));
+        }
+    }
+    if let Some(folders) = params.get("folders").and_then(Value::as_array) {
+        if let Some(first) = folders.first() {
+            if let Some(s) = first.as_str().filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(s));
+            }
+            if let Some(s) = first
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}

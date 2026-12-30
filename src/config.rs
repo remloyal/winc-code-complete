@@ -1,0 +1,466 @@
+//! Plugin settings parsed from `winc/initialize.settings` / `winc/settingsChanged`.
+
+use serde_json::Value;
+
+pub const DEEPSEEK_DEFAULT_BASE: &str = "https://api.deepseek.com/beta";
+pub const CODESTRAL_DEFAULT_BASE: &str = "https://api.mistral.ai/v1";
+pub const OLLAMA_DEFAULT_BASE: &str = "http://localhost:11434";
+
+pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
+pub const CODESTRAL_DEFAULT_MODEL: &str = "codestral-latest";
+pub const OLLAMA_DEFAULT_MODEL: &str = "qwen2.5-coder:7b";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    DeepSeek,
+    Codestral,
+    Ollama,
+    Custom,
+}
+
+impl Provider {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "codestral" | "mistral" => Self::Codestral,
+            "ollama" => Self::Ollama,
+            "custom" => Self::Custom,
+            _ => Self::DeepSeek,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::Codestral => "codestral",
+            Self::Ollama => "ollama",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Codestral => "Codestral",
+            Self::Ollama => "Ollama",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        matches!(self, Self::DeepSeek | Self::Codestral)
+    }
+
+    /// Keychain secret key for this provider, or `None` for Ollama (never reads a key).
+    pub fn api_key_secret_key(self) -> Option<&'static str> {
+        match self {
+            Self::DeepSeek => Some("deepseekApiKey"),
+            Self::Codestral => Some("codestralApiKey"),
+            Self::Custom => Some("customApiKey"),
+            Self::Ollama => None,
+        }
+    }
+
+    pub fn default_model(self) -> Option<&'static str> {
+        match self {
+            Self::DeepSeek => Some(DEEPSEEK_DEFAULT_MODEL),
+            Self::Codestral => Some(CODESTRAL_DEFAULT_MODEL),
+            Self::Ollama => Some(OLLAMA_DEFAULT_MODEL),
+            Self::Custom => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextSize {
+    Compact,
+    #[default]
+    Balanced,
+    Large,
+}
+
+impl ContextSize {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "large" => Self::Large,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Balanced => "balanced",
+            Self::Large => "large",
+        }
+    }
+
+    /// `(prefix_chars, suffix_chars, cross_file_chars, max_tokens)`.
+    pub fn budgets(self) -> (usize, usize, usize, u32) {
+        match self {
+            Self::Compact => (3072, 768, 1536, 128),
+            Self::Balanced => (8192, 2048, 4096, 256),
+            Self::Large => (16384, 4096, 8192, 512),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultilineMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl MultilineMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigIssue {
+    MissingBaseUrl,
+    MissingModel,
+    MissingApiKey,
+}
+
+/// Plugin settings mirroring the keys declared in `plugin.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginConfig {
+    pub provider: Provider,
+    pub base_url: String,
+    pub model_override: String,
+    pub template: String,
+    pub context_size: ContextSize,
+    pub multiline: MultilineMode,
+    pub debounce_ms: u64,
+    pub disabled_languages: Vec<String>,
+    /// Optional Continue-style `models` + `roles` JSON config file.
+    pub config_file: String,
+    /// Optional chat model override (used by the chat panel when no `chat` role is configured).
+    pub chat_model: String,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            provider: Provider::DeepSeek,
+            base_url: String::new(),
+            model_override: String::new(),
+            template: "auto".to_owned(),
+            context_size: ContextSize::Balanced,
+            multiline: MultilineMode::Auto,
+            debounce_ms: 250,
+            disabled_languages: vec!["markdown".to_owned(), "plaintext".to_owned()],
+            config_file: String::new(),
+            chat_model: String::new(),
+        }
+    }
+}
+
+impl PluginConfig {
+    pub fn from_settings(value: &Value) -> Self {
+        let mut cfg = Self::default();
+        let Some(obj) = value.as_object() else {
+            return cfg;
+        };
+
+        if let Some(v) = obj.get("provider").and_then(Value::as_str) {
+            if !v.trim().is_empty() {
+                cfg.provider = Provider::parse(v);
+            }
+        }
+        if let Some(v) = obj.get("baseUrl").and_then(Value::as_str) {
+            cfg.base_url = v.trim().trim_end_matches('/').to_owned();
+        }
+        if let Some(v) = obj.get("model").and_then(Value::as_str) {
+            cfg.model_override = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("template").and_then(Value::as_str) {
+            if !v.trim().is_empty() {
+                cfg.template = v.trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(v) = obj.get("contextSize").and_then(Value::as_str) {
+            cfg.context_size = ContextSize::parse(v);
+        }
+        if let Some(v) = obj.get("multiline").and_then(Value::as_str) {
+            cfg.multiline = MultilineMode::parse(v);
+        }
+        if let Some(v) = obj.get("debounceMs").and_then(Value::as_u64) {
+            cfg.debounce_ms = v.clamp(50, 3000);
+        }
+        if let Some(v) = obj.get("disabledLanguages").and_then(Value::as_str) {
+            cfg.disabled_languages = v
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = obj.get("configFile").and_then(Value::as_str) {
+            cfg.config_file = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("chatModel").and_then(Value::as_str) {
+            cfg.chat_model = v.trim().to_owned();
+        }
+
+        cfg
+    }
+
+    pub fn prefix_chars(&self) -> usize {
+        self.context_size.budgets().0
+    }
+
+    pub fn suffix_chars(&self) -> usize {
+        self.context_size.budgets().1
+    }
+
+    pub fn cross_file_chars(&self) -> usize {
+        self.context_size.budgets().2
+    }
+
+    pub fn max_tokens(&self) -> u32 {
+        self.context_size.budgets().3
+    }
+
+    /// Effective API base URL, or `None` when `custom` has no URL configured.
+    pub fn effective_base_url(&self) -> Option<&str> {
+        match self.provider {
+            Provider::DeepSeek => Some(DEEPSEEK_DEFAULT_BASE),
+            Provider::Codestral => Some(CODESTRAL_DEFAULT_BASE),
+            Provider::Ollama => {
+                if self.base_url.is_empty() {
+                    Some(OLLAMA_DEFAULT_BASE)
+                } else {
+                    Some(&self.base_url)
+                }
+            }
+            Provider::Custom => (!self.base_url.is_empty()).then_some(self.base_url.as_str()),
+        }
+    }
+
+    /// Effective model identifier, or `None` when `custom` has no model configured.
+    pub fn effective_model(&self) -> Option<&str> {
+        if !self.model_override.is_empty() {
+            Some(&self.model_override)
+        } else {
+            self.provider.default_model()
+        }
+    }
+
+    /// Validates required provider settings before any network request is issued.
+    pub fn config_issue(&self, has_api_key: bool) -> Option<ConfigIssue> {
+        if self.effective_base_url().is_none() {
+            return Some(ConfigIssue::MissingBaseUrl);
+        }
+        if self.effective_model().is_none() {
+            return Some(ConfigIssue::MissingModel);
+        }
+        if self.provider.requires_api_key() && !has_api_key {
+            return Some(ConfigIssue::MissingApiKey);
+        }
+        None
+    }
+
+    pub fn is_language_disabled(&self, language: &str) -> bool {
+        let lower = language.to_ascii_lowercase();
+        self.disabled_languages.iter().any(|l| l == &lower)
+    }
+}
+
+/// Secret setting keys declared as `secret` in plugin.json; a role config `apiKey` must name one.
+pub const ALLOWED_SECRET_KEYS: &[&str] = &["deepseekApiKey", "codestralApiKey", "customApiKey"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleModel {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub template: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// Reads the first model entry with `role_name` (`"autocomplete"`, `"chat"`, ...) from a
+/// Continue-style JSON config `{ "models": [ { "roles": [...], ... } ] }`.
+pub fn load_role(path: &str, role_name: &str) -> Result<Option<RoleModel>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let Some(models) = value.get("models").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for model in models {
+        let matches_role = match model.get("roles") {
+            Some(Value::Array(roles)) => roles.iter().any(|r| r.as_str() == Some(role_name)),
+            Some(Value::String(role)) => role == role_name,
+            _ => false,
+        };
+        if !matches_role {
+            continue;
+        }
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| model.get(*k).and_then(Value::as_str))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        return Ok(Some(RoleModel {
+            provider: field(&["provider"]),
+            model: field(&["model"]),
+            base_url: field(&["baseUrl", "base_url"]),
+            template: field(&["template"]),
+            api_key: field(&["apiKey", "api_key"]),
+        }));
+    }
+    Ok(None)
+}
+
+pub fn load_autocomplete_role(path: &str) -> Result<Option<RoleModel>, String> {
+    load_role(path, "autocomplete")
+}
+
+/// Applies the `autocomplete` role model (when a config file is configured) on top of settings.
+/// Returns the secret setting key to read via `winc/getSecret` for the effective provider.
+pub fn apply_autocomplete_role(cfg: &mut PluginConfig) -> Option<String> {
+    let mut api_key_setting = cfg.provider.api_key_secret_key().map(str::to_owned);
+    let path = cfg.config_file.trim();
+    if path.is_empty() {
+        return api_key_setting;
+    }
+    match load_autocomplete_role(path) {
+        Ok(Some(role)) => {
+            if let Some(provider) = &role.provider {
+                cfg.provider = Provider::parse(provider);
+            }
+            if let Some(model) = &role.model {
+                cfg.model_override = model.clone();
+            }
+            if let Some(base_url) = &role.base_url {
+                cfg.base_url = base_url.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(template) = &role.template {
+                cfg.template = template.to_ascii_lowercase();
+            }
+            let explicit = role
+                .api_key
+                .filter(|k| ALLOWED_SECRET_KEYS.contains(&k.as_str()));
+            api_key_setting =
+                explicit.or_else(|| cfg.provider.api_key_secret_key().map(str::to_owned));
+        }
+        Ok(None) => {}
+        Err(error) => crate::log_warn!("config file {}: {}", path, error),
+    }
+    api_key_setting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validates_provider_rules_and_clamping() {
+        let custom_empty = PluginConfig::from_settings(&json!({ "provider": "custom" }));
+        assert_eq!(
+            custom_empty.config_issue(true),
+            Some(ConfigIssue::MissingBaseUrl)
+        );
+        let custom_no_model = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": "http://localhost:8000/v1/"
+        }));
+        assert_eq!(
+            custom_no_model.effective_base_url(),
+            Some("http://localhost:8000/v1")
+        );
+        assert_eq!(
+            custom_no_model.config_issue(false),
+            Some(ConfigIssue::MissingModel)
+        );
+
+        assert_eq!(
+            Provider::DeepSeek.api_key_secret_key(),
+            Some("deepseekApiKey")
+        );
+        assert_eq!(Provider::Ollama.api_key_secret_key(), None);
+        assert_eq!(
+            PluginConfig::from_settings(&json!({ "provider": "ollama" })).config_issue(false),
+            None
+        );
+
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": "http://localhost:11434/v1/",
+            "model": "qwen2.5-coder:7b",
+            "template": "Qwen-Coder",
+            "contextSize": "large",
+            "multiline": "never",
+            "debounceMs": 10,
+            "disabledLanguages": "Markdown, JSON",
+        }));
+        assert_eq!(cfg.debounce_ms, 50);
+        assert_eq!(cfg.max_tokens(), 512);
+        assert_eq!(cfg.template, "qwen-coder");
+        assert_eq!(cfg.multiline, MultilineMode::Never);
+        assert!(cfg.is_language_disabled("json"));
+        assert_eq!(cfg.config_issue(false), None);
+        assert_eq!(cfg.cross_file_chars(), 8192);
+    }
+
+    #[test]
+    fn applies_continue_style_autocomplete_role() {
+        let path =
+            std::env::temp_dir().join(format!("winc_complete_role_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{
+                "models": [
+                    { "roles": ["chat"], "provider": "ollama", "model": "chat-model" },
+                    {
+                        "roles": ["autocomplete"],
+                        "provider": "custom",
+                        "model": "qwen2.5-coder:7b",
+                        "baseUrl": "http://localhost:8000/v1/",
+                        "template": "qwen-coder",
+                        "apiKey": "customApiKey"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut cfg = PluginConfig::from_settings(&json!({
+            "provider": "deepseek",
+            "configFile": path.to_string_lossy()
+        }));
+        let key = apply_autocomplete_role(&mut cfg);
+        assert_eq!(cfg.provider, Provider::Custom);
+        assert_eq!(cfg.effective_model(), Some("qwen2.5-coder:7b"));
+        assert_eq!(cfg.effective_base_url(), Some("http://localhost:8000/v1"));
+        assert_eq!(cfg.template, "qwen-coder");
+        assert_eq!(key.as_deref(), Some("customApiKey"));
+        let _ = std::fs::remove_file(&path);
+
+        // Unknown apiKey names fall back to the provider's declared secret key.
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_role_badkey_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"models":[{"roles":["autocomplete"],"provider":"deepseek","apiKey":"notDeclared"}]}"#,
+        )
+        .unwrap();
+        let mut cfg = PluginConfig::from_settings(&json!({
+            "configFile": path.to_string_lossy()
+        }));
+        let key = apply_autocomplete_role(&mut cfg);
+        assert_eq!(cfg.provider, Provider::DeepSeek);
+        assert_eq!(key.as_deref(), Some("deepseekApiKey"));
+        let _ = std::fs::remove_file(&path);
+    }
+}

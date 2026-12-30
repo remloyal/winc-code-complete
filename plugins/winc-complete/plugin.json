@@ -1,0 +1,221 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "license": "MIT",
+  "id": "dev.winc-complete",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.3.0",
+  "winc": ">=0.4.0",
+  "platforms": ["macos", "linux", "windows"],
+  "categories": ["ai"],
+  "permissions": [
+    "file",
+    "edit",
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-complete"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-complete.exe"
+    }
+  ],
+  "main": {
+    "command": {
+      "default": "${plugin:dir}/.winc-bin/winc-complete",
+      "windows": "${plugin:dir}/.winc-bin/winc-complete.exe"
+    },
+    "documents": ["*"]
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "provider",
+        "title": "%setting.provider.title%",
+        "description": "%setting.provider.description%",
+        "type": "choice",
+        "default": "deepseek",
+        "options": ["deepseek", "codestral", "ollama", "custom"],
+        "optionLabels": [
+          "%setting.provider.option.deepseek%",
+          "%setting.provider.option.codestral%",
+          "%setting.provider.option.ollama%",
+          "%setting.provider.option.custom%"
+        ]
+      },
+      {
+        "key": "deepseekApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.deepseekApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["deepseek"]
+          }
+        }
+      },
+      {
+        "key": "codestralApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.codestralApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["codestral"]
+          }
+        }
+      },
+      {
+        "key": "customApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.customApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["custom"]
+          }
+        }
+      },
+      {
+        "key": "baseUrl",
+        "title": "%setting.baseUrl.title%",
+        "description": "%setting.baseUrl.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://localhost:11434",
+        "when": {
+          "settings": {
+            "provider": ["ollama", "custom"]
+          }
+        }
+      },
+      {
+        "key": "model",
+        "title": "%setting.model.title%",
+        "description": "%setting.model.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "deepseek-flash"
+      },
+      {
+        "key": "template",
+        "title": "%setting.template.title%",
+        "description": "%setting.template.description%",
+        "type": "choice",
+        "default": "auto",
+        "options": [
+          "auto",
+          "qwen-coder",
+          "deepseek",
+          "codestral",
+          "starcoder",
+          "codellama",
+          "codegemma",
+          "granite4",
+          "seed-coder",
+          "hole-filler"
+        ]
+      },
+      {
+        "key": "contextSize",
+        "title": "%setting.contextSize.title%",
+        "description": "%setting.contextSize.description%",
+        "type": "choice",
+        "default": "balanced",
+        "options": ["compact", "balanced", "large"],
+        "optionLabels": [
+          "%setting.contextSize.option.compact%",
+          "%setting.contextSize.option.balanced%",
+          "%setting.contextSize.option.large%"
+        ]
+      },
+      {
+        "key": "multiline",
+        "title": "%setting.multiline.title%",
+        "description": "%setting.multiline.description%",
+        "type": "choice",
+        "default": "auto",
+        "options": ["auto", "always", "never"],
+        "optionLabels": [
+          "%setting.multiline.option.auto%",
+          "%setting.multiline.option.always%",
+          "%setting.multiline.option.never%"
+        ]
+      },
+      {
+        "key": "debounceMs",
+        "title": "%setting.debounceMs.title%",
+        "description": "%setting.debounceMs.description%",
+        "type": "number",
+        "default": 250,
+        "min": 50,
+        "max": 3000,
+        "integer": true
+      },
+      {
+        "key": "disabledLanguages",
+        "title": "%setting.disabledLanguages.title%",
+        "description": "%setting.disabledLanguages.description%",
+        "type": "string",
+        "default": "markdown,plaintext"
+      },
+      {
+        "key": "configFile",
+        "title": "%setting.configFile.title%",
+        "description": "%setting.configFile.description%",
+        "type": "file",
+        "default": ""
+      },
+      {
+        "key": "chatModel",
+        "title": "%setting.chatModel.title%",
+        "description": "%setting.chatModel.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "deepseek-flash"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "alt+\\",
+        "command": "main:dev.winc-complete.trigger"
+      },
+      {
+        "key": "alt+shift+i",
+        "command": "main:dev.winc-complete.toggle"
+      },
+      {
+        "key": "ctrl+alt+c",
+        "command": "page:dev.winc-complete.chat"
+      }
+    ],
+    "buttons": [
+      {
+        "command": "page:dev.winc-complete.chat",
+        "where": "tabBar",
+        "title": "%button.chat.title%",
+        "icon": "icons/winc-complete.svg"
+      }
+    ],
+    "pages": [
+      {
+        "id": "chat",
+        "title": "%page.chat.title%",
+        "where": "panel",
+        "icon": "winc:generate"
+      }
+    ],
+    "menus": [
+      {
+        "command": "main:dev.winc-complete.add-selection",
+        "where": ["selection"],
+        "title": "%menu.addSelection.title%"
+      }
+    ]
+  }
+}

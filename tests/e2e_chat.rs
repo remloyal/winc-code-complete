@@ -1,0 +1,418 @@
+//! End-to-end chat panel test: page open/render, context attach, streaming reply via
+//! `winc/update`, final `winc/render` and applying code back to the editor.
+
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+struct HostClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    requests: Vec<Value>,
+    methods_seen: Vec<String>,
+}
+
+impl HostClient {
+    async fn spawn() -> Self {
+        let stderr_cfg = if std::env::var_os("CHAT_E2E_TRACE").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        let history_path = std::env::temp_dir().join(format!(
+            "winc_complete_e2e_chat_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&history_path);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr_cfg)
+            .env("WINC_COMPLETE_CHAT_HISTORY", &history_path)
+            .spawn()
+            .expect("spawn plugin");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            requests: Vec::new(),
+            methods_seen: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, msg: Value) {
+        if std::env::var_os("CHAT_E2E_TRACE").is_some() {
+            let s = msg.to_string();
+            eprintln!("HOST-> {}", &s[..s.len().min(250)]);
+        }
+        let body = serde_json::to_vec(&msg).unwrap();
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        self.stdin.write_all(header.as_bytes()).await.unwrap();
+        self.stdin.write_all(&body).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn read_frame(&mut self) -> Option<Value> {
+        let mut len: Option<usize> = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if len.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    len = Some(v.trim().parse().ok()?);
+                }
+            }
+        }
+        let mut buf = vec![0u8; len?];
+        self.stdout.read_exact(&mut buf).await.ok()?;
+        serde_json::from_slice(&buf).ok()
+    }
+
+    async fn respond(&mut self, id: &Value, result: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await;
+    }
+
+    async fn wait_for<F>(&mut self, mut pred: F) -> Value
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let mut recent: Vec<String> = Vec::new();
+        let result = timeout(Duration::from_secs(15), async {
+            loop {
+                let Some(msg) = self.read_frame().await else {
+                    panic!("plugin closed stdout early; recent: {recent:#?}");
+                };
+                if std::env::var_os("CHAT_E2E_TRACE").is_some() {
+                    let s = msg.to_string();
+                    eprintln!("HOST<- {}", &s[..s.len().min(400)]);
+                }
+                recent.push(msg.to_string());
+                if recent.len() > 8 {
+                    recent.remove(0);
+                }
+                if let Some(m) = msg.get("method").and_then(Value::as_str) {
+                    self.methods_seen.push(m.to_owned());
+                }
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                if has_id {
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        self.requests.push(msg.clone());
+                        let result = match method {
+                            "winc/getSecret" => json!({ "value": null }),
+                            "winc/lspServers" => json!({ "servers": [] }),
+                            "winc/applyEdit" => json!({ "applied": true }),
+                            "winc/getEditor" => json!({
+                                "document": 5,
+                                "revision": 1,
+                                "name": "test.py",
+                                "path": "C:\\tmp\\proj\\test.py",
+                                "language": "python",
+                                "readOnly": false,
+                                "modified": false,
+                                "selections": [
+                                    {
+                                        "start": { "line": 2, "column": 5 },
+                                        "end": { "line": 2, "column": 13 },
+                                        "reversed": false
+                                    }
+                                ],
+                                "text": "def foo(x):\n    return x\n"
+                            }),
+                            _ => Value::Null,
+                        };
+                        let id = msg["id"].clone();
+                        self.respond(&id, result).await;
+                        continue;
+                    }
+                }
+                if pred(&msg) {
+                    return msg;
+                }
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| panic!("timed out waiting; recent: {recent:#?}"))
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn read_http_request(socket: &mut TcpStream) -> Option<(String, Value)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    serde_json::from_slice(&body).ok().map(|v| (headers, v))
+}
+
+#[tokio::test]
+async fn e2e_chat_render_stream_and_apply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let bodies_srv = bodies.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push((headers, body));
+            let head_and_first = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Here is code:\\n```python\\n\"}}]}\n\n"
+            );
+            let _ = socket.write_all(head_and_first.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let rest = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"x + 1\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\\n```\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = socket.write_all(rest.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn().await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "dev.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "test.py",
+            "path": "C:\\tmp\\proj\\test.py",
+            "language": "python",
+            "readOnly": false,
+            "modified": false,
+            "text": "def foo(x):\n    return x\n"
+        }
+    }))
+    .await;
+
+    // Open the chat page -> plugin renders full node tree.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+
+    let first_render = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    let rendered_text = serde_json::to_string(&first_render["params"]["nodes"]).unwrap();
+    assert!(
+        rendered_text.contains("\"id\":\"input\""),
+        "nodes: {rendered_text}"
+    );
+    assert!(
+        rendered_text.contains("\"id\":\"send\""),
+        "nodes: {rendered_text}"
+    );
+
+    // Attach editor selection.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "attach" }
+    }))
+    .await;
+
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("rmctx:0")
+            && msg.to_string().contains("test.py:2")
+    })
+    .await;
+
+    // Type and submit a message via the Send button.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "Explain this function" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "send" }
+    }))
+    .await;
+
+    // Final render after stream completion includes the reply and an Apply button.
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("apply:1")
+            && msg.to_string().contains("x + 1")
+    })
+    .await;
+
+    assert!(
+        host.methods_seen.iter().any(|m| m == "winc/update"),
+        "expected incremental winc/update while streaming"
+    );
+    assert!(
+        host.methods_seen.iter().any(|m| m == "winc/setInput"),
+        "expected input clear via winc/setInput"
+    );
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(
+            bodies.len(),
+            1,
+            "expected one chat HTTP call, got {bodies:?}"
+        );
+        let (headers, body) = &bodies[0];
+        assert!(
+            headers.starts_with("POST /v1/chat/completions "),
+            "headers: {headers}"
+        );
+        assert_eq!(body["model"], "mock-chat");
+        assert_eq!(body["stream"], true);
+        let user_msg = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("user message");
+        let content = user_msg["content"].as_str().unwrap();
+        assert!(
+            content.contains("Explain this function"),
+            "content: {content}"
+        );
+        assert!(
+            content.contains("return x"),
+            "attached code missing: {content}"
+        );
+    }
+
+    // Click Apply code: plugin applies via winc/applyEdit and renders confirmation.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "apply:1" }
+    }))
+    .await;
+
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Applied code to editor")
+    })
+    .await;
+
+    let apply_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/applyEdit"))
+        .expect("applyEdit request sent");
+    assert_eq!(apply_req["params"]["document"], 5);
+    assert_eq!(apply_req["params"]["revision"], 1);
+    assert_eq!(apply_req["params"]["edits"][0]["text"], "x + 1");
+    assert_eq!(
+        apply_req["params"]["edits"][0]["start"],
+        json!({ "line": 2, "column": 5 })
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+}
