@@ -273,10 +273,13 @@ impl Engine {
     }
 
     fn handle_chat_action(&mut self, id: &str) {
-        // `send`/`stop`/`tool_allow`/`tool_deny` are already guarded against duplicates by
-        // their own state (streaming flag / pending approval), so rapid repeated clicks stay
-        // valid; other actions are deduped because Winc may emit click+activate pairs.
-        let dedupe = !matches!(id, "send" | "stop" | "tool_allow" | "tool_deny");
+        // `send`/`stop`/`tool_allow`/`tool_allow_all`/`tool_deny` are already guarded against
+        // duplicates by their own state (streaming flag / pending approval), so rapid repeated
+        // clicks stay valid; other actions are deduped because Winc may emit click+activate pairs.
+        let dedupe = !matches!(
+            id,
+            "send" | "stop" | "tool_allow" | "tool_allow_all" | "tool_deny"
+        );
         if dedupe && self.chat_action_recent(id) {
             return;
         }
@@ -289,6 +292,7 @@ impl Engine {
                     return;
                 }
                 self.chat.session.new_conversation();
+                self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.set_chat_input("");
                 self.render_chat_full();
@@ -299,6 +303,7 @@ impl Engine {
                     return;
                 }
                 self.chat.session.clear_current();
+                self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.set_chat_input("");
                 self.render_chat_full();
@@ -315,6 +320,7 @@ impl Engine {
                     return;
                 }
                 self.chat.agent_mode = !self.chat.agent_mode;
+                self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;
                 self.chat.session.notice = None;
                 self.render_chat_full();
@@ -328,6 +334,26 @@ impl Engine {
             "stop" => self.stop_chat_stream(),
             "tool_allow" => {
                 if let Some(pending) = self.chat.pending_approval.take() {
+                    self.render_chat_full();
+                    self.execute_tool_call(pending.call, pending.args);
+                }
+            }
+            "tool_allow_all" => {
+                if let Some(pending) = self.chat.pending_approval.take() {
+                    self.chat
+                        .agent_always_allow
+                        .insert(pending.call.name.clone());
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => {
+                            format!(
+                                "Always allowing {} in this conversation.",
+                                pending.call.name
+                            )
+                        }
+                        UiLocale::Zh => {
+                            format!("本对话内将自动允许 {}。", pending.call.name)
+                        }
+                    });
                     self.render_chat_full();
                     self.execute_tool_call(pending.call, pending.args);
                 }
@@ -359,6 +385,7 @@ impl Engine {
                     }
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
                         self.chat.session.switch_conversation(conv_id);
+                        self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
                         self.render_chat_full();
                     }
@@ -382,9 +409,8 @@ impl Engine {
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = format!("{}/{}", cfg.provider.as_str(), cfg.model);
         let approval_args = self.chat.pending_approval.as_ref().map(|p| {
-            let pretty =
-                serde_json::to_string_pretty(&p.args).unwrap_or_else(|_| p.call.arguments.clone());
-            (p.summary.clone(), pretty)
+            let detail = tools::approval_details(&p.call.name, &p.args);
+            (p.summary.clone(), detail)
         });
         let pending = approval_args
             .as_ref()
@@ -591,14 +617,23 @@ impl Engine {
         if let Some(task) = self.chat.task.take() {
             task.abort();
         }
-        let was_active = self.chat.agent_turn_active || self.chat.pending_approval.is_some();
+        let was_active = self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || self.chat.session.streaming;
         self.chat.agent_turn_active = false;
         self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
         self.chat.pending_approval = None;
         self.chat.pending_apply_target = None;
-        if self.chat.session.stop_stream() || was_active {
+        let stopped = self.chat.session.stop_stream();
+        if stopped || was_active {
             self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
+            if was_active {
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Stopped.".to_owned(),
+                    UiLocale::Zh => "已停止。".to_owned(),
+                });
+            }
             self.render_chat_full();
         }
     }
@@ -626,7 +661,9 @@ impl Engine {
                 self.process_next_tool_call();
                 return;
             }
-            if tools::needs_approval(&call.name) {
+            if tools::needs_approval(&call.name)
+                && !self.chat.agent_always_allow.contains(&call.name)
+            {
                 let summary = tools::summarize_args(&call.name, &args);
                 self.chat.pending_approval = Some(PendingApproval {
                     call,
@@ -843,9 +880,6 @@ impl Engine {
         tool: &str,
         msg: &Value,
     ) {
-        if !self.chat.agent_turn_active {
-            return;
-        }
         let result = if let Some(err) = msg.get("error") {
             let detail = err
                 .get("message")
@@ -853,6 +887,8 @@ impl Engine {
                 .unwrap_or("write failed");
             format!("Error: failed to write {display_path}: {detail}")
         } else {
+            // Record the staged edit even if the turn was stopped while the write was in
+            // flight, so the user can still keep or undo it.
             if !self.chat.edited_paths.iter().any(|e| e.abs == abs_path) {
                 self.chat.edited_paths.push(EditedFile {
                     abs: abs_path.to_owned(),
@@ -864,6 +900,10 @@ impl Engine {
                 _ => format!("Edited {display_path}"),
             }
         };
+        if !self.chat.agent_turn_active {
+            self.render_chat_full();
+            return;
+        }
         self.append_agent_tool_result(call_id, &result);
         self.process_next_tool_call();
     }

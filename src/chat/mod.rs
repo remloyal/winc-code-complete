@@ -6,7 +6,7 @@ pub mod page;
 pub mod session;
 pub mod tools;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -58,6 +58,8 @@ pub struct ChatRuntime {
     pub agent_steps: u32,
     pub pending_tool_calls: VecDeque<ToolCall>,
     pub pending_approval: Option<PendingApproval>,
+    /// Tools the user chose to always allow for this conversation/panel session.
+    pub agent_always_allow: HashSet<String>,
     pub edited_paths: Vec<EditedFile>,
     pub turn_context: Vec<ContextItem>,
     pub turn_expanded: String,
@@ -83,6 +85,7 @@ impl Default for ChatRuntime {
             agent_steps: 0,
             pending_tool_calls: VecDeque::new(),
             pending_approval: None,
+            agent_always_allow: HashSet::new(),
             edited_paths: Vec::new(),
             turn_context: Vec::new(),
             turn_expanded: String::new(),

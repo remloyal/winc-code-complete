@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`dev.winc-complete`, v0.4.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
+> Development preview (`dev.winc-complete`, v0.4.1): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
 
 ## Features
 
@@ -47,7 +47,7 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 | `create_file` | **yes** | Create a new file with content (fails if it exists) |
 | `run_command` | **yes** | Run a shell command in the workspace root (`winc/run`, timeout 1–120 s) |
 
-- Write/command tools pause with an approval card showing the tool and its arguments; choose **Allow once** or **Deny**. Denied calls are reported back to the model.
+- Write/command tools pause with an approval card showing a readable preview (old/new lines for edits, content for new files, command + timeout for shell calls); choose **Allow once**, **Always allow** (auto-approve that tool for the rest of the conversation; reset by New/Clear/mode switch), or **Deny**. Denied calls are reported back to the model.
 - File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
 - Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.

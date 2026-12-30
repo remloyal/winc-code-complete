@@ -279,7 +279,8 @@ impl ChatSession {
     }
 
     /// Builds the model message list: system prompt + recent history (skipping leading
-    /// orphaned tool results) with `context` embedded into the newest user message.
+    /// orphaned tool results and repairing incomplete tool-call sequences) with `context`
+    /// embedded into the newest user message.
     pub fn build_model_messages(
         &self,
         system: &str,
@@ -287,7 +288,7 @@ impl ChatSession {
         context: &[ContextItem],
         expanded: &str,
     ) -> Vec<ChatMessage> {
-        let history = &self.current().messages;
+        let history = sanitize_tool_history(&self.current().messages);
         let mut start = history.len().saturating_sub(max_messages.max(1));
         while start < history.len() && history[start].role == "tool" {
             start += 1;
@@ -428,6 +429,61 @@ impl ChatSession {
         }
         self.active = self.active.min(self.conversations.len().saturating_sub(1));
     }
+}
+
+/// Drops tool calls without a matching tool result and orphan tool results, so an
+/// interrupted agent turn (Stop / error mid-loop) never breaks the next model request.
+fn sanitize_tool_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+        if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+            let mut j = i + 1;
+            let mut resolved: Vec<String> = Vec::new();
+            while j < messages.len() && messages[j].role == "tool" {
+                if let Some(id) = &messages[j].tool_call_id {
+                    if msg.tool_calls.iter().any(|c| &c.id == id) && !resolved.contains(id) {
+                        resolved.push(id.clone());
+                    }
+                }
+                j += 1;
+            }
+            let kept_calls: Vec<ToolCall> = msg
+                .tool_calls
+                .iter()
+                .filter(|c| resolved.contains(&c.id))
+                .cloned()
+                .collect();
+            if !kept_calls.is_empty() {
+                out.push(ChatMessage::assistant_tool_calls(
+                    msg.content.clone(),
+                    kept_calls,
+                ));
+                let mut emitted: Vec<String> = Vec::new();
+                for tool in &messages[i + 1..j] {
+                    let Some(id) = &tool.tool_call_id else {
+                        continue;
+                    };
+                    if resolved.contains(id) && !emitted.contains(id) {
+                        emitted.push(id.clone());
+                        out.push(tool.clone());
+                    }
+                }
+            } else if !msg.content.trim().is_empty() {
+                out.push(ChatMessage::new("assistant", msg.content.clone()));
+            }
+            i = j;
+            continue;
+        }
+        if msg.role == "tool" {
+            i += 1;
+            continue;
+        }
+        out.push(msg.clone());
+        i += 1;
+    }
+    out
 }
 
 fn default_history_path() -> PathBuf {
@@ -602,6 +658,55 @@ mod tests {
         let wire = tool.to_wire();
         assert_eq!(wire["role"], "tool");
         assert_eq!(wire["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn repairs_incomplete_tool_call_history() {
+        let (path, mut session) = temp_session("repair");
+        session.prepare_user_turn("do it").unwrap();
+        session.push_assistant_tool_calls(
+            "working".to_owned(),
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "edit_file".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        );
+        // Only the first call got a result before the turn was interrupted.
+        session.push_tool_result("c1", "content");
+        let msgs = session.build_model_messages("sys", 20, &[], "do it");
+        let assistant = msgs
+            .iter()
+            .find(|m| m.role == "assistant" && !m.tool_calls.is_empty())
+            .expect("assistant tool message kept");
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "c1");
+        let wire =
+            serde_json::to_string(&msgs.iter().map(|m| m.to_wire()).collect::<Vec<_>>()).unwrap();
+        assert!(!wire.contains("c2"), "unresolved call leaked: {wire}");
+
+        // An assistant message whose calls are all unresolved is dropped entirely.
+        let (path2, mut session2) = temp_session("repair2");
+        session2.prepare_user_turn("hi").unwrap();
+        session2.push_assistant_tool_calls(
+            String::new(),
+            vec![ToolCall {
+                id: "c9".into(),
+                name: "run_command".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let msgs = session2.build_model_messages("sys", 20, &[], "hi");
+        assert!(!msgs.iter().any(|m| !m.tool_calls.is_empty()));
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(path2);
     }
 
     #[test]

@@ -349,10 +349,14 @@ fn build_chat(
         }));
     }
 
-    if let Some((summary, args_pretty)) = pending_approval {
-        let (title, allow_label, deny_label) = match locale {
-            UiLocale::En => ("Allow tool call:", "Allow once", "Deny"),
-            UiLocale::Zh => ("允许执行工具：", "允许一次", "拒绝"),
+    if let Some((summary, detail)) = pending_approval {
+        let (title, allow_label, always_label, deny_label) = match locale {
+            UiLocale::En => ("Allow tool call:", "Allow once", "Always allow", "Deny"),
+            UiLocale::Zh => ("允许执行工具：", "允许一次", "总是允许", "拒绝"),
+        };
+        let always_tip = match locale {
+            UiLocale::En => "Always allow this tool in this conversation",
+            UiLocale::Zh => "本对话内始终允许这个工具",
         };
         children.push(json!({
             "type": "box",
@@ -366,13 +370,14 @@ fn build_chat(
                         { "text": format!(" {summary}") }
                     ]
                 },
-                { "type": "code", "text": clip_chars(args_pretty, 1800) },
+                { "type": "code", "text": clip_chars(detail, 1800) },
                 {
                     "type": "box",
                     "direction": "row",
-                    "gap": 8,
+                    "gap": 6,
                     "children": [
                         button("tool_allow", allow_label, true, false, false, allow_label),
+                        button("tool_allow_all", always_label, false, false, false, always_tip),
                         button("tool_deny", deny_label, false, true, false, deny_label)
                     ]
                 }
@@ -441,7 +446,10 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
                 "gap": 4,
                 "children": [
                     { "type": "text", "mono": true, "muted": true, "text": truncate_label(&item.label, 60) },
-                    button(&format!("rmctx:{i}"), "×", false, true, true, "Remove")
+                    button(&format!("rmctx:{i}"), "×", false, true, true, match locale {
+                        UiLocale::En => "Remove",
+                        UiLocale::Zh => "移除",
+                    })
                 ]
             }));
         }
@@ -449,8 +457,12 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
     }
 
     let placeholder = match locale {
-        UiLocale::En => "Message… (Enter to send, Shift+Enter newline; /explain /fix /test)",
-        UiLocale::Zh => "输入消息…（Enter 发送，Shift+Enter 换行；/explain /fix /test）",
+        UiLocale::En => {
+            "Message… (Enter to send, Shift+Enter newline; /explain /fix /test /doc /refactor /clear)"
+        }
+        UiLocale::Zh => {
+            "输入消息…（Enter 发送，Shift+Enter 换行；/explain /fix /test /doc /refactor /clear）"
+        }
     };
     children.push(json!({
         "type": "input",
@@ -486,7 +498,10 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
             true,
             false,
             true,
-            "Stop generating",
+            match locale {
+                UiLocale::En => "Stop generating",
+                UiLocale::Zh => "停止生成",
+            },
         ));
     } else {
         actions.push(button(
@@ -498,7 +513,10 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
             true,
             false,
             true,
-            "Send message",
+            match locale {
+                UiLocale::En => "Send message",
+                UiLocale::Zh => "发送消息",
+            },
         ));
     }
     children.push(json!({
@@ -625,6 +643,7 @@ mod tests {
         assert!(text.contains("edit_file"));
         assert!(text.contains("result"));
         assert!(text.contains("tool_allow"));
+        assert!(text.contains("tool_allow_all"));
         assert!(text.contains("tool_deny"));
         assert!(text.contains("agent_keep"));
         assert!(text.contains("agent_reject"));

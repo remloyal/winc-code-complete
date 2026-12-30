@@ -162,15 +162,80 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
 
 pub fn summarize_args(name: &str, args: &Value) -> String {
     match name {
-        "read_file" => format!("read {}", str_arg(args, "path")),
-        "list_dir" => format!("list {}", str_arg(args, "path")),
-        "grep_search" => format!("grep {:?}", str_arg(args, "pattern")),
-        "file_glob" => format!("glob {:?}", str_arg(args, "pattern")),
-        "edit_file" => format!("edit {}", str_arg(args, "path")),
-        "create_file" => format!("create {}", str_arg(args, "path")),
-        "run_command" => format!("$ {}", str_arg(args, "command")),
+        "read_file" => format!("read {}", clip_preview(&str_arg(args, "path"), 120)),
+        "list_dir" => format!("list {}", clip_preview(&str_arg(args, "path"), 120)),
+        "grep_search" => format!("grep {:?}", clip_preview(&str_arg(args, "pattern"), 80)),
+        "file_glob" => format!("glob {:?}", clip_preview(&str_arg(args, "pattern"), 80)),
+        "edit_file" => format!("edit {}", clip_preview(&str_arg(args, "path"), 120)),
+        "create_file" => format!("create {}", clip_preview(&str_arg(args, "path"), 120)),
+        "run_command" => format!("$ {}", clip_preview(&str_arg(args, "command"), 160)),
         other => other.to_owned(),
     }
+}
+
+/// Readable detail for the approval card: old/new previews for edits, content preview
+/// for new files, command and timeout for shell calls; pretty JSON otherwise.
+pub fn approval_details(name: &str, args: &Value) -> String {
+    match name {
+        "edit_file" => {
+            let mut out = format!(
+                "{}\n--- old\n{}\n+++ new\n{}",
+                str_arg(args, "path"),
+                preview_block(&str_arg(args, "old_string"), 24, 700),
+                preview_block(&str_arg(args, "new_string"), 24, 700)
+            );
+            if args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                out.push_str("\n(replace all occurrences)");
+            }
+            out
+        }
+        "create_file" => format!(
+            "{}\n--- content\n{}",
+            str_arg(args, "path"),
+            preview_block(&str_arg(args, "content"), 30, 1200)
+        ),
+        "run_command" => {
+            let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(30);
+            format!("$ {}\ntimeout: {timeout}s", str_arg(args, "command"))
+        }
+        _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
+    }
+}
+
+fn clip_preview(text: &str, max_chars: usize) -> String {
+    let single = text.replace(['\r', '\n'], " ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn preview_block(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mut clipped = false;
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        clipped = true;
+    }
+    let joined = lines.join("\n");
+    let mut out = if joined.chars().count() > max_chars {
+        clipped = true;
+        let mut s: String = joined.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    } else {
+        joined
+    };
+    if clipped {
+        out.push_str("\n… (truncated)");
+    }
+    out
 }
 
 fn str_arg(args: &Value, key: &str) -> String {
@@ -700,5 +765,38 @@ mod tests {
         assert!(formatted.contains("exit code: 0"));
         assert!(formatted.contains("stdout:\nok"));
         assert!(shell_argv("echo hi").len() == 3);
+
+        let edit = approval_details(
+            "edit_file",
+            &json!({
+                "path": "src/main.rs",
+                "old_string": "line1\nline2",
+                "new_string": "line1\nchanged",
+                "replace_all": true
+            }),
+        );
+        assert!(
+            edit.contains("--- old\nline1\nline2\n+++ new\nline1\nchanged"),
+            "{edit}"
+        );
+        assert!(edit.contains("replace all occurrences"));
+        let create = approval_details(
+            "create_file",
+            &json!({ "path": "new.txt", "content": "hello\nworld" }),
+        );
+        assert!(
+            create.contains("new.txt\n--- content\nhello\nworld"),
+            "{create}"
+        );
+        let run = approval_details(
+            "run_command",
+            &json!({ "command": "cargo test", "timeout": 60 }),
+        );
+        assert_eq!(run, "$ cargo test\ntimeout: 60s");
+        let long = approval_details(
+            "create_file",
+            &json!({ "path": "big.txt", "content": "x".repeat(5000) }),
+        );
+        assert!(long.contains("(truncated)"), "long detail must be clipped");
     }
 }

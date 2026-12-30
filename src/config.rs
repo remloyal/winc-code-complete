@@ -124,6 +124,7 @@ impl MultilineMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum ConfigIssue {
     MissingBaseUrl,
     MissingModel,

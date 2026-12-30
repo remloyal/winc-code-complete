@@ -2,7 +2,7 @@
 //! winc/writeFile) -> run_command (approval + winc/run) -> final reply, plus change review.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -429,6 +429,270 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             .ends_with("src/main.rs"),
         "keep: {keep_req}"
     );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn start_agent_host(addr: std::net::SocketAddr, root: &Path) -> HostClient {
+    let history_path = root.join("chat-history.json");
+    let mut host = HostClient::spawn(&history_path).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.1",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "dev.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 7, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+    })
+    .await;
+    host
+}
+
+#[tokio::test]
+async fn e2e_agent_always_allow_skips_repeat_approval() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_allow_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    hi();\n}\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_1",
+                    "edit_file",
+                    r#"{"path":"src/main.rs","old_string":"hi();","new_string":"hello();"}"#,
+                ),
+                1 => sse_tool_call(
+                    "call_2",
+                    "edit_file",
+                    r#"{"path":"src/main.rs","old_string":"fn main","new_string":"fn main_renamed"}"#,
+                ),
+                _ => sse_text("All done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Rename hi to hey" }
+    }))
+    .await;
+
+    // Approval card shows a readable old/new preview and the always-allow button.
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("tool_allow_all")
+                && msg.to_string().contains("edit src/main.rs")
+        })
+        .await;
+    let text = approval.to_string();
+    assert!(text.contains("--- old"), "approval detail: {text}");
+    assert!(text.contains("hello();"), "approval detail: {text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow_all" }
+    }))
+    .await;
+
+    // The second edit_file runs without another approval card.
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("All done.")
+            && msg.to_string().contains("agent_keep")
+    })
+    .await;
+
+    let writes: Vec<&Value> = host
+        .requests
+        .iter()
+        .filter(|r| r.get("method").and_then(Value::as_str) == Some("winc/writeFile"))
+        .collect();
+    assert_eq!(writes.len(), 2, "both edits should be written: {writes:?}");
+    assert!(writes[1]["params"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("fn main_renamed"));
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "expected 3 model calls");
+        let third = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(third.contains("Edited src/main.rs"), "{third}");
+        // No approval card was requested again: only one assistant tool call has tool_allow_all.
+        assert!(third.contains("call_2"), "{third}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_deny_reports_back_without_writing() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_deny_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_1",
+                    "create_file",
+                    r#"{"path":"notes.txt","content":"hello"}"#,
+                ),
+                _ => sse_text("Okay, I will not create it."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Create notes.txt" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("tool_deny")
+            && msg.to_string().contains("create notes.txt")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_deny" }
+    }))
+    .await;
+    let final_render = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Okay, I will not create it.")
+        })
+        .await;
+    let final_text = final_render.to_string();
+    assert!(
+        !final_text.contains("agent_keep"),
+        "denied write must not appear as a pending edit: {final_text}"
+    );
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| r.get("method").and_then(Value::as_str) == Some("winc/writeFile")),
+        "writeFile must not be called after deny"
+    );
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected 2 model calls");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(
+            second.contains("Denied by user. Do not retry this action."),
+            "deny result must be reported to the model: {second}"
+        );
+    }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

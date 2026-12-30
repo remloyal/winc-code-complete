@@ -648,10 +648,8 @@ fn parse_python_import(line: &str) -> Vec<(String, usize)> {
         }
     } else if let Some(rest) = line.strip_prefix("import ") {
         for item in rest.split(',') {
-            let module = item.trim().split_whitespace().next().unwrap_or("");
-            if !module.is_empty() && module.contains('.') {
-                out.push((module.to_owned(), 0));
-            } else if !module.is_empty() {
+            let module = item.split_whitespace().next().unwrap_or("");
+            if !module.is_empty() {
                 out.push((module.to_owned(), 0));
             }
         }

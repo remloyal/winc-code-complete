@@ -19,6 +19,7 @@ impl CompletionCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn make_key(
         provider: &str,
         base_url: &str,

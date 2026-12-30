@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+### Agent & Chat polish
+- **Readable approval details**: the approval card now shows old/new line previews for `edit_file`, a content preview for `create_file`, and command + timeout for `run_command` (clipped) instead of raw JSON.
+- **Always allow**: new `Always allow` / `总是允许` button on the approval card auto-approves that tool for the rest of the conversation (reset by New, Clear, switching conversations, or toggling the mode).
+- **Interrupted turns are repaired**: before each model request, dangling tool calls without results and orphan tool results are dropped, so sending a new message after Stop or an error mid-agent-loop no longer produces invalid tool-call history.
+- **Write safety on Stop**: a `winc/writeFile` that succeeds after Stop is still recorded in the modified-files review card; Stop now shows a localized notice.
+- **Localization**: remaining tooltips (`Stop generating`, `Send message`, `Remove`) and the composer placeholder updated (includes `/doc`, `/refactor`, `/clear`).
+- Clippy clean (`cargo clippy --all-targets -- -D warnings`).
+
 ## 0.4.0
 
 ### Built-in Continue-style Agent (P3)
