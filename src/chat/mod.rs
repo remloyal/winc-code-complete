@@ -1,17 +1,36 @@
-//! Continue-style Chat panel: model streaming, context attach, slash commands,
-//! code apply and session history.
+//! Continue-style Chat panel and built-in Agent: model streaming, context attach,
+//! slash commands, tool calling with approvals, code apply and session history.
 
 pub mod llm;
 pub mod page;
 pub mod session;
+pub mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use session::{ApplyTarget, ChatSession};
+use session::{ApplyTarget, ChatSession, ContextItem, ToolCall};
+
+/// Tool call waiting for the user's allow/deny decision.
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    pub call: ToolCall,
+    pub args: Value,
+    pub summary: String,
+}
+
+/// A workspace file modified by the agent in the current session (awaiting keep/reject).
+#[derive(Debug, Clone)]
+pub struct EditedFile {
+    /// Local path passed to `winc/writeFile` (forward slashes).
+    pub abs: String,
+    /// Workspace-relative display path.
+    pub display: String,
+}
 
 #[derive(Debug)]
 pub enum ChatEditorPurpose {
@@ -32,6 +51,16 @@ pub struct ChatRuntime {
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
     pub task: Option<JoinHandle<()>>,
+
+    // Agent state
+    pub agent_mode: bool,
+    pub agent_turn_active: bool,
+    pub agent_steps: u32,
+    pub pending_tool_calls: VecDeque<ToolCall>,
+    pub pending_approval: Option<PendingApproval>,
+    pub edited_paths: Vec<EditedFile>,
+    pub turn_context: Vec<ContextItem>,
+    pub turn_expanded: String,
 }
 
 impl Default for ChatRuntime {
@@ -49,6 +78,14 @@ impl Default for ChatRuntime {
             apply_targets: HashMap::new(),
             pending_apply_target: None,
             task: None,
+            agent_mode: false,
+            agent_turn_active: false,
+            agent_steps: 0,
+            pending_tool_calls: VecDeque::new(),
+            pending_approval: None,
+            edited_paths: Vec::new(),
+            turn_context: Vec::new(),
+            turn_expanded: String::new(),
         }
     }
 }

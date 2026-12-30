@@ -41,6 +41,6 @@ pub enum WorkerEvent {
     },
     ChatDone {
         seq: u64,
-        result: Result<String, FimError>,
+        result: Result<crate::chat::llm::ChatTurnResult, FimError>,
     },
 }

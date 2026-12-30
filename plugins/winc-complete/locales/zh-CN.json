@@ -1,6 +1,6 @@
 {
   "plugin.name": "Winc Complete",
-  "plugin.description": "模型驱动的 FIM 行内代码补全与 Continue 风格对话面板（DeepSeek、Codestral、Ollama 或自定义 OpenAI 兼容端点）。",
+  "plugin.description": "模型驱动的 FIM 行内代码补全，以及 Continue 风格的对话与工具调用 Agent 面板（DeepSeek、Codestral、Ollama 或自定义 OpenAI 兼容端点）。",
   "setting.provider.title": "服务提供方",
   "setting.provider.description": "补全后端。",
   "setting.provider.option.deepseek": "DeepSeek",

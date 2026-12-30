@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+### Built-in Continue-style Agent (P3)
+- **Agent mode** toggle in the chat header (`Mode: Chat` / `Mode: Agent`): sends the OpenAI/Ollama `tools` schema with each request and runs a tool-calling loop (up to 12 model steps per turn).
+- **Tools**: `read_file` (numbered lines, line ranges, prefers open editor buffers), `list_dir`, `grep_search` (substring, case option), `file_glob` (globset, respects `.gitignore`/hidden), `edit_file` (unique find-and-replace with CRLF handling), `create_file`, and `run_command` (shell via `winc/run`, 1–120s timeout, output truncated).
+- **Workspace safety**: paths resolved inside the workspace only (canonicalized, `..` escapes rejected); built-in sensitive files and `.winc-completeignore` are blocked for reads and writes.
+- **Approvals**: `edit_file`, `create_file` and `run_command` pause with an approval card showing the tool and pretty-printed arguments (`Allow once` / `Deny`); denied calls are reported back to the model and not retried.
+- **Change review**: writes go through `winc/writeFile` (staged by Winc); edited files are listed with `Keep changes` / `Undo changes` buttons backed by `winc/keepChanges` / `winc/rejectChanges`.
+- **UI**: tool-call cards, tool-result cards, approval card, modified-files review card, streaming updates for agent rounds; `Stop` cancels the whole turn (pending tool calls and approvals included).
+- **Permissions**: adds broad `process` permission so approved `run_command` calls can execute through `winc/run` (previously only the plugin's own binary was allowed).
+- **Chat input**: composer textarea increased to 5 lines (`minLines: 5`).
+
 ## 0.3.0
 
 ### Continue-style Chat panel (P2)

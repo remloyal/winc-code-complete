@@ -6,13 +6,14 @@
   "id": "dev.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
   "permissions": [
     "file",
     "edit",
+    "process",
     {
       "kind": "process",
       "command": "${plugin:dir}/.winc-bin/winc-complete"

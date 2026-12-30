@@ -1,16 +1,24 @@
 //! Streaming chat completion client (OpenAI-compatible `/chat/completions` and
 //! Ollama native `/api/chat`), resolving the `chat` role from config or settings.
 
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::autocomplete::generate::{FimError, TokenUsage};
-use crate::chat::session::ChatMessage;
+use crate::chat::session::{ChatMessage, ToolCall};
 use crate::config::{
     load_role, Provider, ALLOWED_SECRET_KEYS, CODESTRAL_DEFAULT_BASE, OLLAMA_DEFAULT_BASE,
 };
+
+/// Result of one chat completion turn: assistant prose and/or requested tool calls.
+#[derive(Debug, Clone, Default)]
+pub struct ChatTurnResult {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
 
 pub const DEEPSEEK_CHAT_BASE: &str = "https://api.deepseek.com";
 pub const DEEPSEEK_DEFAULT_CHAT_MODEL: &str = "deepseek-flash";
@@ -169,8 +177,9 @@ impl ChatClient {
         cfg: &ChatModelConfig,
         api_key: &str,
         messages: &[ChatMessage],
+        tools: Option<&Value>,
         mut on_delta: F,
-    ) -> Result<String, FimError>
+    ) -> Result<ChatTurnResult, FimError>
     where
         F: FnMut(&str),
     {
@@ -191,22 +200,23 @@ impl ChatClient {
         for (idx, model) in candidates.iter().enumerate() {
             let mut emitted = false;
             let attempt = self
-                .attempt(cfg, model, api_key, messages, &mut |delta| {
+                .attempt(cfg, model, api_key, messages, tools, &mut |delta| {
                     emitted = true;
                     on_delta(delta);
                 })
                 .await;
             match attempt {
-                Ok((text, usage)) => {
+                Ok((turn, usage)) => {
                     if let Some(u) = usage {
                         crate::log_debug!(
-                            "chat usage: prompt={} out={} model={}",
+                            "chat usage: prompt={} out={} model={} tools={}",
                             u.prompt_tokens,
                             u.completion_tokens,
-                            model
+                            model,
+                            turn.tool_calls.len()
                         );
                     }
-                    return Ok(text);
+                    return Ok(turn);
                 }
                 Err(error) => {
                     let can_retry = !emitted
@@ -234,8 +244,9 @@ impl ChatClient {
         model: &str,
         api_key: &str,
         messages: &[ChatMessage],
+        tools: Option<&Value>,
         on_delta: &mut F,
-    ) -> Result<(String, Option<TokenUsage>), FimError>
+    ) -> Result<(ChatTurnResult, Option<TokenUsage>), FimError>
     where
         F: FnMut(&str),
     {
@@ -244,20 +255,29 @@ impl ChatClient {
             return Err(FimError::Network("invalid chat base URL".to_owned()));
         }
         let is_ollama_native = endpoint.ends_with("/api/chat");
+        let wire_messages: Vec<Value> = messages.iter().map(ChatMessage::to_wire).collect();
         let mut builder = self.http.post(&endpoint);
         if is_ollama_native {
-            builder = builder.json(&json!({
+            let mut body = json!({
                 "model": model,
-                "messages": messages,
+                "messages": wire_messages,
                 "stream": true,
                 "options": { "temperature": 0.2, "num_predict": 4096 }
-            }));
+            });
+            if let Some(tools) = tools {
+                body["tools"] = tools.clone();
+            }
+            builder = builder.json(&body);
         } else {
-            builder = builder.header("Accept", "text/event-stream").json(&json!({
+            let mut body = json!({
                 "model": model,
-                "messages": messages,
+                "messages": wire_messages,
                 "stream": true
-            }));
+            });
+            if let Some(tools) = tools {
+                body["tools"] = tools.clone();
+            }
+            builder = builder.header("Accept", "text/event-stream").json(&body);
         }
         if cfg.provider != Provider::Ollama && !api_key.trim().is_empty() {
             builder = builder.bearer_auth(api_key.trim());
@@ -292,16 +312,29 @@ impl ChatClient {
                 .map_err(|e| FimError::Network(e.to_string()))?;
             let value: Value =
                 serde_json::from_str(&text).map_err(|e| FimError::Network(e.to_string()))?;
-            let (content, usage) = extract_chat_json(&value, is_ollama_native);
-            return Ok((content.unwrap_or_default(), usage));
+            let (content, complete_tools, usage) = extract_chat_json(&value, is_ollama_native);
+            let tool_calls = complete_tools
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| ToolCall {
+                    id: format!("call_{}", i + 1),
+                    name: c.name,
+                    arguments: c.arguments,
+                })
+                .collect();
+            return Ok((
+                ChatTurnResult {
+                    content: content.unwrap_or_default(),
+                    tool_calls,
+                },
+                usage,
+            ));
         }
 
         // Stream lines (SSE or Ollama NDJSON).
-        let started = Instant::now();
         let mut stream = response.bytes_stream();
         let mut line_buf = Vec::<u8>::new();
-        let mut acc = String::new();
-        let mut usage: Option<TokenUsage> = None;
+        let mut state = StreamState::default();
 
         loop {
             let Some(chunk_res) = stream.next().await else {
@@ -318,47 +351,114 @@ impl ChatClient {
                 }
                 let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
                 line_buf.clear();
-                match parse_chat_stream_line(&line, is_ollama_native) {
-                    ChatStreamEvent::Done => return Ok((acc, usage)),
-                    ChatStreamEvent::Chunk {
-                        delta,
-                        usage: chunk_usage,
-                        done,
-                    } => {
-                        if let Some(u) = chunk_usage {
-                            usage = Some(u);
-                        }
-                        if let Some(d) = delta {
-                            if !d.is_empty() {
-                                acc.push_str(&d);
-                                on_delta(&d);
-                            }
-                        }
-                        if done {
-                            return Ok((acc, usage));
-                        }
-                    }
-                    ChatStreamEvent::Ignore => {}
+                if state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta) {
+                    let usage = state.usage.clone();
+                    return Ok((state.finish(), usage));
                 }
             }
         }
-        let _ = started;
         if !line_buf.is_empty() {
             let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
-            if let ChatStreamEvent::Chunk {
-                delta, usage: u, ..
-            } = parse_chat_stream_line(&line, is_ollama_native)
-            {
-                if let Some(u) = u {
-                    usage = Some(u);
+            let _ = state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta);
+        }
+        let usage = state.usage.clone();
+        Ok((state.finish(), usage))
+    }
+}
+
+#[derive(Default)]
+struct ToolCallAccum {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+struct ToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompleteToolCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct StreamState {
+    acc: String,
+    usage: Option<TokenUsage>,
+    tool_acc: BTreeMap<usize, ToolCallAccum>,
+    complete_tools: Vec<CompleteToolCall>,
+}
+
+impl StreamState {
+    /// Returns `true` when the stream is logically done.
+    fn push<F: FnMut(&str)>(&mut self, event: ChatStreamEvent, on_delta: &mut F) -> bool {
+        match event {
+            ChatStreamEvent::Done => true,
+            ChatStreamEvent::Ignore => false,
+            ChatStreamEvent::Chunk {
+                delta,
+                usage,
+                done,
+                tool_deltas,
+                complete_tools,
+            } => {
+                if let Some(u) = usage {
+                    self.usage = Some(u);
                 }
                 if let Some(d) = delta {
-                    acc.push_str(&d);
-                    on_delta(&d);
+                    if !d.is_empty() {
+                        self.acc.push_str(&d);
+                        on_delta(&d);
+                    }
                 }
+                for td in tool_deltas {
+                    let entry = self.tool_acc.entry(td.index).or_default();
+                    if let Some(id) = td.id {
+                        entry.id = Some(id);
+                    }
+                    if let Some(name) = td.name {
+                        entry.name.push_str(&name);
+                    }
+                    if let Some(arguments) = td.arguments {
+                        entry.arguments.push_str(&arguments);
+                    }
+                }
+                self.complete_tools.extend(complete_tools);
+                done
             }
         }
-        Ok((acc, usage))
+    }
+
+    fn finish(self) -> ChatTurnResult {
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        for (idx, acc) in self.tool_acc {
+            if acc.name.is_empty() {
+                continue;
+            }
+            tool_calls.push(ToolCall {
+                id: acc.id.unwrap_or_else(|| format!("call_{idx}")),
+                name: acc.name,
+                arguments: acc.arguments,
+            });
+        }
+        if tool_calls.is_empty() {
+            for (i, c) in self.complete_tools.into_iter().enumerate() {
+                tool_calls.push(ToolCall {
+                    id: format!("call_{}", i + 1),
+                    name: c.name,
+                    arguments: c.arguments,
+                });
+            }
+        }
+        ChatTurnResult {
+            content: self.acc,
+            tool_calls,
+        }
     }
 }
 
@@ -367,6 +467,8 @@ enum ChatStreamEvent {
         delta: Option<String>,
         usage: Option<TokenUsage>,
         done: bool,
+        tool_deltas: Vec<ToolCallDelta>,
+        complete_tools: Vec<CompleteToolCall>,
     },
     Done,
     Ignore,
@@ -380,12 +482,14 @@ fn parse_chat_stream_line(line: &str, is_ollama: bool) -> ChatStreamEvent {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             return ChatStreamEvent::Ignore;
         };
-        let (content, usage) = extract_chat_json(&val, true);
+        let (content, complete_tools, usage) = extract_chat_json(&val, true);
         let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
         return ChatStreamEvent::Chunk {
             delta: content,
             usage,
             done,
+            tool_deltas: Vec::new(),
+            complete_tools,
         };
     }
     let Some(payload) = line.strip_prefix("data:") else {
@@ -405,15 +509,53 @@ fn parse_chat_stream_line(line: &str, is_ollama: bool) -> ChatStreamEvent {
         .pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let mut tool_deltas = Vec::new();
+    if let Some(arr) = val
+        .pointer("/choices/0/delta/tool_calls")
+        .and_then(Value::as_array)
+    {
+        for (pos, item) in arr.iter().enumerate() {
+            let index = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(pos);
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let name = item
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let arguments = item
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            tool_deltas.push(ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
     let usage = parse_usage(val.get("usage"));
     ChatStreamEvent::Chunk {
         delta,
         usage,
         done: false,
+        tool_deltas,
+        complete_tools: Vec::new(),
     }
 }
 
-fn extract_chat_json(val: &Value, is_ollama: bool) -> (Option<String>, Option<TokenUsage>) {
+fn extract_chat_json(
+    val: &Value,
+    is_ollama: bool,
+) -> (Option<String>, Vec<CompleteToolCall>, Option<TokenUsage>) {
     let content = val
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -428,6 +570,35 @@ fn extract_chat_json(val: &Value, is_ollama: bool) -> (Option<String>, Option<To
                 None
             }
         });
+    let mut tools = Vec::new();
+    let tool_calls = val
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            if is_ollama {
+                val.pointer("/message/tool_calls").and_then(Value::as_array)
+            } else {
+                None
+            }
+        });
+    if let Some(arr) = tool_calls {
+        for item in arr {
+            let name = item
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = match item.pointer("/function/arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => "{}".to_owned(),
+            };
+            tools.push(CompleteToolCall { name, arguments });
+        }
+    }
     let usage = parse_usage(val.get("usage")).or_else(|| {
         let prompt = val
             .get("prompt_eval_count")
@@ -441,7 +612,7 @@ fn extract_chat_json(val: &Value, is_ollama: bool) -> (Option<String>, Option<To
             cache_miss_tokens: prompt,
         })
     });
-    (content, usage)
+    (content, tools, usage)
 }
 
 fn parse_usage(usage: Option<&Value>) -> Option<TokenUsage> {
@@ -533,6 +704,23 @@ mod tests {
         assert_eq!(chat.model, "qwen3:8b");
         assert_eq!(chat.api_key_secret.as_deref(), Some("deepseekApiKey"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn accumulates_streamed_tool_call_deltas() {
+        let mut state = StreamState::default();
+        let mut deltas = String::new();
+        let mut cb = |d: &str| deltas.push_str(d);
+        let line1 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#;
+        let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+        assert!(!state.push(parse_chat_stream_line(line1, false), &mut cb));
+        assert!(!state.push(parse_chat_stream_line(line2, false), &mut cb));
+        let turn = state.finish();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call_9");
+        assert_eq!(turn.tool_calls[0].name, "read_file");
+        assert_eq!(turn.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert!(deltas.is_empty());
     }
 
     #[test]

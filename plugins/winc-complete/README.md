@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`dev.winc-complete`, v0.3.0): FIM autocomplete + Continue-style Chat panel (P0–P2).
+> Development preview (`dev.winc-complete`, v0.4.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
 
 ## Features
 
@@ -32,6 +32,26 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - Replies containing fenced code blocks show an **Apply code** button that replaces the attached selection (or the current editor selection/caret) with the first code block; edits are one undo unit (`Ctrl+Z`).
 - **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
 - Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
+
+## Agent Mode (P3)
+
+Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Agent mode the chat model can call tools (requires a model with tool-calling support, e.g. `deepseek-chat`/`deepseek-flash`):
+
+| Tool | Approval | Description |
+| --- | --- | --- |
+| `read_file` | auto | Read numbered lines (optional `start_line`/`end_line`); prefers the open editor buffer |
+| `list_dir` | auto | List a workspace directory |
+| `grep_search` | auto | Substring search across workspace files (`path`, `case_sensitive`) |
+| `file_glob` | auto | Find files by glob (`**/*.rs`) |
+| `edit_file` | **yes** | Replace a unique `old_string` with `new_string` (`replace_all` supported) |
+| `create_file` | **yes** | Create a new file with content (fails if it exists) |
+| `run_command` | **yes** | Run a shell command in the workspace root (`winc/run`, timeout 1–120 s) |
+
+- Write/command tools pause with an approval card showing the tool and its arguments; choose **Allow once** or **Deny**. Denied calls are reported back to the model.
+- File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
+- Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
+- Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
+- This adds broad `process` permission so approved `run_command` calls can run; commands only execute after your approval.
 
 ## Shortcuts & Status Bar
 
@@ -84,7 +104,7 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 
 - `file` — read the active document and workspace files for context.
 - `edit` — required by Winc to show inline ghost text (`winc/setGhostText`); the plugin never writes files.
-- `process` — runs the local `.winc-bin/winc-complete` engine over stdio JSON-RPC.
+- `process` — runs the local `.winc-bin/winc-complete` engine over stdio JSON-RPC, and (Agent mode) approved `run_command` shell commands through Winc's `winc/run`.
 - Sensitive files (`.env*`, keys/certificates, `id_rsa*`, config/script files named like `secret*`/`credential*`/`password*`, and `.git/`, `node_modules/`, `target/`, `.venv/`, `venv/`) never trigger completions, so their content is never sent to a model provider.
 - Add a `.winc-completeignore` file (gitignore syntax) to the workspace root to keep additional paths out of completions and cross-file context; it is reloaded automatically when saved.
 - When using a remote provider, the code prefix/suffix around the cursor, cross-file snippets, and LSP-resolved definitions are sent to that provider's API. Ollama stays on your machine.

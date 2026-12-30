@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`dev.winc-complete`，v0.3.0）：FIM 补全 + Continue 风格对话面板（P0–P2）。
+> 开发预览（`dev.winc-complete`，v0.4.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
 
 ## 功能
 
@@ -32,6 +32,26 @@
 - 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
 - **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
 - 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
+
+## Agent 模式（P3）
+
+点击对话面板顶部的 **`模式：Chat`** 切换到 **`模式：Agent`**。Agent 模式下模型可以调用工具（需要支持工具调用的模型，如 `deepseek-chat`/`deepseek-flash`）：
+
+| 工具 | 审批 | 说明 |
+| --- | --- | --- |
+| `read_file` | 自动 | 读取带行号的文本（可选 `start_line`/`end_line`）；优先读取编辑器中的未保存内容 |
+| `list_dir` | 自动 | 列出工作区目录 |
+| `grep_search` | 自动 | 在工作区文件中按子串搜索（`path`、`case_sensitive`） |
+| `file_glob` | 自动 | 按 glob 查找文件（`**/*.rs`） |
+| `edit_file` | **需批准** | 将唯一的 `old_string` 替换为 `new_string`（支持 `replace_all`） |
+| `create_file` | **需批准** | 新建文件（已存在则失败） |
+| `run_command` | **需批准** | 在工作区根目录运行 shell 命令（`winc/run`，超时 1–120 秒） |
+
+- 写文件/运行命令前会弹出审批卡片，显示工具名与格式化参数，可选 **允许一次** 或 **拒绝**；被拒绝的调用会告知模型且不会重试。
+- 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，可点 **保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`）。
+- 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
+- 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
+- 为允许已批准的 `run_command` 通过 `winc/run` 执行，插件新增了广泛的 `process` 权限；命令只有在您批准后才会执行。
 
 ## 快捷键与状态栏
 
@@ -84,7 +104,7 @@
 
 - `file` — 读取当前文档与工作区文件作为上下文。
 - `edit` — Winc 显示行内幽灵文本（`winc/setGhostText`）所需；插件不会写文件。
-- `process` — 通过 stdio JSON-RPC 运行本地 `.winc-bin/winc-complete` 引擎。
+- `process` — 通过 stdio JSON-RPC 运行本地 `.winc-bin/winc-complete` 引擎，并在 Agent 模式下经 Winc `winc/run` 执行已批准的 `run_command` 命令。
 - 敏感文件（`.env*`、密钥/证书、`id_rsa*`、`secret*`/`credential*`/`password*` 等配置或脚本，以及 `.git/`、`node_modules/`、`target/`、`.venv/`、`venv/`）不会触发补全，内容不会发往模型服务。
 - 可在工作区根目录放置 `.winc-completeignore`（gitignore 语法），让额外路径不参与补全与跨文件上下文；保存后自动重载。
 - 使用远程提供方时，光标前后的代码前缀/后缀、跨文件片段以及 LSP 解析出的定义会发送至对应 API；Ollama 完全在本机运行。

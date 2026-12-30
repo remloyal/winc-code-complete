@@ -1,0 +1,704 @@
+//! Built-in agent tools: OpenAI/Ollama function schemas plus workspace-bounded file
+//! helpers (read/list/grep/glob/edit/create) and shell command formatting.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use globset::Glob;
+use ignore::WalkBuilder;
+use serde_json::{json, Value};
+
+use crate::host::documents::DocumentStore;
+use crate::privacy::SensitiveMatcher;
+
+pub const MAX_AGENT_STEPS: u32 = 12;
+pub const MAX_TOOL_RESULT_CHARS: usize = 12_000;
+
+pub fn tool_schemas() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file in the workspace. Returns numbered lines. Use start_line/end_line (1-based, inclusive) for large files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path relative to the workspace root." },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "end_line": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and directories in a workspace directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Directory relative to the workspace root. Defaults to the root." }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Search for a text substring in workspace files. Returns path:line: text matches.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string", "description": "Optional file or directory relative to the workspace root." },
+                        "case_sensitive": { "type": "boolean" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "file_glob",
+                "description": "Find workspace files matching a glob pattern such as '**/*.rs' or 'src/*.py'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string", "description": "Optional directory relative to the workspace root." }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Replace an exact text occurrence in an existing workspace file. old_string must be unique unless replace_all is true. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_file",
+                "description": "Create a new file in the workspace with the given content. Fails if the file already exists. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command in the workspace root and return exit code, stdout and stderr. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeout": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Timeout in seconds (default 30)." }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }
+    ])
+}
+
+pub fn needs_approval(name: &str) -> bool {
+    matches!(name, "edit_file" | "create_file" | "run_command")
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "grep_search"
+            | "file_glob"
+            | "edit_file"
+            | "create_file"
+            | "run_command"
+    )
+}
+
+pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
+    let root_line = match workspace_root {
+        Some(root) => format!("Workspace root: {}", root.display()),
+        None => "No workspace folder is open; file tools will fail.".to_owned(),
+    };
+    format!(
+        "You are a coding agent inside the Winc editor. You can call tools to inspect and modify the workspace.\n\
+         {root_line}\n\
+         Rules:\n\
+         - Use paths relative to the workspace root.\n\
+         - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
+         - Use edit_file with a unique old_string for changes; use create_file for new files.\n\
+         - Some tools require user approval; if a call is denied, do not retry it.\n\
+         - After changes, summarize what changed and why. Keep answers concise; use fenced code blocks when helpful."
+    )
+}
+
+pub fn summarize_args(name: &str, args: &Value) -> String {
+    match name {
+        "read_file" => format!("read {}", str_arg(args, "path")),
+        "list_dir" => format!("list {}", str_arg(args, "path")),
+        "grep_search" => format!("grep {:?}", str_arg(args, "pattern")),
+        "file_glob" => format!("glob {:?}", str_arg(args, "pattern")),
+        "edit_file" => format!("edit {}", str_arg(args, "path")),
+        "create_file" => format!("create {}", str_arg(args, "path")),
+        "run_command" => format!("$ {}", str_arg(args, "command")),
+        other => other.to_owned(),
+    }
+}
+
+fn str_arg(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Resolves `input` inside `root`, canonicalizing existing paths (or the nearest existing
+/// ancestor for new files) so `..` escapes and symlinks outside the workspace are rejected.
+pub fn resolve_path(root: &Path, input: &str) -> Result<PathBuf, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("path is required".to_owned());
+    }
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root unavailable: {e}"))?;
+    let candidate = Path::new(input);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root_canon.join(candidate)
+    };
+    let resolved = if joined.exists() {
+        joined
+            .canonicalize()
+            .map_err(|e| format!("invalid path: {e}"))?
+    } else {
+        let parent = joined.parent().ok_or_else(|| "invalid path".to_owned())?;
+        let mut existing = parent.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+                return Err("invalid path".to_owned());
+            };
+            tail.push(name);
+            let Some(next) = existing.parent().map(Path::to_path_buf) else {
+                return Err("invalid path".to_owned());
+            };
+            existing = next;
+        }
+        let base = existing
+            .canonicalize()
+            .map_err(|e| format!("invalid path: {e}"))?;
+        let mut result = base;
+        for part in tail.into_iter().rev() {
+            result.push(part);
+        }
+        if let Some(name) = joined.file_name() {
+            if result.file_name() != Some(name) {
+                result.push(name);
+            }
+        }
+        result
+    };
+    if !resolved.starts_with(&root_canon) {
+        return Err("path is outside the workspace".to_owned());
+    }
+    Ok(resolved)
+}
+
+/// Display path relative to the workspace root with forward slashes.
+pub fn display_rel(root: &Path, resolved: &Path) -> String {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    resolved
+        .strip_prefix(&root_canon)
+        .unwrap_or(resolved)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn blocked(root: &Path, root_canon: &Path, resolved: &Path, sensitive: &SensitiveMatcher) -> bool {
+    let rel = resolved.strip_prefix(root_canon).unwrap_or(resolved);
+    let check = root.join(rel);
+    let name = check.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    sensitive.is_sensitive(Some(&check), name)
+}
+
+/// Reads a file's current text: prefers an open editor buffer (including unsaved edits).
+pub fn read_file_text(
+    _root: &Path,
+    resolved: &Path,
+    docs: &DocumentStore,
+) -> Result<String, String> {
+    if let Some(doc) = docs.iter().find(|(_, d)| {
+        d.path
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p == resolved)
+    }) {
+        return Ok(doc.1.rope.to_string());
+    }
+    let meta = fs::metadata(resolved).map_err(|e| format!("cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a file".to_owned());
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("file is larger than 2 MiB".to_owned());
+    }
+    fs::read_to_string(resolved).map_err(|e| format!("cannot read file as UTF-8 text: {e}"))
+}
+
+pub fn execute_read_tool(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    docs: &DocumentStore,
+    sensitive: &SensitiveMatcher,
+) -> Result<String, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("workspace root unavailable: {e}"))?;
+    match name {
+        "read_file" => {
+            let resolved = resolve_path(root, &str_arg(args, "path"))?;
+            if blocked(root, &root_canon, &resolved, sensitive) {
+                return Err("blocked by privacy policy".to_owned());
+            }
+            let text = read_file_text(root, &resolved, docs)?;
+            let total = text.lines().count().max(1);
+            let start = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|n| n.max(1) as usize)
+                .unwrap_or(1);
+            let end = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or_else(|| (start + 399).min(total));
+            let end = end.min(total).max(start);
+            let mut out = String::new();
+            for (idx, line) in text.lines().enumerate() {
+                let n = idx + 1;
+                if n < start {
+                    continue;
+                }
+                if n > end {
+                    break;
+                }
+                out.push_str(&format!("{n}: {line}\n"));
+            }
+            if end < total {
+                out.push_str(&format!(
+                    "... ({} more lines; total {total})\n",
+                    total - end
+                ));
+            }
+            Ok(truncate_output(&out, MAX_TOOL_RESULT_CHARS))
+        }
+        "list_dir" => {
+            let input = str_arg(args, "path");
+            let dir = if input.trim().is_empty() {
+                root_canon.clone()
+            } else {
+                resolve_path(root, &input)?
+            };
+            if blocked(root, &root_canon, &dir, sensitive) {
+                return Err("blocked by privacy policy".to_owned());
+            }
+            if !dir.is_dir() {
+                return Err("not a directory".to_owned());
+            }
+            let mut entries: Vec<(bool, String)> = Vec::new();
+            for entry in fs::read_dir(&dir).map_err(|e| format!("cannot list directory: {e}"))? {
+                let Ok(entry) = entry else { continue };
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if blocked(root, &root_canon, &path, sensitive) {
+                    continue;
+                }
+                let is_dir = path.is_dir();
+                entries.push((is_dir, if is_dir { format!("{name}/") } else { name }));
+            }
+            entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            entries.truncate(200);
+            let out: Vec<String> = entries.into_iter().map(|(_, n)| n).collect();
+            Ok(if out.is_empty() {
+                "(empty directory)".to_owned()
+            } else {
+                out.join("\n")
+            })
+        }
+        "grep_search" => {
+            let pattern = str_arg(args, "pattern");
+            if pattern.is_empty() {
+                return Err("pattern is required".to_owned());
+            }
+            let case_sensitive = args
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let needle = if case_sensitive {
+                pattern.clone()
+            } else {
+                pattern.to_lowercase()
+            };
+            let input = str_arg(args, "path");
+            let target = if input.trim().is_empty() {
+                root_canon.clone()
+            } else {
+                resolve_path(root, &input)?
+            };
+            let files: Vec<PathBuf> = if target.is_file() {
+                vec![target]
+            } else {
+                WalkBuilder::new(&target)
+                    .hidden(true)
+                    .git_ignore(true)
+                    .max_depth(Some(16))
+                    .build()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                    .map(|e| e.into_path())
+                    .collect()
+            };
+            let mut matches: Vec<String> = Vec::new();
+            for file in files {
+                if matches.len() >= 60 {
+                    break;
+                }
+                if blocked(root, &root_canon, &file, sensitive) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&file) else {
+                    continue;
+                };
+                if meta.len() > 512 * 1024 {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&file) else {
+                    continue;
+                };
+                let rel = display_rel(root, &file);
+                for (idx, line) in text.lines().enumerate() {
+                    let hit = if case_sensitive {
+                        line.contains(&needle)
+                    } else {
+                        line.to_lowercase().contains(&needle)
+                    };
+                    if hit {
+                        let trimmed: String = line.trim().chars().take(200).collect();
+                        matches.push(format!("{rel}:{}: {trimmed}", idx + 1));
+                        if matches.len() >= 60 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if matches.is_empty() {
+                Ok(format!("No matches for {:?}", pattern))
+            } else {
+                Ok(truncate_output(&matches.join("\n"), MAX_TOOL_RESULT_CHARS))
+            }
+        }
+        "file_glob" => {
+            let pattern = str_arg(args, "pattern");
+            if pattern.is_empty() {
+                return Err("pattern is required".to_owned());
+            }
+            let glob = Glob::new(&pattern).map_err(|e| format!("invalid glob: {e}"))?;
+            let matcher = glob.compile_matcher();
+            let input = str_arg(args, "path");
+            let base = if input.trim().is_empty() {
+                root_canon.clone()
+            } else {
+                resolve_path(root, &input)?
+            };
+            let mut found: Vec<String> = Vec::new();
+            for entry in WalkBuilder::new(&base)
+                .hidden(true)
+                .git_ignore(true)
+                .max_depth(Some(16))
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            {
+                let path = entry.into_path();
+                if blocked(root, &root_canon, &path, sensitive) {
+                    continue;
+                }
+                let rel_root = path
+                    .strip_prefix(&root_canon)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let rel_base = path
+                    .strip_prefix(&base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if matcher.is_match(&rel_root) || matcher.is_match(&rel_base) {
+                    found.push(rel_root);
+                    if found.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+            found.sort();
+            Ok(if found.is_empty() {
+                format!("No files match {:?}", pattern)
+            } else {
+                found.join("\n")
+            })
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+/// Applies a find-and-replace edit to `current`. Handles CRLF files by matching in LF form
+/// and converting back.
+pub fn apply_edit_text(
+    current: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<String, String> {
+    if old.is_empty() {
+        return Err("old_string must not be empty".to_owned());
+    }
+    match apply_edit_exact(current, old, new, replace_all) {
+        Ok(edited) => Ok(edited),
+        Err(err) => {
+            if current.contains("\r\n") {
+                let lf = current.replace("\r\n", "\n");
+                let old_lf = old.replace("\r\n", "\n");
+                let new_lf = new.replace("\r\n", "\n");
+                if let Ok(edited_lf) = apply_edit_exact(&lf, &old_lf, &new_lf, replace_all) {
+                    return Ok(edited_lf.replace('\n', "\r\n"));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn apply_edit_exact(
+    current: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<String, String> {
+    let count = current.match_indices(old).count();
+    if count == 0 {
+        return Err("old_string was not found in the file".to_owned());
+    }
+    if count > 1 && !replace_all {
+        return Err(format!(
+            "old_string appears {count} times; provide more context to make it unique or set replace_all=true"
+        ));
+    }
+    Ok(if replace_all {
+        current.replace(old, new)
+    } else {
+        current.replacen(old, new, 1)
+    })
+}
+
+pub fn shell_argv(command: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec!["cmd".to_owned(), "/C".to_owned(), command.to_owned()]
+    } else {
+        vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()]
+    }
+}
+
+pub fn format_run_result(result: &Value) -> String {
+    let code = result
+        .get("code")
+        .and_then(Value::as_i64)
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "null".to_owned());
+    let timed_out = result
+        .get("timedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stdout = result.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let stderr = result.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let mut out = format!(
+        "exit code: {code}{}\n",
+        if timed_out { " (timed out)" } else { "" }
+    );
+    if !stdout.trim().is_empty() {
+        out.push_str("stdout:\n");
+        out.push_str(stdout);
+        out.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        out.push_str("stderr:\n");
+        out.push_str(stderr);
+        out.push('\n');
+    }
+    truncate_output(&out, 8000)
+}
+
+pub fn truncate_output(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n… (truncated)");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_ws(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("winc_complete_tools_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/secret.txt"), "fn hidden_secret() {}\n").unwrap();
+        fs::write(root.join(".winc-completeignore"), "src/secret.txt\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn schemas_and_approval_flags() {
+        let schemas = tool_schemas();
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"edit_file"));
+        assert!(names.contains(&"run_command"));
+        assert!(!needs_approval("read_file"));
+        assert!(needs_approval("edit_file"));
+        assert!(needs_approval("create_file"));
+        assert!(needs_approval("run_command"));
+    }
+
+    #[test]
+    fn resolves_workspace_paths_and_rejects_escapes() {
+        let root = temp_ws("paths");
+        let ok = resolve_path(&root, "src/main.rs").unwrap();
+        assert!(ok.ends_with("main.rs"));
+        assert!(resolve_path(&root, "../outside.txt").is_err());
+        assert!(resolve_path(&root, "").is_err());
+        let created = resolve_path(&root, "newdir/new_file.txt").unwrap();
+        assert!(created.starts_with(root.canonicalize().unwrap()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_list_grep_glob_and_privacy() {
+        let root = temp_ws("read");
+        let docs = DocumentStore::default();
+        let mut sensitive = SensitiveMatcher::new();
+        sensitive.set_workspace_root(Some(root.clone()));
+        sensitive.refresh();
+
+        let read = execute_read_tool(
+            "read_file",
+            &json!({ "path": "src/main.rs", "start_line": 2, "end_line": 2 }),
+            &root,
+            &docs,
+            &sensitive,
+        )
+        .unwrap();
+        assert!(read.contains("2:     println!(\"hi\");"), "read: {read}");
+
+        let list = execute_read_tool("list_dir", &json!({}), &root, &docs, &sensitive).unwrap();
+        assert!(list.contains("src/"), "list: {list}");
+
+        let grep = execute_read_tool(
+            "grep_search",
+            &json!({ "pattern": "println" }),
+            &root,
+            &docs,
+            &sensitive,
+        )
+        .unwrap();
+        assert!(grep.contains("src/main.rs:2"), "grep: {grep}");
+        assert!(
+            !grep.contains("secret"),
+            "ignored file must be skipped: {grep}"
+        );
+
+        let glob = execute_read_tool(
+            "file_glob",
+            &json!({ "pattern": "*.rs" }),
+            &root,
+            &docs,
+            &sensitive,
+        )
+        .unwrap();
+        assert!(glob.contains("src/main.rs"), "glob: {glob}");
+
+        let blocked = execute_read_tool(
+            "read_file",
+            &json!({ "path": "src/secret.txt" }),
+            &root,
+            &docs,
+            &sensitive,
+        );
+        assert!(blocked.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edits_and_command_results() {
+        let text = "a = 1\nb = 2\na = 1\n";
+        let out = apply_edit_text(text, "a = 1", "a = 9", false);
+        assert!(out.is_err());
+        let out = apply_edit_text(text, "a = 1", "a = 9", true).unwrap();
+        assert_eq!(out, "a = 9\nb = 2\na = 9\n");
+        assert!(apply_edit_text(text, "missing", "x", false).is_err());
+
+        let crlf = "one\r\ntwo\r\n";
+        let edited = apply_edit_text(crlf, "one\ntwo", "one\nthree", false).unwrap();
+        assert_eq!(edited, "one\r\nthree\r\n");
+
+        let result = json!({ "code": 0, "stdout": "ok\n", "stderr": "", "timedOut": false });
+        let formatted = format_run_result(&result);
+        assert!(formatted.contains("exit code: 0"));
+        assert!(formatted.contains("stdout:\nok"));
+        assert!(shell_argv("echo hi").len() == 3);
+    }
+}

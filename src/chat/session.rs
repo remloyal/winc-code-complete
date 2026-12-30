@@ -6,22 +6,35 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::rpc::Position;
 
 const MAX_CONVERSATIONS: usize = 20;
 const MAX_STORED_MESSAGES: usize = 60;
-const HISTORY_SENT_TURNS: usize = 20;
 const MAX_CONTEXT_CHARS: usize = 12_000;
 pub const CHAT_SYSTEM_PROMPT: &str =
     "You are a helpful coding assistant inside the Winc editor. Answer concisely. \
      When returning code that should replace or insert code, put it in a fenced code block \
      with language tag (for example ```rust). Do not wrap the whole answer in backticks.";
 
+/// A tool call requested by the model (OpenAI `tool_calls` item).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON argument string as produced by the model.
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -29,7 +42,59 @@ impl ChatMessage {
         Self {
             role: role.to_owned(),
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
+    }
+
+    pub fn assistant_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool_result(tool_call_id: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.to_owned()),
+        }
+    }
+
+    /// OpenAI/Ollama wire shape. Assistant messages with tool calls carry `content: null`
+    /// when they have no prose; tool messages carry `tool_call_id`.
+    pub fn to_wire(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("role".to_owned(), json!(self.role));
+        if self.role == "assistant" && !self.tool_calls.is_empty() {
+            if self.content.is_empty() {
+                map.insert("content".to_owned(), Value::Null);
+            } else {
+                map.insert("content".to_owned(), json!(self.content));
+            }
+            let calls: Vec<Value> = self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    })
+                })
+                .collect();
+            map.insert("tool_calls".to_owned(), Value::Array(calls));
+        } else {
+            map.insert("content".to_owned(), json!(self.content));
+        }
+        if let Some(id) = &self.tool_call_id {
+            map.insert("tool_call_id".to_owned(), json!(id));
+        }
+        Value::Object(map)
     }
 }
 
@@ -189,17 +254,15 @@ impl ChatSession {
         }
     }
 
-    /// Appends the user turn (expanding a slash command) and prepares the model messages.
-    /// Returns `(model_messages, clean_user_text)`; caller should clear `attached` on success.
-    pub fn begin_user_turn(&mut self, input: &str) -> Option<(Vec<ChatMessage>, String)> {
+    /// Appends the user turn (expanding a slash command), clears the draft and returns
+    /// `(expanded_text, attached_context)` so the caller can assemble model messages.
+    pub fn prepare_user_turn(&mut self, input: &str) -> Option<(String, Vec<ContextItem>)> {
         let raw = input.trim();
         if raw.is_empty() || self.streaming {
             return None;
         }
         let expanded = expand_slash_command(raw);
         let context = std::mem::take(&mut self.attached);
-        let model_content = build_user_content(&expanded, &context);
-
         self.current_mut()
             .messages
             .push(ChatMessage::new("user", expanded.clone()));
@@ -207,32 +270,68 @@ impl ChatSession {
             self.current_mut().title = short_title(&expanded);
         }
         self.current_mut().updated_at = unix_millis();
-
-        let history = &self.current().messages;
-        let start = history.len().saturating_sub(HISTORY_SENT_TURNS);
-        let mut model_messages = Vec::with_capacity(HISTORY_SENT_TURNS + 1);
-        model_messages.push(ChatMessage::new("system", CHAT_SYSTEM_PROMPT));
-        for m in &history[start..] {
-            if m.role != "user" && m.role != "assistant" {
-                continue;
-            }
-            model_messages.push(m.clone());
-        }
-        // Embed context into the last user message sent to the model (display stays clean).
-        let has_attached_blocks = model_content.len() > expanded.len();
-        if has_attached_blocks {
-            if let Some(last) = model_messages.last_mut() {
-                if last.role == "user" {
-                    last.content = model_content;
-                }
-            }
-        }
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
         self.trim_messages();
         self.save();
-        Some((model_messages, expanded))
+        Some((expanded, context))
+    }
+
+    /// Builds the model message list: system prompt + recent history (skipping leading
+    /// orphaned tool results) with `context` embedded into the newest user message.
+    pub fn build_model_messages(
+        &self,
+        system: &str,
+        max_messages: usize,
+        context: &[ContextItem],
+        expanded: &str,
+    ) -> Vec<ChatMessage> {
+        let history = &self.current().messages;
+        let mut start = history.len().saturating_sub(max_messages.max(1));
+        while start < history.len() && history[start].role == "tool" {
+            start += 1;
+        }
+        let mut out = Vec::with_capacity(history.len() - start + 1);
+        out.push(ChatMessage::new("system", system));
+        for message in &history[start..] {
+            out.push(message.clone());
+        }
+        if !context.is_empty() {
+            let idx = out
+                .iter()
+                .rposition(|m| m.role == "user" && m.content == expanded)
+                .or_else(|| out.iter().rposition(|m| m.role == "user"));
+            if let Some(idx) = idx {
+                out[idx].content = build_user_content(expanded, context);
+            }
+        }
+        out
+    }
+
+    /// Appends an assistant message that requested tools and clears the streaming buffer.
+    pub fn push_assistant_tool_calls(&mut self, content: String, tool_calls: Vec<ToolCall>) {
+        self.current_mut()
+            .messages
+            .push(ChatMessage::assistant_tool_calls(content, tool_calls));
+        self.current_mut().updated_at = unix_millis();
+        self.stream_buf.clear();
+        self.trim_messages();
+        self.save();
+    }
+
+    /// Appends a tool result message for `tool_call_id`.
+    pub fn push_tool_result(&mut self, tool_call_id: &str, content: &str) {
+        self.current_mut()
+            .messages
+            .push(ChatMessage::tool_result(tool_call_id, content));
+        self.current_mut().updated_at = unix_millis();
+        self.trim_messages();
+        self.save();
+    }
+
+    pub fn set_stream_buf(&mut self, text: &str) {
+        self.stream_buf = text.to_owned();
     }
 
     pub fn begin_stream(&mut self) {
@@ -448,13 +547,14 @@ mod tests {
             code: "fn f() {}".into(),
             target: None,
         });
-        let (model_msgs, clean) = session.begin_user_turn("return a").unwrap();
-        assert_eq!(clean, "return a");
+        let (expanded, context) = session.prepare_user_turn("return a").unwrap();
+        assert_eq!(expanded, "return a");
         // UI history has clean user text, model payload carries the code block.
         assert_eq!(
             session.current().messages.last().unwrap().content,
             "return a"
         );
+        let model_msgs = session.build_model_messages(CHAT_SYSTEM_PROMPT, 20, &context, &expanded);
         let last = model_msgs.last().unwrap();
         assert!(last.content.contains("fn f() {}"));
         assert!(last.content.contains("return a"));
@@ -466,7 +566,7 @@ mod tests {
     #[test]
     fn streaming_and_persistence_roundtrip() {
         let (path, mut session) = temp_session("persist");
-        session.begin_user_turn("hello").unwrap();
+        session.prepare_user_turn("hello").unwrap();
         session.begin_stream();
         session.append_delta("partial ");
         session.append_delta("reply");
@@ -482,6 +582,26 @@ mod tests {
         assert_eq!(reloaded.current().messages.len(), 2);
         assert_eq!(reloaded.current().title, "hello");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn serializes_tool_messages_for_wire() {
+        let msg = ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let wire = msg.to_wire();
+        assert_eq!(wire["role"], "assistant");
+        assert!(wire["content"].is_null());
+        assert_eq!(wire["tool_calls"][0]["function"]["name"], "read_file");
+        let tool = ChatMessage::tool_result("c1", "ok");
+        let wire = tool.to_wire();
+        assert_eq!(wire["role"], "tool");
+        assert_eq!(wire["tool_call_id"], "c1");
     }
 
     #[test]

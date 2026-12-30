@@ -111,11 +111,24 @@ enum PendingRpcRequest {
         seq: u64,
         cfg: crate::chat::llm::ChatModelConfig,
         messages: Vec<crate::chat::session::ChatMessage>,
+        tools: Option<Value>,
     },
     ChatGetEditor {
         purpose: crate::chat::ChatEditorPurpose,
     },
     ChatApplyEdit,
+    AgentWrite {
+        call_id: String,
+        abs_path: String,
+        display_path: String,
+        tool: String,
+    },
+    AgentRun {
+        call_id: String,
+    },
+    AgentReview {
+        keep: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1005,6 +1018,9 @@ impl Engine {
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
+                | PendingRpcRequest::AgentWrite { .. }
+                | PendingRpcRequest::AgentRun { .. }
+                | PendingRpcRequest::AgentReview { .. }
         ) {
             self.chat_handle_response(entry.request, msg);
             return;
@@ -1055,7 +1071,10 @@ impl Engine {
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
-            | PendingRpcRequest::ChatApplyEdit => unreachable!("handled above"),
+            | PendingRpcRequest::ChatApplyEdit
+            | PendingRpcRequest::AgentWrite { .. }
+            | PendingRpcRequest::AgentRun { .. }
+            | PendingRpcRequest::AgentReview { .. } => unreachable!("handled above"),
         }
     }
 

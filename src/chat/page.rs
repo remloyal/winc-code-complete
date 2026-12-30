@@ -1,9 +1,11 @@
-//! Builds the Winc page node tree for the Chat panel and computes incremental
+//! Builds the Winc page node tree for the Chat/Agent panel and computes incremental
 //! node updates while streaming. Pure functions — no I/O or RPC here.
 
 use serde_json::{json, Value};
 
-use crate::chat::session::{extract_first_code_block, ChatSession};
+use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
+use crate::chat::tools;
+use crate::chat::EditedFile;
 use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
@@ -21,6 +23,15 @@ fn clip(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn button(
@@ -63,12 +74,15 @@ pub fn build_nodes(
     model_label: &str,
     locale: UiLocale,
     history_mode: bool,
+    agent_mode: bool,
+    pending_approval: Option<(&str, &str)>,
+    edited_paths: &[EditedFile],
 ) -> Vec<Value> {
-    let head = build_header(session, model_label, locale, history_mode);
+    let head = build_header(session, model_label, locale, history_mode, agent_mode);
     let body = if history_mode {
         build_history(session, locale)
     } else {
-        build_chat(session, locale)
+        build_chat(session, locale, agent_mode, pending_approval, edited_paths)
     };
     let bottom = build_bottom(session, locale);
 
@@ -86,6 +100,7 @@ fn build_header(
     model_label: &str,
     locale: UiLocale,
     history_mode: bool,
+    agent_mode: bool,
 ) -> Value {
     let new_label = match locale {
         UiLocale::En => "New",
@@ -111,14 +126,25 @@ fn build_header(
         UiLocale::En => "Clear",
         UiLocale::Zh => "清空",
     };
+    let mode_label = match (agent_mode, locale) {
+        (true, UiLocale::En) => "Mode: Agent",
+        (false, UiLocale::En) => "Mode: Chat",
+        (true, UiLocale::Zh) => "模式：Agent",
+        (false, UiLocale::Zh) => "模式：Chat",
+    };
+    let mode_tip = match locale {
+        UiLocale::En => "Switch between Chat and Agent (tool calling)",
+        UiLocale::Zh => "在 Chat 与 Agent（工具调用）之间切换",
+    };
     let mut row_children = vec![
         button("new", new_label, false, true, true, new_label),
         button("history", hist_label, false, true, true, hist_label),
         button("clear", clear_label, false, true, true, clear_label),
+        button("mode", mode_label, agent_mode, !agent_mode, true, mode_tip),
         muted_text(model_label),
     ];
     let disabled = session.streaming;
-    for child in &mut row_children[..3] {
+    for child in &mut row_children[..4] {
         child["disabled"] = json!(disabled);
     }
     json!({
@@ -163,16 +189,85 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
     })
 }
 
-fn build_chat(session: &ChatSession, locale: UiLocale) -> Value {
+fn tool_call_card(call: &ToolCall) -> Value {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let summary = if args.is_object() {
+        tools::summarize_args(&call.name, &args)
+    } else {
+        clip_chars(&call.arguments, 80)
+    };
+    json!({
+        "type": "box",
+        "style": "rail",
+        "gap": 2,
+        "children": [
+            {
+                "type": "text",
+                "spans": [
+                    { "text": "tool ", "dim": true },
+                    { "text": call.name, "bold": true },
+                    { "text": format!("  {summary}"), "dim": true }
+                ]
+            }
+        ]
+    })
+}
+
+fn tool_result_card(name: &str, content: &str) -> Value {
+    let preview = clip_chars(content.trim_end(), 1200);
+    json!({
+        "type": "box",
+        "style": "rail",
+        "gap": 2,
+        "children": [
+            {
+                "type": "text",
+                "spans": [
+                    { "text": "result ", "dim": true },
+                    { "text": name, "bold": true }
+                ]
+            },
+            { "type": "text", "mono": true, "muted": true, "text": preview }
+        ]
+    })
+}
+
+fn tool_name_for(messages: &[ChatMessage], tool_call_id: &str) -> String {
+    for message in messages.iter().rev() {
+        if let Some(name) = message
+            .tool_calls
+            .iter()
+            .find(|c| c.id == tool_call_id)
+            .map(|c| c.name.clone())
+        {
+            return name;
+        }
+    }
+    "tool".to_owned()
+}
+
+fn build_chat(
+    session: &ChatSession,
+    locale: UiLocale,
+    agent_mode: bool,
+    pending_approval: Option<(&str, &str)>,
+    edited_paths: &[EditedFile],
+) -> Value {
     let mut children = Vec::new();
     let current = session.current();
     if current.messages.is_empty() && !session.streaming {
-        children.push(muted_text(match locale {
-            UiLocale::En => {
+        children.push(muted_text(match (agent_mode, locale) {
+            (false, UiLocale::En) => {
                 "Ask about your code. Commands: /explain /fix /test /doc /refactor /clear"
             }
-            UiLocale::Zh => {
+            (false, UiLocale::Zh) => {
                 "向模型提问代码问题。可用命令：/explain /fix /test /doc /refactor /clear"
+            }
+            (true, UiLocale::En) => {
+                "Agent mode: the model can inspect and edit workspace files. Writes and commands need your approval."
+            }
+            (true, UiLocale::Zh) => {
+                "Agent 模式：模型可读取和修改工作区文件；写文件与运行命令需你批准。"
             }
         }));
     }
@@ -193,12 +288,23 @@ fn build_chat(session: &ChatSession, locale: UiLocale) -> Value {
                     ]
                 }));
             }
+            "tool" => {
+                let name = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(|id| tool_name_for(&current.messages, id))
+                    .unwrap_or_else(|| "tool".to_owned());
+                children.push(tool_result_card(&name, &msg.content));
+            }
             _ => {
-                let mut inner = vec![
-                    muted_text("Winc Complete"),
-                    markdown(&format!("msg_{idx}"), &msg.content),
-                ];
-                if extract_first_code_block(&msg.content).is_some() {
+                let mut inner = vec![muted_text("Winc Complete")];
+                if !msg.content.trim().is_empty() {
+                    inner.push(markdown(&format!("msg_{idx}"), &msg.content));
+                }
+                for call in &msg.tool_calls {
+                    inner.push(tool_call_card(call));
+                }
+                if msg.tool_calls.is_empty() && extract_first_code_block(&msg.content).is_some() {
                     let apply_label = match locale {
                         UiLocale::En => "Apply code",
                         UiLocale::Zh => "应用代码",
@@ -222,6 +328,12 @@ fn build_chat(session: &ChatSession, locale: UiLocale) -> Value {
     }
 
     if session.streaming {
+        let label = match (agent_mode, locale) {
+            (true, UiLocale::En) => "Agent running…",
+            (true, UiLocale::Zh) => "智能体运行中…",
+            (false, UiLocale::En) => "Winc Complete (streaming…)",
+            (false, UiLocale::Zh) => "Winc Complete（生成中…）",
+        };
         let initial = if session.stream_buf.trim().is_empty() {
             "…"
         } else {
@@ -231,12 +343,79 @@ fn build_chat(session: &ChatSession, locale: UiLocale) -> Value {
             "type": "box",
             "gap": 4,
             "children": [
-                muted_text(match locale {
-                    UiLocale::En => "Winc Complete (streaming…)",
-                    UiLocale::Zh => "Winc Complete（生成中…）",
-                }),
+                muted_text(label),
                 stream_markdown_node(initial)
             ]
+        }));
+    }
+
+    if let Some((summary, args_pretty)) = pending_approval {
+        let (title, allow_label, deny_label) = match locale {
+            UiLocale::En => ("Allow tool call:", "Allow once", "Deny"),
+            UiLocale::Zh => ("允许执行工具：", "允许一次", "拒绝"),
+        };
+        children.push(json!({
+            "type": "box",
+            "style": "card",
+            "gap": 8,
+            "children": [
+                {
+                    "type": "text",
+                    "spans": [
+                        { "text": title, "bold": true },
+                        { "text": format!(" {summary}") }
+                    ]
+                },
+                { "type": "code", "text": clip_chars(args_pretty, 1800) },
+                {
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 8,
+                    "children": [
+                        button("tool_allow", allow_label, true, false, false, allow_label),
+                        button("tool_deny", deny_label, false, true, false, deny_label)
+                    ]
+                }
+            ]
+        }));
+    }
+
+    if !edited_paths.is_empty() {
+        let title = match locale {
+            UiLocale::En => "Modified files (pending review)",
+            UiLocale::Zh => "已修改的文件（待确认）",
+        };
+        let keep_label = match locale {
+            UiLocale::En => "Keep changes",
+            UiLocale::Zh => "保留修改",
+        };
+        let reject_label = match locale {
+            UiLocale::En => "Undo changes",
+            UiLocale::Zh => "撤销修改",
+        };
+        let mut inner = vec![muted_text(title)];
+        for file in edited_paths {
+            inner.push(json!({
+                "type": "text",
+                "mono": true,
+                "muted": true,
+                "text": clip_chars(&file.display, 120)
+            }));
+        }
+        inner.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 8,
+            "children": [
+                button("agent_keep", keep_label, true, false, false, keep_label),
+                button("agent_reject", reject_label, false, true, false, reject_label)
+            ]
+        }));
+        children.push(json!({
+            "type": "box",
+            "style": "card",
+            "gap": 4,
+            "children": inner
         }));
     }
 
@@ -361,41 +540,94 @@ mod tests {
     use super::*;
     use crate::chat::session::ContextItem;
 
+    fn sample_session() -> ChatSession {
+        let mut s = ChatSession::load(std::env::temp_dir().join("winc_complete_page_test.json"));
+        s.current_mut().messages.clear();
+        s.current_mut()
+            .messages
+            .push(ChatMessage::new("user", "hello"));
+        s.current_mut()
+            .messages
+            .push(ChatMessage::new("assistant", "```python\nreturn 1\n```"));
+        s
+    }
+
     #[test]
     fn builds_tree_with_messages_attachments_and_buttons() {
-        let mut s = ChatSession::load(std::env::temp_dir().join("winc_complete_page_test.json"));
-        s.current_mut()
-            .messages
-            .push(crate::chat::session::ChatMessage::new("user", "hello"));
-        s.current_mut()
-            .messages
-            .push(crate::chat::session::ChatMessage::new(
-                "assistant",
-                "```python\nreturn 1\n```",
-            ));
+        let mut s = sample_session();
         s.attach_context(ContextItem {
             label: "a.py:1".into(),
             code: "return 1".into(),
             target: None,
         });
         s.draft = "next".into();
-        let nodes = build_nodes(&s, "deepseek/deepseek-flash", UiLocale::En, false);
+        let nodes = build_nodes(
+            &s,
+            "deepseek/deepseek-flash",
+            UiLocale::En,
+            false,
+            false,
+            None,
+            &[],
+        );
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("\"markdown\""));
         assert!(text.contains("apply:1"));
         assert!(text.contains("rmctx:0"));
         assert!(text.contains("\"id\":\"input\""));
         assert!(text.contains("\"submit\":\"enter\""));
+        assert!(text.contains("\"minLines\":5"));
         assert!(text.contains("\"value\":\"next\""));
+        assert!(text.contains("\"id\":\"mode\""));
         assert!(!text.contains("\"id\":\"stop\""));
 
         s.streaming = true;
-        let nodes = build_nodes(&s, "m", UiLocale::Zh, false);
+        let nodes = build_nodes(&s, "m", UiLocale::Zh, false, false, None, &[]);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("\"id\":\"stop\""));
 
-        let hist = build_nodes(&s, "m", UiLocale::En, true);
+        let hist = build_nodes(&s, "m", UiLocale::En, true, false, None, &[]);
         let hist_text = serde_json::to_string(&hist).unwrap();
         assert!(hist_text.contains("conv:"));
+    }
+
+    #[test]
+    fn builds_agent_tool_cards_approval_and_review() {
+        let mut s = sample_session();
+        s.current_mut()
+            .messages
+            .push(ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"src/a.rs","old_string":"a","new_string":"b"}"#.into(),
+                }],
+            ));
+        s.current_mut()
+            .messages
+            .push(ChatMessage::tool_result("call_1", "Edited src/a.rs"));
+        let edited = vec![EditedFile {
+            abs: "C:/repo/src/a.rs".into(),
+            display: "src/a.rs".into(),
+        }];
+        let nodes = build_nodes(
+            &s,
+            "deepseek/deepseek-chat",
+            UiLocale::En,
+            false,
+            true,
+            Some(("edit src/a.rs", "{\n  \"path\": \"src/a.rs\"\n}")),
+            &edited,
+        );
+        let text = serde_json::to_string(&nodes).unwrap();
+        assert!(text.contains("Mode: Agent"), "text: {text}");
+        assert!(text.contains("edit_file"));
+        assert!(text.contains("result"));
+        assert!(text.contains("tool_allow"));
+        assert!(text.contains("tool_deny"));
+        assert!(text.contains("agent_keep"));
+        assert!(text.contains("agent_reject"));
+        assert!(text.contains("src/a.rs"));
     }
 }

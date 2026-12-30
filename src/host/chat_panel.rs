@@ -1,14 +1,18 @@
-//! Chat panel host controller: page lifecycle, streaming updates, context attach,
-//! code apply, session history and secrets (implemented on `Engine`).
+//! Chat panel and built-in Agent host controller: page lifecycle, streaming updates,
+//! context attach, code apply, tool-calling agent loop with approvals and change review,
+//! session history and secrets (implemented on `Engine`).
 
 use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
 use crate::autocomplete::WorkerEvent;
-use crate::chat::llm::ChatModelConfig;
+use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
 use crate::chat::page;
-use crate::chat::session::{extract_first_code_block, ApplyTarget, ChatMessage, ContextItem};
-use crate::chat::{ChatEditorPurpose, CHAT_FLUSH_INTERVAL};
+use crate::chat::session::{
+    extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
+};
+use crate::chat::tools;
+use crate::chat::{ChatEditorPurpose, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL};
 use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
@@ -20,7 +24,7 @@ impl Engine {
         &mut self,
         seq: u64,
         delta: Option<String>,
-        done: Option<Result<String, String>>,
+        done: Option<Result<ChatTurnResult, String>>,
     ) {
         if seq != self.chat.stream_seq || !self.chat.session.streaming {
             return;
@@ -35,17 +39,67 @@ impl Engine {
             }
             return;
         }
-        if let Some(result) = done {
-            self.chat.task = None;
-            let conv_id = self.chat.session.current().id;
-            let formatted = result.map_err(|e| self.format_chat_error(&e));
-            self.chat.session.finish_stream(formatted);
+        let Some(result) = done else {
+            return;
+        };
+        self.chat.task = None;
+        if self.chat.agent_turn_active {
+            match result {
+                Ok(turn) if !turn.tool_calls.is_empty() => {
+                    self.chat
+                        .session
+                        .push_assistant_tool_calls(turn.content, turn.tool_calls.clone());
+                    self.chat.pending_tool_calls = turn.tool_calls.into_iter().collect();
+                    self.render_chat_full();
+                    self.process_next_tool_call();
+                }
+                Ok(turn) => {
+                    let conv_id = self.chat.session.current().id;
+                    let formatted = if turn.content.trim().is_empty() {
+                        Err("Empty response from model".to_owned())
+                    } else {
+                        Ok(turn.content)
+                    };
+                    let ok = formatted.is_ok();
+                    self.chat.session.finish_stream(formatted);
+                    if ok {
+                        if let Some(target) = self.chat.pending_apply_target.take() {
+                            let msg_idx =
+                                self.chat.session.current().messages.len().saturating_sub(1);
+                            self.chat.apply_targets.insert((conv_id, msg_idx), target);
+                        }
+                    } else {
+                        self.chat.pending_apply_target = None;
+                    }
+                    self.chat.agent_turn_active = false;
+                    self.chat.agent_steps = 0;
+                    self.chat.pending_tool_calls.clear();
+                    self.chat.pending_approval = None;
+                    self.render_chat_full();
+                }
+                Err(err) => {
+                    let formatted = self.format_chat_error(&err);
+                    self.finish_chat_error(formatted);
+                }
+            }
+            return;
+        }
+
+        let conv_id = self.chat.session.current().id;
+        let formatted = result
+            .map(|turn| turn.content)
+            .map_err(|e| self.format_chat_error(&e));
+        let ok = formatted.is_ok();
+        self.chat.session.finish_stream(formatted);
+        if ok {
             if let Some(target) = self.chat.pending_apply_target.take() {
                 let msg_idx = self.chat.session.current().messages.len().saturating_sub(1);
                 self.chat.apply_targets.insert((conv_id, msg_idx), target);
             }
-            self.render_chat_full();
+        } else {
+            self.chat.pending_apply_target = None;
         }
+        self.render_chat_full();
     }
 
     pub fn chat_next_wake_deadline(&self) -> Option<Instant> {
@@ -149,7 +203,12 @@ impl Engine {
 
     pub(super) fn chat_handle_response(&mut self, request: PendingRpcRequest, msg: &Value) {
         match request {
-            PendingRpcRequest::ChatGetSecret { seq, cfg, messages } => {
+            PendingRpcRequest::ChatGetSecret {
+                seq,
+                cfg,
+                messages,
+                tools,
+            } => {
                 if seq == self.chat.stream_seq && self.chat.session.streaming {
                     let key = msg
                         .get("result")
@@ -167,10 +226,9 @@ impl Engine {
                                 "聊天模型未配置 API Key（请在插件设置中填写）".to_owned()
                             }
                         };
-                        self.chat.session.finish_stream(Err(err));
-                        self.render_chat_full();
+                        self.finish_chat_error(err);
                     } else {
-                        self.spawn_chat_task(seq, cfg, key, messages);
+                        self.spawn_chat_task(seq, cfg, key, messages, tools);
                     }
                 }
             }
@@ -202,16 +260,34 @@ impl Engine {
                 }
                 self.render_chat_full();
             }
+            PendingRpcRequest::AgentWrite {
+                call_id,
+                abs_path,
+                display_path,
+                tool,
+            } => self.on_agent_write_response(&call_id, &abs_path, &display_path, &tool, msg),
+            PendingRpcRequest::AgentRun { call_id } => self.on_agent_run_response(&call_id, msg),
+            PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
             _ => {}
         }
     }
 
     fn handle_chat_action(&mut self, id: &str) {
-        if self.chat_action_recent(id) {
+        // `send`/`stop`/`tool_allow`/`tool_deny` are already guarded against duplicates by
+        // their own state (streaming flag / pending approval), so rapid repeated clicks stay
+        // valid; other actions are deduped because Winc may emit click+activate pairs.
+        let dedupe = !matches!(id, "send" | "stop" | "tool_allow" | "tool_deny");
+        if dedupe && self.chat_action_recent(id) {
             return;
         }
+        let busy = self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some();
         match id {
             "new" => {
+                if busy {
+                    return;
+                }
                 self.chat.session.new_conversation();
                 self.chat.history_mode = false;
                 self.set_chat_input("");
@@ -219,18 +295,54 @@ impl Engine {
                 self.focus_chat_input();
             }
             "clear" => {
+                if busy {
+                    return;
+                }
                 self.chat.session.clear_current();
                 self.chat.history_mode = false;
                 self.set_chat_input("");
                 self.render_chat_full();
             }
             "history" => {
+                if busy {
+                    return;
+                }
                 self.chat.history_mode = !self.chat.history_mode;
                 self.render_chat_full();
             }
-            "attach" => self.request_chat_editor(ChatEditorPurpose::Attach),
+            "mode" => {
+                if busy {
+                    return;
+                }
+                self.chat.agent_mode = !self.chat.agent_mode;
+                self.chat.session.last_error = None;
+                self.chat.session.notice = None;
+                self.render_chat_full();
+            }
+            "attach" => {
+                if !busy {
+                    self.request_chat_editor(ChatEditorPurpose::Attach);
+                }
+            }
             "send" => self.start_chat_turn(),
             "stop" => self.stop_chat_stream(),
+            "tool_allow" => {
+                if let Some(pending) = self.chat.pending_approval.take() {
+                    self.render_chat_full();
+                    self.execute_tool_call(pending.call, pending.args);
+                }
+            }
+            "tool_deny" => {
+                if let Some(pending) = self.chat.pending_approval.take() {
+                    self.append_agent_tool_result(
+                        &pending.call.id,
+                        "Denied by user. Do not retry this action.",
+                    );
+                    self.process_next_tool_call();
+                }
+            }
+            "agent_keep" => self.review_agent_changes(true),
+            "agent_reject" => self.review_agent_changes(false),
             _ => {
                 if let Some(idx_str) = id.strip_prefix("apply:") {
                     if let Ok(idx) = idx_str.parse::<usize>() {
@@ -242,6 +354,9 @@ impl Engine {
                         self.render_chat_full();
                     }
                 } else if let Some(conv_str) = id.strip_prefix("conv:") {
+                    if busy {
+                        return;
+                    }
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
                         self.chat.session.switch_conversation(conv_id);
                         self.chat.history_mode = false;
@@ -255,7 +370,7 @@ impl Engine {
     fn chat_action_recent(&mut self, id: &str) -> bool {
         let now = Instant::now();
         if let Some((prev, at)) = &self.chat.last_action {
-            if prev == id && now.duration_since(*at) < Duration::from_millis(250) {
+            if prev == id && now.duration_since(*at) < Duration::from_millis(200) {
                 return true;
             }
         }
@@ -266,11 +381,22 @@ impl Engine {
     fn render_chat_full(&mut self) {
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = format!("{}/{}", cfg.provider.as_str(), cfg.model);
+        let approval_args = self.chat.pending_approval.as_ref().map(|p| {
+            let pretty =
+                serde_json::to_string_pretty(&p.args).unwrap_or_else(|_| p.call.arguments.clone());
+            (p.summary.clone(), pretty)
+        });
+        let pending = approval_args
+            .as_ref()
+            .map(|(s, a)| (s.as_str(), a.as_str()));
         let nodes = page::build_nodes(
             &self.chat.session,
             &label,
             self.locale,
             self.chat.history_mode,
+            self.chat.agent_mode,
+            pending,
+            &self.chat.edited_paths,
         );
         self.rpc.notify(
             "winc/render",
@@ -339,7 +465,10 @@ impl Engine {
     }
 
     fn start_chat_turn(&mut self) {
-        if self.chat.session.streaming {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
             return;
         }
         let input = self.chat.session.draft.trim().to_owned();
@@ -355,24 +484,50 @@ impl Engine {
         }
 
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
-        let Some((messages, _clean)) = self.chat.session.begin_user_turn(&input) else {
+        let Some((expanded, context)) = self.chat.session.prepare_user_turn(&input) else {
             return;
         };
         self.chat.pending_apply_target = turn_target;
+        self.chat.turn_expanded = expanded;
+        self.chat.turn_context = context;
         let cfg = ChatModelConfig::resolve(&self.config);
         self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
+        if self.chat.agent_mode {
+            self.chat.agent_turn_active = true;
+            self.chat.agent_steps = 0;
+            self.chat.pending_tool_calls.clear();
+            self.chat.pending_approval = None;
+        }
         self.set_chat_input("");
         self.render_chat_full();
         log_debug!(
-            "chat turn seq={} model={} msgs={}",
+            "chat turn seq={} agent={} model={}",
             seq,
-            cfg.model,
-            messages.len()
+            self.chat.agent_mode,
+            cfg.model
         );
+        self.dispatch_chat_model(seq, cfg);
+    }
 
+    fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
+        let (system, max_messages, tools) = if self.chat.agent_mode {
+            (
+                tools::agent_system_prompt(self.workspace_root.as_deref()),
+                60usize,
+                Some(tools::tool_schemas()),
+            )
+        } else {
+            (CHAT_SYSTEM_PROMPT.to_owned(), 20usize, None)
+        };
+        let messages = self.chat.session.build_model_messages(
+            &system,
+            max_messages,
+            &self.chat.turn_context,
+            &self.chat.turn_expanded,
+        );
         match cfg.api_key_secret.clone() {
             Some(key_name) => {
                 let id = self.alloc_id();
@@ -380,12 +535,17 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
-                        request: PendingRpcRequest::ChatGetSecret { seq, cfg, messages },
+                        request: PendingRpcRequest::ChatGetSecret {
+                            seq,
+                            cfg,
+                            messages,
+                            tools,
+                        },
                     },
                 );
                 self.rpc.get_secret(id, &key_name);
             }
-            None => self.spawn_chat_task(seq, cfg, String::new(), messages),
+            None => self.spawn_chat_task(seq, cfg, String::new(), messages, tools),
         }
     }
 
@@ -395,19 +555,17 @@ impl Engine {
         cfg: ChatModelConfig,
         key: String,
         messages: Vec<ChatMessage>,
+        tools: Option<Value>,
     ) {
         let Some(client) = self.chat_client.clone() else {
-            self.chat
-                .session
-                .finish_stream(Err("chat HTTP client unavailable".to_owned()));
-            self.render_chat_full();
+            self.finish_chat_error("chat HTTP client unavailable".to_owned());
             return;
         };
         let tx = self.worker_tx.clone();
         let handle = tokio::spawn(async move {
             let delta_tx = tx.clone();
             let result = client
-                .chat_stream(&cfg, &key, &messages, move |d| {
+                .chat_stream(&cfg, &key, &messages, tools.as_ref(), move |d| {
                     let _ = delta_tx.send(WorkerEvent::ChatDelta {
                         seq,
                         text: d.to_owned(),
@@ -419,24 +577,372 @@ impl Engine {
         self.chat.task = Some(handle);
     }
 
+    fn finish_chat_error(&mut self, err: String) {
+        self.chat.session.finish_stream(Err(err));
+        self.chat.agent_turn_active = false;
+        self.chat.agent_steps = 0;
+        self.chat.pending_tool_calls.clear();
+        self.chat.pending_approval = None;
+        self.chat.pending_apply_target = None;
+        self.render_chat_full();
+    }
+
     fn stop_chat_stream(&mut self) {
         if let Some(task) = self.chat.task.take() {
             task.abort();
         }
-        if self.chat.session.stop_stream() {
+        let was_active = self.chat.agent_turn_active || self.chat.pending_approval.is_some();
+        self.chat.agent_turn_active = false;
+        self.chat.agent_steps = 0;
+        self.chat.pending_tool_calls.clear();
+        self.chat.pending_approval = None;
+        self.chat.pending_apply_target = None;
+        if self.chat.session.stop_stream() || was_active {
             self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
             self.render_chat_full();
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Agent tool loop
+    // ---------------------------------------------------------------------
+
+    fn process_next_tool_call(&mut self) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        if let Some(call) = self.chat.pending_tool_calls.pop_front() {
+            let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            if !tools::is_known_tool(&call.name) {
+                self.append_agent_tool_result(&call.id, &format!("Unknown tool: {}", call.name));
+                self.process_next_tool_call();
+                return;
+            }
+            if !args.is_object() {
+                self.append_agent_tool_result(
+                    &call.id,
+                    "Invalid tool arguments: expected a JSON object.",
+                );
+                self.process_next_tool_call();
+                return;
+            }
+            if tools::needs_approval(&call.name) {
+                let summary = tools::summarize_args(&call.name, &args);
+                self.chat.pending_approval = Some(PendingApproval {
+                    call,
+                    args,
+                    summary,
+                });
+                self.render_chat_full();
+                return;
+            }
+            self.execute_tool_call(call, args);
+            return;
+        }
+
+        if self.chat.agent_steps >= tools::MAX_AGENT_STEPS {
+            let msg = format!(
+                "Stopped: reached the maximum of {} agent steps.",
+                tools::MAX_AGENT_STEPS
+            );
+            self.chat.session.finish_stream(Ok(msg));
+            self.chat.agent_turn_active = false;
+            self.chat.agent_steps = 0;
+            self.chat.pending_apply_target = None;
+            self.render_chat_full();
+            return;
+        }
+        self.chat.agent_steps += 1;
+        let cfg = ChatModelConfig::resolve(&self.config);
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        self.chat.stream_seq = seq;
+        self.chat.session.set_stream_buf("");
+        self.render_chat_full();
+        self.dispatch_chat_model(seq, cfg);
+    }
+
+    fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
+        let clipped = tools::truncate_output(content, tools::MAX_TOOL_RESULT_CHARS);
+        self.chat.session.push_tool_result(call_id, &clipped);
+        self.render_chat_full();
+    }
+
+    fn execute_tool_call(&mut self, call: ToolCall, args: Value) {
+        match call.name.as_str() {
+            "read_file" | "list_dir" | "grep_search" | "file_glob" => {
+                self.sensitive.refresh();
+                let Some(root) = self.workspace_root.clone() else {
+                    self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+                    self.process_next_tool_call();
+                    return;
+                };
+                let result =
+                    tools::execute_read_tool(&call.name, &args, &root, &self.docs, &self.sensitive);
+                let text = match result {
+                    Ok(text) => text,
+                    Err(err) => format!("Error: {err}"),
+                };
+                self.append_agent_tool_result(&call.id, &text);
+                self.process_next_tool_call();
+            }
+            "edit_file" | "create_file" => self.execute_write_tool(call, args),
+            "run_command" => self.execute_run_tool(call, args),
+            other => {
+                self.append_agent_tool_result(&call.id, &format!("Unknown tool: {other}"));
+                self.process_next_tool_call();
+            }
+        }
+    }
+
+    fn execute_write_tool(&mut self, call: ToolCall, args: Value) {
+        self.sensitive.refresh();
+        let Some(root) = self.workspace_root.clone() else {
+            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+            self.process_next_tool_call();
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let input_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let resolved = match tools::resolve_path(&root, input_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                self.process_next_tool_call();
+                return;
+            }
+        };
+        let display = tools::display_rel(&root, &resolved);
+        let rel = resolved.strip_prefix(&root_canon).unwrap_or(&resolved);
+        let check_path = root.join(rel);
+        let name = check_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if self.sensitive.is_sensitive(Some(&check_path), name) {
+            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
+            self.process_next_tool_call();
+            return;
+        }
+        let new_text = match call.name.as_str() {
+            "edit_file" => {
+                if !resolved.exists() {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: file does not exist (use create_file to create it).",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+                let current = match tools::read_file_text(&root, &resolved, &self.docs) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                        self.process_next_tool_call();
+                        return;
+                    }
+                };
+                let old = args.get("old_string").and_then(Value::as_str).unwrap_or("");
+                let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match tools::apply_edit_text(&current, old, new, replace_all) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                        self.process_next_tool_call();
+                        return;
+                    }
+                }
+            }
+            _ => {
+                if resolved.exists() {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: file already exists (use edit_file to modify it).",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+                args.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            }
+        };
+
+        let abs_path = resolved.to_string_lossy().replace('\\', "/");
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentWrite {
+                    call_id: call.id.clone(),
+                    abs_path: abs_path.clone(),
+                    display_path: display,
+                    tool: call.name.clone(),
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/writeFile",
+            json!({ "path": abs_path, "text": new_text }),
+        );
+    }
+
+    fn execute_run_tool(&mut self, call: ToolCall, args: Value) {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if command.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: command is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let timeout = args
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 120);
+        let mut params = json!({
+            "argv": tools::shell_argv(&command),
+            "timeout": timeout
+        });
+        if let Some(root) = &self.workspace_root {
+            params["cwd"] = json!({ "path": root.to_string_lossy().replace('\\', "/") });
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentRun {
+                    call_id: call.id.clone(),
+                },
+            },
+        );
+        self.rpc.request(id, "winc/run", params);
+    }
+
+    fn on_agent_write_response(
+        &mut self,
+        call_id: &str,
+        abs_path: &str,
+        display_path: &str,
+        tool: &str,
+        msg: &Value,
+    ) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let result = if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("write failed");
+            format!("Error: failed to write {display_path}: {detail}")
+        } else {
+            if !self.chat.edited_paths.iter().any(|e| e.abs == abs_path) {
+                self.chat.edited_paths.push(EditedFile {
+                    abs: abs_path.to_owned(),
+                    display: display_path.to_owned(),
+                });
+            }
+            match tool {
+                "create_file" => format!("Created {display_path}"),
+                _ => format!("Edited {display_path}"),
+            }
+        };
+        self.append_agent_tool_result(call_id, &result);
+        self.process_next_tool_call();
+    }
+
+    fn on_agent_run_response(&mut self, call_id: &str, msg: &Value) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let text = if let Some(err) = msg.get("error") {
+            format!(
+                "Error: {}",
+                err.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("command failed")
+            )
+        } else {
+            tools::format_run_result(msg.get("result").unwrap_or(&Value::Null))
+        };
+        self.append_agent_tool_result(call_id, &text);
+        self.process_next_tool_call();
+    }
+
+    fn review_agent_changes(&mut self, keep: bool) {
+        if self.chat.edited_paths.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self
+            .chat
+            .edited_paths
+            .iter()
+            .map(|e| e.abs.clone())
+            .collect();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentReview { keep },
+            },
+        );
+        let method = if keep {
+            "winc/keepChanges"
+        } else {
+            "winc/rejectChanges"
+        };
+        self.rpc.request(id, method, json!({ "paths": paths }));
+    }
+
+    fn on_agent_review_response(&mut self, keep: bool, msg: &Value) {
+        if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("review failed");
+            self.chat.session.last_error = Some(match self.locale {
+                UiLocale::En => format!("Change review failed: {detail}"),
+                UiLocale::Zh => format!("保留/撤销修改失败：{detail}"),
+            });
+        } else {
+            self.chat.edited_paths.clear();
+            self.chat.session.last_error = None;
+            self.chat.session.notice = Some(match (keep, self.locale) {
+                (true, UiLocale::En) => "Kept the agent's changes.".to_owned(),
+                (true, UiLocale::Zh) => "已保留智能体的修改。".to_owned(),
+                (false, UiLocale::En) => "Reverted the agent's changes.".to_owned(),
+                (false, UiLocale::Zh) => "已撤销智能体的修改。".to_owned(),
+            });
+        }
+        self.render_chat_full();
+    }
+
+    // ---------------------------------------------------------------------
+    // Editor context, apply and formatting
+    // ---------------------------------------------------------------------
+
     fn format_chat_error(&self, raw: &str) -> String {
         let hint = match self.locale {
-            UiLocale::En => {
-                "Check provider/base URL/chatModel (or a `chat` role in configFile), and API key."
-            }
-            UiLocale::Zh => {
-                "请检查模型服务地址/模型名（chatModel 或 configFile 中的 chat 角色）以及 API Key。"
-            }
+            UiLocale::En => "Check provider/base URL/chatModel (or a `chat` role in configFile), API key, and that the model supports tool calling in Agent mode.",
+            UiLocale::Zh => "请检查模型服务地址/模型名（chatModel 或 configFile 中的 chat 角色）、API Key，以及 Agent 模式下模型是否支持工具调用。",
         };
         format!("{raw}\n{hint}")
     }
@@ -557,7 +1063,6 @@ impl Engine {
                 }]
             }),
         );
-        // Re-focus chat input afterwards isn't needed; user sees applied code.
     }
 }
 

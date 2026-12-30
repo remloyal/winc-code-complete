@@ -1,6 +1,6 @@
 {
   "plugin.name": "Winc Complete",
-  "plugin.description": "Model-driven FIM inline code completion and a Continue-style Chat panel (DeepSeek, Codestral, Ollama, or a custom OpenAI-compatible endpoint).",
+  "plugin.description": "Model-driven FIM inline code completion plus a Continue-style Chat and tool-calling Agent panel (DeepSeek, Codestral, Ollama, or a custom OpenAI-compatible endpoint).",
   "setting.provider.title": "Provider",
   "setting.provider.description": "Completion backend.",
   "setting.provider.option.deepseek": "DeepSeek",
