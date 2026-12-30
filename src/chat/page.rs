@@ -277,7 +277,7 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
         "type": "input",
         "id": INPUT_ID,
         "multiline": true,
-        "minLines": 1,
+        "minLines": 5,
         "submit": "enter",
         "placeholder": placeholder,
         "value": session.draft
