@@ -212,6 +212,8 @@ impl Engine {
                 self.chat.dirty_full = false;
                 self.chat.dirty_stream = false;
                 self.chat.flush_at = None;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 page::set_chat_search(false, String::new());
                 true
             }
@@ -264,6 +266,11 @@ impl Engine {
                                     "node": page::history_list_node(&self.chat.session, self.locale)
                                 }),
                             );
+                        }
+                    } else if id == Some(page::MODEL_PICKER_SEARCH_ID) {
+                        if let Some(picker) = self.chat.model_picker.as_mut() {
+                            picker.query = value;
+                            self.refresh_model_picker_list();
                         }
                     } else if let Some(id) = id {
                         self.apply_settings_input(id, &value);
@@ -839,6 +846,8 @@ impl Engine {
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 page::set_chat_search(false, String::new());
                 self.set_chat_input("");
                 self.render_chat_full();
@@ -854,6 +863,8 @@ impl Engine {
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 page::set_chat_search(false, String::new());
                 self.set_chat_input("");
                 self.render_chat_full();
@@ -863,6 +874,8 @@ impl Engine {
                     return;
                 }
                 self.chat.settings_mode = false;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 self.chat.history_mode = !self.chat.history_mode;
                 if self.chat.history_mode {
                     self.chat.session.history_limit = 8;
@@ -890,11 +903,15 @@ impl Engine {
                     self.chat.session.notice = None;
                     self.chat.session.last_error = None;
                 }
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 self.render_chat_full();
             }
             "test_connection" => self.start_connection_test(),
             "settings_back" => {
                 self.chat.settings_mode = false;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 self.render_chat_full();
             }
             "save_settings" => self.save_panel_settings(),
@@ -1090,6 +1107,13 @@ impl Engine {
                     if let Ok(index) = rest.parse::<usize>() {
                         self.start_fetch_profile_models(index);
                     }
+                } else if id == "model_picker_select_all" {
+                    self.model_picker_toggle_all();
+                } else if id == "model_picker_cancel" {
+                    self.chat.model_picker = None;
+                    self.render_chat_full();
+                } else if id == "model_picker_apply" {
+                    self.apply_profile_model_picker();
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
                     if let Ok(tab) = tab_str.parse::<usize>() {
                         self.chat.settings_tab = tab.min(4);
@@ -1296,6 +1320,24 @@ impl Engine {
             return;
         }
         if !self.chat.settings_mode {
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("model_pick:") {
+            let Ok(index) = rest.parse::<usize>() else {
+                return;
+            };
+            let Some(picker) = self.chat.model_picker.as_mut() else {
+                return;
+            };
+            let Some(model_id) = picker.available.get(index).cloned() else {
+                return;
+            };
+            if value.as_bool().unwrap_or(false) {
+                picker.selected.insert(model_id);
+            } else {
+                picker.selected.remove(&model_id);
+            }
+            self.refresh_model_picker_list();
             return;
         }
         if self.handle_profile_change(id, value, index) {
@@ -1979,6 +2021,8 @@ impl Engine {
             UiLocale::En => format!("Provider {number}"),
             UiLocale::Zh => format!("模型服务 {number}"),
         };
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = None;
         self.chat
             .settings_draft
             .profiles
@@ -2015,6 +2059,8 @@ impl Engine {
                 self.chat.settings_draft.active_profile = first.id.clone();
             }
         }
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = None;
         self.chat.connection_test = None;
         self.render_chat_full();
     }
@@ -2025,9 +2071,120 @@ impl Engine {
         }
         if let Some(profile) = self.chat.settings_draft.profiles.get(index) {
             self.chat.settings_draft.active_profile = profile.id.clone();
+            self.chat.model_picker = None;
+            self.chat.pending_models_profile = None;
             self.chat.connection_test = None;
             self.render_chat_full();
         }
+    }
+
+    fn refresh_model_picker_list(&mut self) {
+        if !self.chat.open {
+            return;
+        }
+        let Some(picker) = self.chat.model_picker.as_ref() else {
+            return;
+        };
+        let list = page::model_picker_list_node(picker, self.locale);
+        let select_all = page::model_picker_select_all_button(picker, self.locale);
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": page::MODEL_PICKER_LIST_ID,
+                "node": list
+            }),
+        );
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": "model_picker_select_all",
+                "node": select_all
+            }),
+        );
+    }
+
+    fn model_picker_toggle_all(&mut self) {
+        let Some(picker) = self.chat.model_picker.as_mut() else {
+            return;
+        };
+        if picker.all_selected() {
+            picker.selected.clear();
+        } else {
+            picker.selected.extend(picker.available.iter().cloned());
+        }
+        self.refresh_model_picker_list();
+    }
+
+    fn apply_profile_model_picker(&mut self) {
+        let Some(picker) = self.chat.model_picker.clone() else {
+            return;
+        };
+        if picker.selected.is_empty() {
+            return;
+        }
+        let Some(profile) = self
+            .chat
+            .settings_draft
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == picker.profile_id)
+        else {
+            self.chat.model_picker = None;
+            self.render_chat_full();
+            return;
+        };
+        let old_models = std::mem::take(&mut profile.models);
+        let mut new_models = Vec::new();
+        for id in &picker.available {
+            if !picker.selected.contains(id) {
+                continue;
+            }
+            if let Some(existing) = old_models
+                .iter()
+                .find(|model| model.id.trim() == id.as_str())
+            {
+                new_models.push(existing.clone());
+            } else {
+                new_models.push(crate::chat::panel_settings::ModelProfile {
+                    id: id.clone(),
+                    display_name: id.clone(),
+                    context_window: 0,
+                    max_output_tokens: 0,
+                    input_text: true,
+                    input_image: false,
+                });
+            }
+        }
+        let count = new_models.len();
+        profile.models = new_models;
+        if !profile
+            .models
+            .iter()
+            .any(|model| model.id.trim() == profile.chat_model.trim())
+        {
+            profile.chat_model = profile
+                .models
+                .first()
+                .map(|model| model.id.clone())
+                .unwrap_or_default();
+        }
+        if !profile.completion_model.trim().is_empty()
+            && !profile
+                .models
+                .iter()
+                .any(|model| model.id.trim() == profile.completion_model.trim())
+        {
+            profile.completion_model.clear();
+        }
+        self.chat.model_picker = None;
+        self.chat.connection_test = None;
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!("Updated model list: {count} model(s)."),
+            UiLocale::Zh => format!("已更新模型列表（{count} 个模型）。"),
+        });
+        self.render_chat_full();
     }
 
     fn profile_model_add(&mut self, index: usize) {
@@ -2098,12 +2255,14 @@ impl Engine {
         } else {
             profile.name.clone()
         };
+        let profile_id = profile.id.clone();
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = Some(profile_id.clone());
         self.chat.session.notice = Some(match self.locale {
             UiLocale::En => format!("Fetching models from {name}…"),
             UiLocale::Zh => format!("正在从 {name} 获取可用模型…"),
         });
         self.render_chat_full();
-        let profile_id = profile.id.clone();
         match cfg.api_key_secret.clone() {
             Some(key_name) => {
                 let id = self.alloc_id();
@@ -2136,9 +2295,13 @@ impl Engine {
         profile_id: String,
         result: Result<Vec<String>, String>,
     ) {
-        if !self.chat.settings_mode {
+        if !self.chat.settings_mode || !self.chat.open {
             return;
         }
+        if self.chat.pending_models_profile.as_deref() != Some(profile_id.as_str()) {
+            return;
+        }
+        self.chat.pending_models_profile = None;
         let Some(index) = self
             .chat
             .settings_draft
@@ -2149,46 +2312,58 @@ impl Engine {
             return;
         };
         match result {
-            Ok(models) if !models.is_empty() => {
-                let profile = &mut self.chat.settings_draft.profiles[index];
-                let mut added = 0usize;
+            Ok(models) => {
+                let mut available: Vec<String> = Vec::new();
                 for model in models {
                     let id = model.trim();
-                    if id.is_empty() || profile.models.iter().any(|entry| entry.id.trim() == id) {
+                    if id.is_empty() || available.iter().any(|entry| entry == id) {
                         continue;
                     }
-                    profile
+                    available.push(id.to_owned());
+                }
+                if available.is_empty() {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "Could not fetch models: empty model list".to_owned(),
+                        UiLocale::Zh => "获取模型失败：模型列表为空".to_owned(),
+                    });
+                } else {
+                    let profile = &self.chat.settings_draft.profiles[index];
+                    let selected: std::collections::HashSet<String> = profile
                         .models
-                        .push(crate::chat::panel_settings::ModelProfile {
-                            id: id.to_owned(),
-                            display_name: id.to_owned(),
-                            context_window: 0,
-                            max_output_tokens: 0,
-                            input_text: true,
-                            input_image: false,
-                        });
-                    added += 1;
+                        .iter()
+                        .filter_map(|model| {
+                            let id = model.id.trim();
+                            (!id.is_empty() && available.iter().any(|entry| entry == id))
+                                .then(|| id.to_owned())
+                        })
+                        .collect();
+                    let provider_name = if profile.name.trim().is_empty() {
+                        profile.provider.clone()
+                    } else {
+                        profile.name.trim().to_owned()
+                    };
+                    let total = available.len();
+                    self.chat.model_picker = Some(crate::chat::ModelPickerState {
+                        profile_id,
+                        provider_name,
+                        available,
+                        selected,
+                        query: String::new(),
+                    });
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => {
+                            format!("Found {total} available model(s) — choose models to include.")
+                        }
+                        UiLocale::Zh => {
+                            format!("获取到 {total} 个可用模型——请勾选要加入列表的模型。")
+                        }
+                    });
                 }
-                if profile.chat_model.trim().is_empty() {
-                    if let Some(first) = profile.models.first() {
-                        profile.chat_model = first.id.clone();
-                    }
-                }
-                self.chat.session.notice = Some(match (added, self.locale) {
-                    (0, UiLocale::En) => "All fetched models were already in the list.".to_owned(),
-                    (0, UiLocale::Zh) => "获取到的模型已全部在列表中。".to_owned(),
-                    (n, UiLocale::En) => format!("Added {n} model(s) from provider."),
-                    (n, UiLocale::Zh) => format!("已添加 {n} 个可用模型。"),
-                });
             }
-            other => {
-                let detail = match other {
-                    Ok(_) => "empty model list".to_owned(),
-                    Err(err) => err,
-                };
+            Err(err) => {
                 self.chat.session.notice = Some(match self.locale {
-                    UiLocale::En => format!("Could not fetch models: {detail}"),
-                    UiLocale::Zh => format!("获取模型失败：{detail}"),
+                    UiLocale::En => format!("Could not fetch models: {err}"),
+                    UiLocale::Zh => format!("获取模型失败：{err}"),
                 });
             }
         }
@@ -2637,6 +2812,8 @@ impl Engine {
             }
             Err(err) => {
                 self.chat.settings_mode = false;
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 self.chat.session.last_error = Some(format!("settings save failed: {err}"));
                 self.render_chat_full();
             }
@@ -2653,6 +2830,8 @@ impl Engine {
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
                 self.chat.session.last_error = None;
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => "Reset to default settings.".to_owned(),
@@ -2793,6 +2972,7 @@ impl Engine {
             edited_paths: &self.chat.edited_paths,
             settings_draft,
             settings_tab: self.chat.settings_tab,
+            model_picker: self.chat.model_picker.as_ref(),
             has_overrides: self
                 .panel_settings
                 .as_ref()

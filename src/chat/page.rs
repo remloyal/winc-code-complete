@@ -15,13 +15,15 @@ use crate::chat::panel_settings::{
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
-use crate::chat::{ConnectionTest, EditedFile, TodoItem, TodoStatus};
+use crate::chat::{ConnectionTest, EditedFile, ModelPickerState, TodoItem, TodoStatus};
 use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
 pub const INPUT_ID: &str = "input";
 pub const HISTORY_SEARCH_ID: &str = "history_search";
 pub const HISTORY_LIST_ID: &str = "history_list";
+pub const MODEL_PICKER_SEARCH_ID: &str = "model_picker_search";
+pub const MODEL_PICKER_LIST_ID: &str = "model_picker_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
@@ -311,6 +313,8 @@ pub struct ChatViewOptions<'a> {
     pub settings_draft: Option<&'a SettingsDraft>,
     /// Active category tab in the in-page settings view (0..=4).
     pub settings_tab: usize,
+    /// Fetched candidate model picker shown instead of the settings tabs while open.
+    pub model_picker: Option<&'a ModelPickerState>,
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
@@ -948,8 +952,158 @@ fn text_input(id: &str, value: &str, placeholder: &str) -> Value {
     })
 }
 
+/// Button that selects all available candidate models or clears the selection.
+pub fn model_picker_select_all_button(picker: &ModelPickerState, locale: UiLocale) -> Value {
+    let label = if picker.all_selected() {
+        match locale {
+            UiLocale::En => "Clear all",
+            UiLocale::Zh => "清空",
+        }
+    } else {
+        match locale {
+            UiLocale::En => "Select all",
+            UiLocale::Zh => "全选",
+        }
+    };
+    let tip = match locale {
+        UiLocale::En => "Select all available models / clear selection",
+        UiLocale::Zh => "全选所有可用模型 / 清空选择",
+    };
+    button("model_picker_select_all", label, false, true, true, tip)
+}
+
+/// Candidate checkbox list (also sent through `winc/update` while filtering or checking).
+pub fn model_picker_list_node(picker: &ModelPickerState, locale: UiLocale) -> Value {
+    let total = picker.available.len();
+    let selected = picker.selected_count();
+    let filtered = picker.filtered();
+    let mut summary = match locale {
+        UiLocale::En => format!("Selected {selected} of {total} models"),
+        UiLocale::Zh => format!("已选 {selected}/{total} 个模型"),
+    };
+    let query = picker.query.trim();
+    if !query.is_empty() {
+        summary.push_str(&match locale {
+            UiLocale::En => format!(" · Showing {}", filtered.len()),
+            UiLocale::Zh => format!(" · 显示 {} 个", filtered.len()),
+        });
+    }
+    let mut children = vec![muted_text(&summary)];
+    if filtered.is_empty() {
+        let message = if query.is_empty() {
+            match locale {
+                UiLocale::En => "No models available.".to_owned(),
+                UiLocale::Zh => "没有可用模型。".to_owned(),
+            }
+        } else {
+            match locale {
+                UiLocale::En => format!("No models match \"{query}\"."),
+                UiLocale::Zh => format!("没有匹配“{query}”的模型。"),
+            }
+        };
+        children.push(muted_text(&message));
+    } else {
+        for (idx, id) in filtered {
+            children.push(json!({
+                "type": "checkbox",
+                "id": format!("model_pick:{idx}"),
+                "label": id,
+                "value": picker.selected.contains(id),
+                "tooltip": id
+            }));
+        }
+    }
+    json!({
+        "type": "box",
+        "id": MODEL_PICKER_LIST_ID,
+        "gap": 4,
+        "children": children
+    })
+}
+
+fn build_model_picker(picker: &ModelPickerState, locale: UiLocale) -> Value {
+    let title = match locale {
+        UiLocale::En => "Select models",
+        UiLocale::Zh => "选择模型",
+    };
+    let provider = picker.provider_name.trim();
+    let intro = match locale {
+        UiLocale::En if provider.is_empty() => {
+            "Available models from this provider. Checked models become the model list.".to_owned()
+        }
+        UiLocale::En => {
+            format!("Available models from {provider}. Checked models become the model list.")
+        }
+        UiLocale::Zh if provider.is_empty() => {
+            "以下是模型提供商的可用模型，勾选的模型即为模型列表。".to_owned()
+        }
+        UiLocale::Zh => format!("以下是 {provider} 的可用模型，勾选的模型即为模型列表。"),
+    };
+    let search_placeholder = match locale {
+        UiLocale::En => "Search models",
+        UiLocale::Zh => "搜索模型",
+    };
+    let cancel_label = match locale {
+        UiLocale::En => "Cancel",
+        UiLocale::Zh => "取消",
+    };
+    let update_label = match locale {
+        UiLocale::En => "Update list",
+        UiLocale::Zh => "更新列表",
+    };
+    let mut children = vec![
+        bold_text(title),
+        muted_text(&intro),
+        json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                {
+                    "type": "input",
+                    "id": MODEL_PICKER_SEARCH_ID,
+                    "value": picker.query,
+                    "placeholder": search_placeholder
+                },
+                model_picker_select_all_button(picker, locale)
+            ]
+        }),
+        json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 6,
+            "children": [model_picker_list_node(picker, locale)]
+        }),
+    ];
+    if picker.selected_count() == 0 {
+        children.push(muted_text(match locale {
+            UiLocale::En => "Select at least one model to update the list.",
+            UiLocale::Zh => "请至少选择一个模型后再更新列表。",
+        }));
+    }
+    children.push(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            button("model_picker_cancel", cancel_label, false, true, false, cancel_label),
+            button("model_picker_apply", update_label, true, false, false, update_label)
+        ]
+    }));
+    json!({
+        "type": "box",
+        "id": "settings_form",
+        "grow": true,
+        "gap": 8,
+        "children": children
+    })
+}
+
 fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
     let locale = opts.locale;
+    if let Some(picker) = opts.model_picker {
+        return build_model_picker(picker, locale);
+    }
     let Some(draft) = opts.settings_draft else {
         return json!({
             "type": "box",
@@ -3355,6 +3509,7 @@ mod tests {
             edited_paths: &[],
             settings_draft: None,
             settings_tab: 0,
+            model_picker: None,
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
@@ -3414,6 +3569,63 @@ mod tests {
         assert!(hist_text.contains("history_search"));
         assert!(hist_text.contains("export_all_md"));
         assert!(hist_text.contains("export_json"));
+    }
+
+    #[test]
+    fn builds_model_picker_view_and_filters() {
+        let s = sample_session();
+        let draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+        let mut picker = ModelPickerState {
+            profile_id: "p1".into(),
+            provider_name: "Magpie".into(),
+            available: vec!["group/a".into(), "group/b".into(), "other/c".into()],
+            selected: ["group/a".to_owned()].into_iter().collect(),
+            query: String::new(),
+        };
+        {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.settings_mode = true;
+            opts.settings_draft = Some(&draft);
+            opts.model_picker = Some(&picker);
+            let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+            assert!(text.contains("选择模型"), "{text}");
+            assert!(text.contains("勾选的模型即为模型列表"), "{text}");
+            assert!(text.contains("model_picker_search"), "{text}");
+            assert!(text.contains("model_picker_list"), "{text}");
+            assert!(text.contains("model_pick:0"), "{text}");
+            assert!(text.contains("model_pick:1"), "{text}");
+            assert!(text.contains("model_pick:2"), "{text}");
+            assert!(text.contains("全选"), "{text}");
+            assert!(text.contains("model_picker_apply"), "{text}");
+            assert!(text.contains("model_picker_cancel"), "{text}");
+            assert!(!text.contains("settings_tabs"), "{text}");
+        }
+
+        picker.query = "OTHER".into();
+        let filtered = picker.filtered();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, 2);
+        assert_eq!(filtered[0].1, "other/c");
+        let node = model_picker_list_node(&picker, UiLocale::En);
+        let text = node.to_string();
+        assert!(text.contains("model_pick:2"), "{text}");
+        assert!(!text.contains("model_pick:0"), "{text}");
+        assert!(text.contains("Showing 1"), "{text}");
+
+        picker.query = "missing".into();
+        let text = model_picker_list_node(&picker, UiLocale::Zh).to_string();
+        assert!(text.contains("没有匹配“missing”的模型"), "{text}");
+
+        picker.query.clear();
+        picker.selected = picker.available.iter().cloned().collect();
+        assert!(picker.all_selected());
+        let mut opts = base_opts("m", UiLocale::Zh);
+        opts.settings_mode = true;
+        opts.settings_draft = Some(&draft);
+        opts.model_picker = Some(&picker);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("清空"), "{text}");
+        assert!(text.contains("已选 3/3 个模型"), "{text}");
     }
 
     #[test]

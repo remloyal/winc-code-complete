@@ -219,6 +219,47 @@ pub enum ChatEditorPurpose {
     },
 }
 
+/// Candidate model picker shown after fetching a provider's available models. The user
+/// checks the models to keep instead of having every fetched model appended to the profile.
+#[derive(Debug, Clone, Default)]
+pub struct ModelPickerState {
+    pub profile_id: String,
+    pub provider_name: String,
+    /// Model ids returned by the provider, in provider order.
+    pub available: Vec<String>,
+    /// Checked model ids.
+    pub selected: HashSet<String>,
+    /// Case-insensitive search filter over `available`.
+    pub query: String,
+}
+
+impl ModelPickerState {
+    pub fn filtered(&self) -> Vec<(usize, &str)> {
+        let query = self.query.trim().to_lowercase();
+        self.available
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| query.is_empty() || id.to_lowercase().contains(&query))
+            .map(|(idx, id)| (idx, id.as_str()))
+            .collect()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.available
+            .iter()
+            .filter(|id| self.selected.contains(id.as_str()))
+            .count()
+    }
+
+    pub fn all_selected(&self) -> bool {
+        !self.available.is_empty()
+            && self
+                .available
+                .iter()
+                .all(|id| self.selected.contains(id.as_str()))
+    }
+}
+
 pub struct ChatRuntime {
     pub session: ChatSession,
     pub open: bool,
@@ -234,6 +275,10 @@ pub struct ChatRuntime {
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
     /// Active category tab in the in-page settings view (0..=4).
     pub settings_tab: usize,
+    /// Fetched model candidate picker open over the settings view.
+    pub model_picker: Option<ModelPickerState>,
+    /// Profile id of an in-flight "fetch available models" request.
+    pub pending_models_profile: Option<String>,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
@@ -297,6 +342,8 @@ impl Default for ChatRuntime {
                 &crate::config::PluginConfig::default(),
             ),
             settings_tab: 0,
+            model_picker: None,
+            pending_models_profile: None,
             connection_test: None,
             connection_test_seq: 0,
             export_pending: false,

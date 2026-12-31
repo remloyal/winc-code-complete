@@ -462,6 +462,8 @@ impl Engine {
         self.chat.todo_items.clear();
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = None;
         page::set_chat_search(false, String::new());
         cleanup_all_terminals();
         page::set_acp_view(None);

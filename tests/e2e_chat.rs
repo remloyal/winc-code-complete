@@ -3997,18 +3997,122 @@ async fn e2e_chat_dynamic_model_list_picker() {
         .wait_for(|msg| {
             let text = msg.to_string();
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && text.contains("Added 2 model(s) from provider.")
+                && text.contains("Select models")
+                && text.contains("model_picker_list")
+                && text.contains("model_pick:0")
+                && text.contains("model_pick:1")
                 && text.contains("group/model-a")
                 && text.contains("group/model-b")
         })
         .await;
-    assert!(fetched.to_string().contains("prof:0:chat"));
+    let fetched_text = fetched.to_string();
+    assert!(
+        fetched_text.contains("Selected 0 of 2 models"),
+        "{fetched_text}"
+    );
+    assert!(
+        fetched_text.contains("Select at least one model to update the list."),
+        "{fetched_text}"
+    );
+    assert!(
+        !fetched_text.contains("\"id\":\"prof:0:chat\""),
+        "{fetched_text}"
+    );
+
+    // Search filters the candidate list without replacing the search input.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "model_picker_search", "value": "model-b" }
+    }))
+    .await;
+    let filtered = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "model_picker_list"
+                && text.contains("Showing 1")
+                && text.contains("model_pick:1")
+        })
+        .await;
+    let filtered_text = filtered.to_string();
+    assert!(!filtered_text.contains("model_pick:0"), "{filtered_text}");
+
+    // Check the filtered model, clear the search, then check the other one.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "model_pick:1",
+            "property": "value", "value": true
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "model_picker_list"
+            && text.contains("Selected 1 of 2 models")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "model_picker_search", "value": "" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "model_picker_list"
+            && text.contains("model_pick:0")
+            && text.contains("model_pick:1")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "model_pick:0",
+            "property": "value", "value": true
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "model_picker_list"
+            && text.contains("Selected 2 of 2 models")
+    })
+    .await;
+
+    // Update list replaces the profile model list with the checked candidates.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "model_picker_apply" }
+    }))
+    .await;
+    let applied = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Updated model list: 2 model(s).")
+                && text.contains("prof:0:chat")
+                && text.contains("group/model-a")
+                && text.contains("group/model-b")
+        })
+        .await;
+    let applied_text = applied.to_string();
+    assert!(applied_text.contains("model:0:0:id"), "{applied_text}");
+    assert!(applied_text.contains("model:0:1:id"), "{applied_text}");
+
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
         "params": {
             "page": "chat", "tab": 42, "id": "prof:0:chat",
-            "property": "value", "value": 2
+            "property": "value", "value": 1
         }
     }))
     .await;
@@ -4016,9 +4120,30 @@ async fn e2e_chat_dynamic_model_list_picker() {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && text.contains("\"id\":\"prof:0:chat\"")
-            && text.contains("\"value\":2")
+            && text.contains("\"value\":1")
     })
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "save_settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Saved page settings.")
+    })
+    .await;
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    let models = saved["provider_profiles"][0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "{saved}");
+    assert_eq!(models[0]["id"], "group/model-a", "{saved}");
+    assert_eq!(models[1]["id"], "group/model-b", "{saved}");
+    assert_eq!(
+        saved["provider_profiles"][0]["chat_model"], "group/model-b",
+        "{saved}"
+    );
     let seen = requests.lock().await;
     assert_eq!(seen.len(), 1);
     assert!(seen[0].starts_with("GET /v1/models"), "{seen:?}");
