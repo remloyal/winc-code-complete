@@ -320,8 +320,57 @@ pub fn tool_schemas() -> Value {
                     "required": ["query"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "spawn_subagent",
+                "description": "Run a read-only research subagent in a separate context. It can inspect workspace files with read_file/list_dir/grep_search/file_glob and returns a concise summary. Use for focused parallel investigation without polluting the main conversation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "Specific research question or task for the subagent." },
+                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Maximum model steps (default 4)." }
+                    },
+                    "required": ["task"]
+                }
+            }
         }
     ])
+}
+
+/// Only the read-only file inspection tools, for subagent contexts.
+pub fn read_only_tool_schemas() -> Value {
+    let filtered: Vec<Value> = tool_schemas()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item.pointer("/function/name").and_then(Value::as_str),
+                Some("read_file" | "list_dir" | "grep_search" | "file_glob")
+            )
+        })
+        .cloned()
+        .collect();
+    json!(filtered)
+}
+
+/// System prompt for the built-in read-only research subagent.
+pub fn subagent_system_prompt(workspace_root: Option<&Path>) -> String {
+    let root_line = match workspace_root {
+        Some(root) => format!("Workspace root: {}", root.display()),
+        None => "No workspace folder is open; file tools will fail.".to_owned(),
+    };
+    format!(
+        "You are a focused read-only research subagent inside the Winc editor.\n\
+         {root_line}\n\
+         Rules:\n\
+         - You may only inspect files with read_file, list_dir, grep_search and file_glob; never modify files or run commands.\n\
+         - Work in a small number of steps, verify findings with tools, and then return a concise, concrete summary for the parent agent.\n\
+         - Include file paths and line numbers for important findings.\n\
+         - Do not ask the user questions; return your best evidence-based answer."
+    )
 }
 
 pub fn needs_approval(name: &str) -> bool {
@@ -363,6 +412,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "run_editor_command"
             | "send_editor_keys"
             | "search_codebase"
+            | "spawn_subagent"
     )
 }
 
@@ -382,6 +432,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
          - Use run_background_command to start long-running processes (dev servers, watchers) without blocking the turn; inspect their output with read_terminal_output by terminal id (defaults to the most recent background terminal).\n\
          - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\
+         - Use spawn_subagent for focused read-only research in a separate context when a task can be investigated independently.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
          - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\
@@ -438,6 +489,7 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         ),
         "send_editor_keys" => format!("keys {:?}", clip_preview(&str_arg(args, "keys"), 80)),
         "search_codebase" => format!("codebase {:?}", clip_preview(&str_arg(args, "query"), 120)),
+        "spawn_subagent" => format!("subagent {:?}", clip_preview(&str_arg(args, "task"), 120)),
         other => other.to_owned(),
     }
 }

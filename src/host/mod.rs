@@ -105,6 +105,7 @@ pub(super) struct StagedPatchWrite {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum PendingRpcRequest {
     GetSecret {
         provider: Provider,
@@ -202,6 +203,12 @@ enum PendingRpcRequest {
     AgentRun {
         call_id: String,
         command: String,
+    },
+    AgentSubagentGetSecret {
+        call_id: String,
+        cfg: crate::chat::llm::ChatModelConfig,
+        task: String,
+        max_steps: usize,
     },
     AgentReview {
         keep: bool,
@@ -570,6 +577,12 @@ impl Engine {
             WorkerEvent::AgentFetch { call_id, result } => {
                 self.chat_agent_fetch_event(call_id, result);
             }
+            WorkerEvent::AgentRead { call_id, result } => {
+                self.chat_agent_read_event(call_id, result);
+            }
+            WorkerEvent::AgentSubagent { call_id, result } => {
+                self.chat_agent_subagent_event(call_id, result);
+            }
             WorkerEvent::McpReady {
                 generation,
                 connections,
@@ -825,6 +838,7 @@ impl Engine {
             self.config = cfg;
             self.api_key_setting = key_setting;
         }
+        self.chat.reasoning_effort = self.config.reasoning_effort.clone();
         self.workspace_root = extract_workspace_root(params);
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());
@@ -995,6 +1009,7 @@ impl Engine {
         let (cfg, key_setting) = self.effective_config();
         self.api_key_setting = key_setting;
         self.config = cfg;
+        self.chat.reasoning_effort = self.config.reasoning_effort.clone();
         let provider_changed = self.config.provider != old.provider;
         let config_file_changed = self.config.config_file != old.config_file;
         let behavior_changed = provider_changed
@@ -1551,6 +1566,7 @@ impl Engine {
                 | PendingRpcRequest::AgentDiff
                 | PendingRpcRequest::AgentBackgroundOpen { .. }
                 | PendingRpcRequest::AgentTerminalOutput { .. }
+                | PendingRpcRequest::AgentSubagentGetSecret { .. }
                 | PendingRpcRequest::AcpWrite { .. }
         ) {
             self.chat_handle_response(entry.request, msg);
@@ -1676,6 +1692,7 @@ impl Engine {
             | PendingRpcRequest::AgentDiff
             | PendingRpcRequest::AgentBackgroundOpen { .. }
             | PendingRpcRequest::AgentTerminalOutput { .. }
+            | PendingRpcRequest::AgentSubagentGetSecret { .. }
             | PendingRpcRequest::AcpWrite { .. } => unreachable!("handled above"),
         }
     }
@@ -2225,11 +2242,19 @@ impl Engine {
             context: context_header,
             file_path,
             repo_name,
-            max_tokens: self.config.max_tokens(),
+            max_tokens: if self.config.max_output_tokens > 0 {
+                self.config
+                    .max_tokens()
+                    .min(self.config.max_output_tokens.min(u32::MAX as u64) as u32)
+                    .max(1)
+            } else {
+                self.config.max_tokens()
+            },
             single_line: ctx.single_line,
             max_bytes: self.capabilities.max_ghost_bytes,
             max_lines: self.capabilities.max_ghost_lines,
             candidates: self.config.candidate_count.clamp(1, 4),
+            reasoning_effort: self.config.reasoning_effort.clone(),
         };
 
         self.last_error = None;

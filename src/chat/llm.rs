@@ -37,6 +37,10 @@ pub struct ChatModelConfig {
     pub model: String,
     pub api_key_secret: Option<String>,
     pub fallback_models: Vec<String>,
+    /// Active model max output tokens (0 = provider default).
+    pub max_output_tokens: u64,
+    /// Active model advertised parameters (empty = unknown).
+    pub supported_parameters: Vec<String>,
 }
 
 impl ChatModelConfig {
@@ -93,6 +97,8 @@ impl ChatModelConfig {
             model,
             api_key_secret,
             fallback_models,
+            max_output_tokens: cfg.max_output_tokens,
+            supported_parameters: cfg.supported_parameters.clone(),
         }
     }
 }
@@ -794,6 +800,11 @@ impl ChatClient {
             return Err(FimError::Network("invalid chat base URL".to_owned()));
         }
         if cfg.provider == Provider::Anthropic {
+            let max_tokens = if cfg.max_output_tokens > 0 {
+                Some(cfg.max_output_tokens.min(u32::MAX as u64) as u32)
+            } else {
+                None
+            };
             let mut turn = crate::chat::anthropic::stream_messages(
                 &self.http,
                 &cfg.base_url,
@@ -801,6 +812,8 @@ impl ChatClient {
                 api_key,
                 messages,
                 tools,
+                max_tokens,
+                reasoning_effort,
                 on_delta,
             )
             .await?;
@@ -812,12 +825,24 @@ impl ChatClient {
         let wire_messages: Vec<Value> = messages.iter().map(ChatMessage::to_wire).collect();
         let mut builder = self.http.post(&endpoint);
         if is_ollama_native {
+            let num_predict = if cfg.max_output_tokens > 0 {
+                cfg.max_output_tokens.min(u32::MAX as u64) as u32
+            } else {
+                4096
+            };
             let mut body = json!({
                 "model": model,
                 "messages": wire_messages,
                 "stream": true,
-                "options": { "temperature": 0.2, "num_predict": 4096 }
+                "options": { "temperature": 0.2, "num_predict": num_predict }
             });
+            if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+                body["think"] = if effort.eq_ignore_ascii_case("off") {
+                    json!(false)
+                } else {
+                    json!(effort)
+                };
+            }
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
             }
@@ -831,10 +856,11 @@ impl ChatClient {
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
             }
-            if cfg.provider == Provider::Custom {
-                if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
-                    body["reasoning_effort"] = json!(effort);
-                }
+            if cfg.max_output_tokens > 0 {
+                body["max_tokens"] = json!(cfg.max_output_tokens);
+            }
+            if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+                body["reasoning_effort"] = json!(effort);
             }
             builder = builder.header("Accept", "text/event-stream").json(&body);
         }

@@ -440,7 +440,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 21);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -2481,6 +2481,104 @@ async fn e2e_agent_background_command_and_terminal_output() {
         let tools = bodies[0]["tools"].to_string();
         assert!(tools.contains("run_background_command"), "{tools}");
         assert!(tools.contains("read_terminal_output"), "{tools}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_subagent_readonly_loop() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_agent_subagent_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    subagent_marker();\n}\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_sub",
+                    "spawn_subagent",
+                    r#"{"task":"inspect src/main.rs","max_steps":3}"#,
+                ),
+                1 => sse_tool_call("sub_read", "read_file", r#"{"path":"src/main.rs"}"#),
+                2 => sse_text("Subagent found main."),
+                _ => sse_text("Parent done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "delegate research" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Parent done.")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 4, "expected parent+subagent+parent calls");
+        let parent_tools = bodies[0]["tools"].as_array().unwrap();
+        assert!(parent_tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "spawn_subagent"));
+        let sub_tools = bodies[1]["tools"].as_array().unwrap();
+        assert_eq!(sub_tools.len(), 4, "{sub_tools:?}");
+        let names: Vec<&str> = sub_tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"read_file"), "{names:?}");
+        assert!(!names.contains(&"edit_file"), "{names:?}");
+        assert!(!names.contains(&"run_command"), "{names:?}");
+        let second = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(second.contains("subagent_marker"), "{second}");
+        let final_parent = serde_json::to_string(&bodies[3]["messages"]).unwrap();
+        assert!(
+            final_parent.contains("Subagent found main."),
+            "{final_parent}"
+        );
     }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

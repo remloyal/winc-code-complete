@@ -307,6 +307,8 @@ pub struct ChatRuntime {
     pub agent_turn_active: bool,
     pub agent_steps: u32,
     pub pending_tool_calls: VecDeque<ToolCall>,
+    /// Call ids of parallel read-only tool workers currently in flight.
+    pub agent_in_flight: HashSet<String>,
     pub pending_approval: Option<PendingApproval>,
     /// Tools the user chose to always allow for this conversation/panel session.
     pub agent_always_allow: HashSet<String>,
@@ -364,6 +366,7 @@ impl Default for ChatRuntime {
             agent_turn_active: false,
             agent_steps: 0,
             pending_tool_calls: VecDeque::new(),
+            agent_in_flight: HashSet::new(),
             pending_approval: None,
             agent_always_allow: HashSet::new(),
             edited_paths: Vec::new(),

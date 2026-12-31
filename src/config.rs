@@ -248,6 +248,16 @@ pub struct PluginConfig {
     pub clipboard_context: bool,
     /// Tool names that skip approval across chats.
     pub always_allow_tools: Vec<String>,
+    /// Active model metadata: max output tokens (0 = provider default).
+    pub max_output_tokens: u64,
+    /// Active model metadata: accepts text input.
+    pub input_text: bool,
+    /// Active model metadata: accepts image input.
+    pub input_image: bool,
+    /// Active model metadata: parameters advertised by the provider (empty = unknown).
+    pub supported_parameters: Vec<String>,
+    /// Persisted reasoning API value selected for the active model (None = default).
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for PluginConfig {
@@ -276,6 +286,11 @@ impl Default for PluginConfig {
             context_window: 0,
             clipboard_context: false,
             always_allow_tools: Vec::new(),
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: false,
+            supported_parameters: Vec::new(),
+            reasoning_effort: None,
         }
     }
 }
@@ -449,6 +464,15 @@ impl PluginConfig {
 
     pub fn max_tokens(&self) -> u32 {
         self.context_size.budgets().3
+    }
+
+    /// Whether the active model advertises tool calling (unknown parameter list = allow).
+    pub fn supports_tools(&self) -> bool {
+        self.supported_parameters.is_empty()
+            || self
+                .supported_parameters
+                .iter()
+                .any(|parameter| parameter.eq_ignore_ascii_case("tools"))
     }
 
     /// Effective API base URL, or `None` when `custom` has no URL configured.

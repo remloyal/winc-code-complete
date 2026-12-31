@@ -88,6 +88,7 @@ impl Engine {
                             .session
                             .set_last_usage_with_model(usage, self.chat.stream_model.clone());
                     }
+                    self.chat.agent_in_flight.clear();
                     self.chat.pending_tool_calls = turn.tool_calls.into_iter().collect();
                     self.render_chat_full();
                     self.process_next_tool_call();
@@ -122,6 +123,7 @@ impl Engine {
                     self.chat.agent_turn_active = false;
                     self.chat.agent_steps = 0;
                     self.chat.pending_tool_calls.clear();
+                    self.chat.agent_in_flight.clear();
                     self.chat.pending_approval = None;
                     self.render_chat_full();
                 }
@@ -377,6 +379,30 @@ impl Engine {
                     } else {
                         self.spawn_chat_task(seq, cfg, key, messages, tools);
                     }
+                }
+            }
+            PendingRpcRequest::AgentSubagentGetSecret {
+                call_id,
+                cfg,
+                task,
+                max_steps,
+            } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let key = msg
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                    self.append_agent_tool_result(
+                        &call_id,
+                        "Error: No API key configured for the subagent model.",
+                    );
+                    self.process_next_tool_call();
+                } else {
+                    self.spawn_subagent_task(call_id, cfg, key, task, max_steps);
                 }
             }
             PendingRpcRequest::ChatTestGetSecret { seq, cfg } => {
@@ -1350,11 +1376,19 @@ impl Engine {
                 return;
             }
             let levels = self.active_reasoning_levels();
-            self.chat.reasoning_effort = match index {
+            let selection = match index {
                 Some(0) | None => None,
                 Some(index) => levels.get(index - 1).map(|level| level.api_value.clone()),
             };
+            self.chat.reasoning_effort = selection.clone();
+            self.persist_reasoning_selection(selection.as_deref());
             self.render_chat_full();
+            return;
+        }
+        if id == "quick_model" {
+            if let Some(index) = index {
+                self.apply_quick_model_choice(index);
+            }
             return;
         }
         if id == "new_menu" {
@@ -1561,9 +1595,29 @@ impl Engine {
             view.sessions_next = rt.sessions_next.clone();
             view.usage = rt.usage.as_ref().map(|usage| {
                 let cost = usage.cost.map(|amount| {
-                    let amount = format!("{amount:.4}");
-                    let amount = amount.trim_end_matches('0').trim_end_matches('.');
-                    format!("{} {}", amount, usage.currency.as_deref().unwrap_or("USD"))
+                    let abs = amount.abs();
+                    let amount = if abs == 0.0 {
+                        "0".to_owned()
+                    } else if abs < 0.0001 {
+                        format!("{amount:.6}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    } else if abs < 1.0 {
+                        format!("{amount:.4}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    } else {
+                        format!("{amount:.2}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    };
+                    match usage.currency.as_deref().filter(|c| !c.trim().is_empty()) {
+                        Some(currency) => format!("{amount} {currency}"),
+                        None => amount,
+                    }
                 });
                 page::AcpUsageView {
                     used: usage.used,
@@ -2116,6 +2170,7 @@ impl Engine {
                     input_image: false,
                     reasoning: false,
                     reasoning_levels: Vec::new(),
+                    reasoning_selected: None,
                     supported_parameters: Vec::new(),
                 }],
             });
@@ -2272,6 +2327,7 @@ impl Engine {
                     input_image: false,
                     reasoning: false,
                     reasoning_levels: Vec::new(),
+                    reasoning_selected: None,
                     supported_parameters: Vec::new(),
                 });
             self.render_chat_full();
@@ -3075,6 +3131,138 @@ impl Engine {
         model.reasoning_levels
     }
 
+    fn active_saved_model_profile(&self) -> Option<crate::chat::panel_settings::ModelProfile> {
+        let saved = self.panel_settings.as_ref()?;
+        let profiles = saved.provider_profiles.as_ref()?;
+        if profiles.is_empty() {
+            return None;
+        }
+        let profile = saved
+            .active_profile
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|profile| profile.id == id))
+            .or_else(|| profiles.first())?;
+        let cfg = ChatModelConfig::resolve(&self.config);
+        let model_id = cfg.model.trim();
+        profile
+            .models
+            .iter()
+            .find(|model| !model_id.is_empty() && model.id.trim() == model_id)
+            .cloned()
+            .or_else(|| profile.models.first().cloned())
+    }
+
+    fn persist_reasoning_selection(&mut self, selection: Option<&str>) {
+        let Some(mut saved) = self.panel_settings.clone() else {
+            return;
+        };
+        let Some(profiles) = saved.provider_profiles.as_mut() else {
+            return;
+        };
+        if profiles.is_empty() {
+            return;
+        }
+        let active_id = saved.active_profile.clone();
+        let profile_index = active_id
+            .as_deref()
+            .and_then(|id| profiles.iter().position(|profile| profile.id == id))
+            .unwrap_or(0);
+        let Some(profile) = profiles.get_mut(profile_index) else {
+            return;
+        };
+        let cfg = ChatModelConfig::resolve(&self.config);
+        let model_id = cfg.model.trim().to_owned();
+        let model_index = profile
+            .models
+            .iter()
+            .position(|model| !model_id.is_empty() && model.id.trim() == model_id)
+            .unwrap_or(0);
+        let Some(model) = profile.models.get_mut(model_index) else {
+            return;
+        };
+        model.reasoning_selected = selection.map(str::to_owned);
+        match saved.save() {
+            Ok(()) => {
+                self.panel_settings = Some(saved);
+                self.rebuild_config_with_overrides();
+            }
+            Err(err) => {
+                self.chat.session.last_error =
+                    Some(format!("Could not save reasoning selection: {err}"));
+            }
+        }
+    }
+
+    fn quick_model_state(&self) -> (Vec<crate::chat::panel_settings::QuickModelChoice>, usize) {
+        let draft =
+            SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
+        let choices = panel_settings::quick_model_choices(&draft.profiles);
+        let cfg = ChatModelConfig::resolve(&self.config);
+        let selected = choices
+            .iter()
+            .position(|choice| {
+                choice.profile_id == draft.active_profile && choice.model_id == cfg.model.trim()
+            })
+            .unwrap_or(0);
+        (choices, selected)
+    }
+
+    fn apply_quick_model_choice(&mut self, index: usize) {
+        if self.chat.session.streaming {
+            return;
+        }
+        let mut draft =
+            SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
+        let choices = panel_settings::quick_model_choices(&draft.profiles);
+        let Some(choice) = choices.get(index).cloned() else {
+            return;
+        };
+        let Some(profile) = draft
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == choice.profile_id)
+        else {
+            return;
+        };
+        let old_chat = profile.chat_model.trim().to_owned();
+        profile.chat_model = choice.model_id.clone();
+        if profile.completion_model.trim().is_empty() || profile.completion_model.trim() == old_chat
+        {
+            profile.completion_model = choice.model_id.clone();
+        }
+        draft.active_profile = choice.profile_id.clone();
+        let base = self.base_winc_config();
+        let overrides = draft.to_overrides(&base);
+        let result = if overrides.is_empty() {
+            panel_settings::remove_stored().map(|_| None)
+        } else {
+            overrides.clone().save().map(|_| Some(overrides))
+        };
+        match result {
+            Ok(saved) => {
+                self.panel_settings = saved;
+                self.rebuild_config_with_overrides();
+                self.chat.model_picker = None;
+                self.chat.pending_models_profile = None;
+                self.chat.session.last_error = None;
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!(
+                        "Switched model: {} · {}",
+                        choice.profile_name, choice.model_id
+                    ),
+                    UiLocale::Zh => {
+                        format!("已切换模型：{} · {}", choice.profile_name, choice.model_id)
+                    }
+                });
+                self.render_chat_full();
+            }
+            Err(err) => {
+                self.chat.session.last_error = Some(format!("Could not switch model: {err}"));
+                self.render_chat_full();
+            }
+        }
+    }
+
     fn reasoning_effort_for_request(&self) -> Option<String> {
         let levels = self.active_reasoning_levels();
         self.chat
@@ -3132,6 +3320,7 @@ impl Engine {
                 .iter()
                 .any(|level| level.api_value == *effort)
         });
+        let (quick_models, quick_model_index) = self.quick_model_state();
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -3149,6 +3338,8 @@ impl Engine {
                 .is_some_and(|saved| !saved.is_empty()),
             api_key_present: self.api_key.is_some(),
             approval_policy,
+            quick_models: &quick_models,
+            quick_model_index,
             reasoning_levels: &reasoning_levels,
             reasoning_effort,
             connection_test,
@@ -3830,6 +4021,48 @@ impl Engine {
         self.resolve_mentions(&input, &resolved_symbols);
         let mention_notice = self.chat.session.notice.take();
         self.auto_attach_context();
+        let acp_backend =
+            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+        if !acp_backend {
+            if let Some(model) = self.active_saved_model_profile() {
+                let has_images = !self.chat.session.attached_images.is_empty();
+                if has_images && !model.input_image {
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => {
+                            "The active model does not support image input. Enable \"Image\" for this model in panel settings or remove the attached image.".to_owned()
+                        }
+                        UiLocale::Zh => {
+                            "当前模型不支持图片输入。请在面板设置中为该模型勾选“图片”，或移除附加的图片。".to_owned()
+                        }
+                    });
+                    self.render_chat_full();
+                    return;
+                }
+                if !model.input_text && !has_images {
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => {
+                            "The active model does not support text input; attach an image instead."
+                                .to_owned()
+                        }
+                        UiLocale::Zh => "当前模型不支持文本输入，请附加图片后再发送。".to_owned(),
+                    });
+                    self.render_chat_full();
+                    return;
+                }
+            }
+            if self.chat.agent_mode && !self.config.supports_tools() {
+                self.chat.session.last_error = Some(match self.locale {
+                    UiLocale::En => {
+                        "The active model does not advertise tool support (supported_parameters lacks \"tools\"). Switch to Chat mode or choose another model.".to_owned()
+                    }
+                    UiLocale::Zh => {
+                        "当前模型的 supported_parameters 未声明 \"tools\"，不支持 Agent 工具调用。请切换到 Chat 模式或更换模型。".to_owned()
+                    }
+                });
+                self.render_chat_full();
+                return;
+            }
+        }
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
             custom_commands.iter().map(|c| c.name.clone()).collect();
@@ -3868,6 +4101,25 @@ impl Engine {
                 })
                 .collect();
             blocks.push(json!({ "type": "text", "text": expanded.clone() }));
+            if let Some(last_user) = self
+                .chat
+                .session
+                .current()
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+            {
+                for image in &last_user.images {
+                    match image.acp_block() {
+                        Ok(block) => blocks.push(block),
+                        Err(err) => blocks.push(json!({
+                            "type": "text",
+                            "text": format!("[image unavailable: {} ({err})]", image.name)
+                        })),
+                    }
+                }
+            }
             Some(blocks)
         } else {
             None
@@ -3883,6 +4135,7 @@ impl Engine {
             self.chat.agent_turn_active = false;
             self.chat.agent_steps = 0;
             self.chat.pending_tool_calls.clear();
+            self.chat.agent_in_flight.clear();
             self.chat.pending_approval = None;
             self.chat.acp_permission = None;
             self.set_chat_input("");
@@ -3896,6 +4149,7 @@ impl Engine {
             self.chat.agent_turn_active = true;
             self.chat.agent_steps = 0;
             self.chat.pending_tool_calls.clear();
+            self.chat.agent_in_flight.clear();
             self.chat.pending_approval = None;
         }
         self.set_chat_input("");
@@ -4275,6 +4529,7 @@ impl Engine {
             self.chat.agent_turn_active = true;
             self.chat.agent_steps = 0;
             self.chat.pending_tool_calls.clear();
+            self.chat.agent_in_flight.clear();
             self.chat.pending_approval = None;
         } else {
             self.chat.agent_turn_active = false;
@@ -4298,13 +4553,22 @@ impl Engine {
         );
         let system = rules::append_rules(base_system, loaded_rules.as_ref());
         let (max_messages, tools) = if self.chat.agent_mode {
-            let mut schemas = tools::tool_schemas();
-            if let Some(array) = schemas.as_array_mut() {
-                for tool in &self.chat.mcp_tools {
-                    array.push(crate::mcp::tool_schema(tool));
+            let tools_supported = cfg.supported_parameters.is_empty()
+                || cfg
+                    .supported_parameters
+                    .iter()
+                    .any(|parameter| parameter.eq_ignore_ascii_case("tools"));
+            if tools_supported {
+                let mut schemas = tools::tool_schemas();
+                if let Some(array) = schemas.as_array_mut() {
+                    for tool in &self.chat.mcp_tools {
+                        array.push(crate::mcp::tool_schema(tool));
+                    }
                 }
+                (60usize, Some(schemas))
+            } else {
+                (60usize, None)
             }
-            (60usize, Some(schemas))
         } else {
             (20usize, None)
         };
@@ -4385,6 +4649,7 @@ impl Engine {
         self.chat.agent_turn_active = false;
         self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;
         self.chat.acp_permission = None;
         self.chat.pending_apply_target = None;
@@ -4407,6 +4672,7 @@ impl Engine {
         self.chat.agent_turn_active = false;
         self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;
         self.chat.pending_apply_target = None;
         let stopped = self.chat.session.stop_stream();
@@ -4430,7 +4696,34 @@ impl Engine {
         if !self.chat.agent_turn_active {
             return;
         }
-        if let Some(call) = self.chat.pending_tool_calls.pop_front() {
+        loop {
+            let Some(call) = self.chat.pending_tool_calls.front().cloned() else {
+                if !self.chat.agent_in_flight.is_empty() {
+                    return;
+                }
+                if self.chat.agent_steps >= tools::MAX_AGENT_STEPS {
+                    let msg = format!(
+                        "Stopped: reached the maximum of {} agent steps.",
+                        tools::MAX_AGENT_STEPS
+                    );
+                    self.chat.session.finish_stream(Ok(msg));
+                    self.chat.agent_turn_active = false;
+                    self.chat.agent_steps = 0;
+                    self.chat.pending_apply_target = None;
+                    self.chat.agent_in_flight.clear();
+                    self.render_chat_full();
+                    return;
+                }
+                self.chat.agent_steps += 1;
+                let cfg = ChatModelConfig::resolve(&self.config);
+                self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+                let seq = self.chat.next_seq;
+                self.chat.stream_seq = seq;
+                self.chat.session.set_stream_buf("");
+                self.render_chat_full();
+                self.dispatch_chat_model(seq, cfg);
+                return;
+            };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
             let mcp_tool = self
                 .chat
@@ -4439,17 +4732,17 @@ impl Engine {
                 .find(|tool| tool.exposed_name == call.name)
                 .cloned();
             if !tools::is_known_tool(&call.name) && mcp_tool.is_none() {
+                self.chat.pending_tool_calls.pop_front();
                 self.append_agent_tool_result(&call.id, &format!("Unknown tool: {}", call.name));
-                self.process_next_tool_call();
-                return;
+                continue;
             }
             if !args.is_object() {
+                self.chat.pending_tool_calls.pop_front();
                 self.append_agent_tool_result(
                     &call.id,
                     "Invalid tool arguments: expected a JSON object.",
                 );
-                self.process_next_tool_call();
-                return;
+                continue;
             }
             if (tools::needs_approval(&call.name) || mcp_tool.is_some())
                 && !self.chat.agent_always_allow.contains(&call.name)
@@ -4460,6 +4753,10 @@ impl Engine {
                     .any(|name| name == &call.name)
                 && !self.config.approval_policy.allows(&call.name)
             {
+                if !self.chat.agent_in_flight.is_empty() {
+                    return;
+                }
+                self.chat.pending_tool_calls.pop_front();
                 let summary = match &mcp_tool {
                     Some(tool) => crate::mcp::approval_summary(tool),
                     None => tools::summarize_args(&call.name, &args),
@@ -4473,30 +4770,78 @@ impl Engine {
                 self.reveal_chat_node("approval_card");
                 return;
             }
+            if Self::is_parallel_read_tool(&call.name) {
+                self.chat.pending_tool_calls.pop_front();
+                self.execute_parallel_read_tool(call, args);
+                continue;
+            }
+            if !self.chat.agent_in_flight.is_empty() {
+                return;
+            }
+            self.chat.pending_tool_calls.pop_front();
             self.execute_tool_call(call, args);
             return;
         }
+    }
 
-        if self.chat.agent_steps >= tools::MAX_AGENT_STEPS {
-            let msg = format!(
-                "Stopped: reached the maximum of {} agent steps.",
-                tools::MAX_AGENT_STEPS
-            );
-            self.chat.session.finish_stream(Ok(msg));
-            self.chat.agent_turn_active = false;
-            self.chat.agent_steps = 0;
-            self.chat.pending_apply_target = None;
-            self.render_chat_full();
+    fn is_parallel_read_tool(name: &str) -> bool {
+        matches!(name, "read_file" | "list_dir" | "grep_search" | "file_glob")
+    }
+
+    fn execute_parallel_read_tool(&mut self, call: ToolCall, args: Value) {
+        self.chat.agent_in_flight.insert(call.id.clone());
+        let docs = self.docs.clone();
+        let workspace_root = self.workspace_root.clone();
+        let tx = self.worker_tx.clone();
+        let call_id = call.id.clone();
+        let name = call.name.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = match workspace_root {
+                Some(root) => {
+                    let mut sensitive = crate::privacy::SensitiveMatcher::new();
+                    sensitive.set_workspace_root(Some(root.clone()));
+                    tools::execute_read_tool(&name, &args, &root, &docs, &sensitive)
+                }
+                None => Err("no workspace folder is open.".to_owned()),
+            };
+            let _ = tx.send(WorkerEvent::AgentRead { call_id, result });
+        });
+    }
+
+    fn complete_agent_tool_call(&mut self, call_id: &str, content: &str) {
+        self.chat.agent_in_flight.remove(call_id);
+        self.append_agent_tool_result(call_id, content);
+        self.process_next_tool_call();
+    }
+
+    pub(super) fn chat_agent_read_event(
+        &mut self,
+        call_id: String,
+        result: Result<String, String>,
+    ) {
+        if !self.chat.agent_turn_active || !self.chat.agent_in_flight.contains(&call_id) {
             return;
         }
-        self.chat.agent_steps += 1;
-        let cfg = ChatModelConfig::resolve(&self.config);
-        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
-        let seq = self.chat.next_seq;
-        self.chat.stream_seq = seq;
-        self.chat.session.set_stream_buf("");
-        self.render_chat_full();
-        self.dispatch_chat_model(seq, cfg);
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.complete_agent_tool_call(&call_id, &text);
+    }
+
+    pub(super) fn chat_agent_subagent_event(
+        &mut self,
+        call_id: String,
+        result: Result<String, String>,
+    ) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.complete_agent_tool_call(&call_id, &text);
     }
 
     fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
@@ -4536,6 +4881,7 @@ impl Engine {
             "run_background_command" => self.execute_background_command_tool(call, args),
             "read_terminal_output" => self.execute_read_terminal_output_tool(call, args),
             "fetch_url" => self.execute_fetch_tool(call, args),
+            "spawn_subagent" => self.execute_subagent_tool(call, args),
             "update_todo" => self.execute_todo_tool(call, args),
             other => {
                 let name = other.to_owned();
@@ -4725,6 +5071,76 @@ impl Engine {
         tokio::spawn(async move {
             let result = crate::chat::fetch::fetch_url(&url).await;
             let _ = tx.send(WorkerEvent::AgentFetch { call_id, result });
+        });
+    }
+
+    fn execute_subagent_tool(&mut self, call: ToolCall, args: Value) {
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if task.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: task is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 8) as usize;
+        let cfg = ChatModelConfig::resolve(&self.config);
+        match cfg.api_key_secret.clone() {
+            Some(key_name) => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::AgentSubagentGetSecret {
+                            call_id: call.id.clone(),
+                            cfg,
+                            task,
+                            max_steps,
+                        },
+                    },
+                );
+                self.rpc.get_secret(id, &key_name);
+            }
+            None => self.spawn_subagent_task(call.id.clone(), cfg, String::new(), task, max_steps),
+        }
+    }
+
+    fn spawn_subagent_task(
+        &mut self,
+        call_id: String,
+        cfg: ChatModelConfig,
+        key: String,
+        task: String,
+        max_steps: usize,
+    ) {
+        let Some(client) = self.chat_client.clone() else {
+            self.append_agent_tool_result(&call_id, "Error: chat HTTP client unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let reasoning_effort = self.reasoning_effort_for_request();
+        let workspace_root = self.workspace_root.clone();
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = run_subagent_loop(
+                client,
+                cfg,
+                key,
+                task,
+                max_steps,
+                reasoning_effort,
+                workspace_root,
+            )
+            .await;
+            let _ = tx.send(WorkerEvent::AgentSubagent { call_id, result });
         });
     }
 
@@ -6421,4 +6837,78 @@ fn parse_mcp_prompt_arguments(rest: &str, prompt: &crate::mcp::McpPrompt) -> Mcp
         arguments,
         extra: extra_tokens.join(" "),
     }
+}
+
+async fn run_subagent_loop(
+    client: crate::chat::llm::ChatClient,
+    cfg: ChatModelConfig,
+    key: String,
+    task: String,
+    max_steps: usize,
+    reasoning_effort: Option<String>,
+    workspace_root: Option<std::path::PathBuf>,
+) -> Result<String, String> {
+    let Some(root) = workspace_root else {
+        return Err("no workspace folder is open.".to_owned());
+    };
+    let system = tools::subagent_system_prompt(Some(&root));
+    let mut messages = vec![
+        ChatMessage::new("system", system),
+        ChatMessage::new("user", task),
+    ];
+    let schemas = tools::read_only_tool_schemas();
+    let mut sensitive = crate::privacy::SensitiveMatcher::new();
+    sensitive.set_workspace_root(Some(root.clone()));
+    let docs = crate::host::documents::DocumentStore::default();
+    for _ in 0..max_steps {
+        let turn = client
+            .chat_stream(
+                &cfg,
+                &key,
+                &messages,
+                Some(&schemas),
+                reasoning_effort.as_deref(),
+                |_| {},
+            )
+            .await
+            .map_err(|err| format!("{}: {}", err.short_label(), err.detail()))?;
+        if turn.tool_calls.is_empty() {
+            let text = turn.content.trim();
+            return Ok(if text.is_empty() {
+                "(subagent returned an empty response)".to_owned()
+            } else {
+                text.to_owned()
+            });
+        }
+        messages.push(ChatMessage::assistant_tool_calls(
+            turn.content,
+            turn.tool_calls.clone(),
+        ));
+        for call in turn.tool_calls {
+            let result = if !matches!(
+                call.name.as_str(),
+                "read_file" | "list_dir" | "grep_search" | "file_glob"
+            ) {
+                format!(
+                    "Error: tool {} is not allowed in read-only subagent",
+                    call.name
+                )
+            } else {
+                let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                if !args.is_object() {
+                    "Error: invalid tool arguments: expected a JSON object.".to_owned()
+                } else {
+                    match tools::execute_read_tool(&call.name, &args, &root, &docs, &sensitive) {
+                        Ok(text) => text,
+                        Err(err) => format!("Error: {err}"),
+                    }
+                }
+            };
+            let clipped = tools::truncate_output(&result, tools::MAX_TOOL_RESULT_CHARS);
+            messages.push(ChatMessage::tool_result(&call.id, &clipped));
+        }
+    }
+    Ok(format!(
+        "Stopped: reached the maximum of {max_steps} subagent steps."
+    ))
 }

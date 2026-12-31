@@ -841,10 +841,16 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     assert_eq!(model["options"], json!(["Mock Model 1", "Mock Model 2"]));
     let verbosity = find_node(nodes, "acp_config:verbosity").expect("verbosity config");
     assert_eq!(verbosity["value"], 1, "config_option_update applied");
+    let fast = find_node(nodes, "acp_config:fast").expect("boolean config");
+    assert_eq!(fast["value"], false);
     let done_text = done.to_string();
     assert!(
-        done_text.contains("ACP commands: /review /test"),
-        "commands hint missing: {done_text}"
+        done_text.contains("insertcmd:review"),
+        "commands missing: {done_text}"
+    );
+    assert!(
+        done_text.contains("insertcmd:test"),
+        "commands missing: {done_text}"
     );
     assert!(
         !done_text.contains("Inspecting modes and options."),
@@ -898,6 +904,29 @@ async fn e2e_acp_modes_config_commands_and_thought() {
             "\"configId\":\"model\"",
             "\"value\":\"mock-model-2\"",
             "\"sessionId\":\"mock-session-1\"",
+        ],
+    )
+    .await;
+
+    // Boolean config option toggles through a checkbox value.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_config:fast", "value": true }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:fast")
+                .is_some_and(|node| node["value"] == true)
+    })
+    .await;
+    wait_log(
+        &mock_log,
+        &[
+            "set_config_option:",
+            "\"configId\":\"fast\"",
+            "\"value\":true",
         ],
     )
     .await;

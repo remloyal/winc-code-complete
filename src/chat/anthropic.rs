@@ -478,6 +478,7 @@ fn map_stream_error(value: &Value) -> FimError {
 }
 
 /// Sends one Messages API request, streaming SSE deltas to `on_delta`.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_messages(
     http: &reqwest::Client,
     base_url: &str,
@@ -485,10 +486,19 @@ pub async fn stream_messages(
     api_key: &str,
     messages: &[ChatMessage],
     tools: Option<&Value>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<&str>,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<ChatTurnResult, FimError> {
     let endpoint = resolve_messages_endpoint(base_url);
-    let body = build_messages_body(model, messages, tools, DEFAULT_MAX_TOKENS);
+    let max_tokens = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
+    let mut body = build_messages_body(model, messages, tools, max_tokens);
+    if let Some(effort) = reasoning_effort
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty() && !effort.eq_ignore_ascii_case("off"))
+    {
+        body["output_config"] = json!({ "effort": effort });
+    }
     let response = http
         .post(&endpoint)
         .header("x-api-key", api_key.trim())
@@ -844,6 +854,8 @@ mod tests {
             "test-key",
             &messages,
             None,
+            None,
+            None,
             &mut on_delta,
         )
         .await
@@ -919,6 +931,8 @@ mod tests {
             "k",
             &messages,
             None,
+            None,
+            None,
             &mut on_delta,
         )
         .await
@@ -952,6 +966,8 @@ mod tests {
             "claude",
             "bad-key",
             &messages,
+            None,
+            None,
             None,
             &mut on_delta,
         )

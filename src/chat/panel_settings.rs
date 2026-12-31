@@ -108,6 +108,9 @@ pub struct ModelProfile {
     pub reasoning: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_levels: Vec<ReasoningLevel>,
+    /// API value selected in the composer for this model (None = default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_selected: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supported_parameters: Vec<String>,
 }
@@ -123,6 +126,7 @@ impl Default for ModelProfile {
             input_image: false,
             reasoning: false,
             reasoning_levels: Vec::new(),
+            reasoning_selected: None,
             supported_parameters: Vec::new(),
         }
     }
@@ -144,6 +148,7 @@ impl<'de> Deserialize<'de> for ModelProfile {
             input_image: bool,
             reasoning: Option<bool>,
             reasoning_levels: Vec<ReasoningLevel>,
+            reasoning_selected: Option<String>,
             supported_parameters: Vec<String>,
         }
         impl Default for Wire {
@@ -157,6 +162,7 @@ impl<'de> Deserialize<'de> for ModelProfile {
                     input_image: false,
                     reasoning: None,
                     reasoning_levels: Vec::new(),
+                    reasoning_selected: None,
                     supported_parameters: Vec::new(),
                 }
             }
@@ -172,6 +178,7 @@ impl<'de> Deserialize<'de> for ModelProfile {
             input_image: wire.input_image,
             reasoning,
             reasoning_levels: wire.reasoning_levels,
+            reasoning_selected: wire.reasoning_selected,
             supported_parameters: wire.supported_parameters,
         })
     }
@@ -215,6 +222,17 @@ pub fn apply_profile_to_config(profile: &ProviderProfile, config: &mut PluginCon
         if model.context_window > 0 {
             config.context_window = model.context_window;
         }
+        config.max_output_tokens = model.max_output_tokens;
+        config.input_text = model.input_text;
+        config.input_image = model.input_image;
+        config.supported_parameters = model.supported_parameters.clone();
+        config.reasoning_effort = model.reasoning_selected.clone().filter(|effort| {
+            model.reasoning
+                && model
+                    .reasoning_levels
+                    .iter()
+                    .any(|level| level.api_value == *effort)
+        });
     }
 }
 
@@ -231,12 +249,13 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
         id: chat_model.clone(),
         display_name: chat_model.clone(),
         context_window: config.context_window,
-        max_output_tokens: 0,
-        input_text: true,
-        input_image: false,
+        max_output_tokens: config.max_output_tokens,
+        input_text: config.input_text,
+        input_image: config.input_image,
         reasoning: false,
         reasoning_levels: Vec::new(),
-        supported_parameters: Vec::new(),
+        reasoning_selected: None,
+        supported_parameters: config.supported_parameters.clone(),
     }];
     if completion_model != chat_model && !completion_model.is_empty() {
         models.push(ModelProfile {
@@ -248,6 +267,7 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
             input_image: false,
             reasoning: false,
             reasoning_levels: Vec::new(),
+            reasoning_selected: None,
             supported_parameters: Vec::new(),
         });
     }
@@ -299,6 +319,41 @@ pub fn active_model_profile(
         .or_else(|| profile.models.first().cloned())
 }
 
+/// One selectable model in the composer quick-switch dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickModelChoice {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub model_id: String,
+    pub label: String,
+}
+
+/// Flattened provider-profile models in profile/model order for the composer quick switch.
+pub fn quick_model_choices(profiles: &[ProviderProfile]) -> Vec<QuickModelChoice> {
+    let mut choices = Vec::new();
+    for profile in profiles {
+        for model in &profile.models {
+            let model_id = model.id.trim();
+            if model_id.is_empty() {
+                continue;
+            }
+            let display = model.display_name.trim();
+            let label = if !display.is_empty() && display != model_id {
+                format!("{display} · {model_id}")
+            } else {
+                model_id.to_owned()
+            };
+            choices.push(QuickModelChoice {
+                profile_id: profile.id.clone(),
+                profile_name: profile.name.clone(),
+                model_id: model_id.to_owned(),
+                label,
+            });
+        }
+    }
+    choices
+}
+
 /// Replaces a profile's model list with the picked provider models, backfilling metadata from
 /// `/models` while keeping older values when the provider omits fields and preserving custom
 /// display names or image flags the user already set.
@@ -342,6 +397,14 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
         let reasoning = info.reasoning
             || !reasoning_levels.is_empty()
             || old.map(|model| model.reasoning).unwrap_or(false);
+        let reasoning_selected = old
+            .and_then(|model| model.reasoning_selected.clone())
+            .filter(|effort| {
+                reasoning
+                    && reasoning_levels
+                        .iter()
+                        .any(|level| level.api_value == *effort)
+            });
         let supported_parameters = if info.supported_parameters.is_empty() {
             old.map(|model| model.supported_parameters.clone())
                 .unwrap_or_default()
@@ -357,6 +420,7 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
             input_image,
             reasoning,
             reasoning_levels,
+            reasoning_selected,
             supported_parameters,
         });
     }
@@ -853,6 +917,7 @@ mod tests {
                 input_image: false,
                 reasoning: false,
                 reasoning_levels: vec![],
+                reasoning_selected: None,
                 supported_parameters: vec![],
             },
             ModelProfile {
@@ -864,6 +929,7 @@ mod tests {
                 input_image: false,
                 reasoning: true,
                 reasoning_levels: vec![ReasoningLevel::from_tier("medium")],
+                reasoning_selected: Some("medium".into()),
                 supported_parameters: vec!["tools".into()],
             },
         ];
@@ -939,6 +1005,7 @@ mod tests {
             merged[1].reasoning_levels,
             vec![ReasoningLevel::from_tier("medium")]
         );
+        assert_eq!(merged[1].reasoning_selected.as_deref(), Some("medium"));
         assert_eq!(merged[1].supported_parameters, vec!["tools"]);
         // New model falls back to its id and uses the API values.
         assert_eq!(merged[2].display_name, "new/b");
@@ -952,6 +1019,54 @@ mod tests {
             vec![ReasoningLevel::from_tier("high")]
         );
         assert_eq!(merged[2].supported_parameters, vec!["tools"]);
+    }
+
+    #[test]
+    fn applies_model_metadata_to_config_and_validates_reasoning_selection() {
+        let profile = ProviderProfile {
+            id: "p1".into(),
+            name: "svc".into(),
+            provider: "custom".into(),
+            base_url: "http://localhost:1/v1".into(),
+            chat_model: "m1".into(),
+            completion_model: String::new(),
+            models: vec![ModelProfile {
+                id: "m1".into(),
+                display_name: "Model One".into(),
+                context_window: 128_000,
+                max_output_tokens: 8192,
+                input_text: false,
+                input_image: true,
+                reasoning: true,
+                reasoning_levels: vec![
+                    ReasoningLevel::from_tier("low"),
+                    ReasoningLevel::from_tier("high"),
+                ],
+                reasoning_selected: Some("high".into()),
+                supported_parameters: vec!["tools".into(), "reasoning".into()],
+            }],
+        };
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&profile, &mut config);
+        assert_eq!(config.context_window, 128_000);
+        assert_eq!(config.max_output_tokens, 8192);
+        assert!(!config.input_text);
+        assert!(config.input_image);
+        assert_eq!(config.supported_parameters, vec!["tools", "reasoning"]);
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+        assert!(config.supports_tools());
+
+        let mut invalid = profile.clone();
+        invalid.models[0].reasoning_selected = Some("max".into());
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&invalid, &mut config);
+        assert_eq!(config.reasoning_effort, None);
+
+        let mut disabled = profile;
+        disabled.models[0].reasoning = false;
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&disabled, &mut config);
+        assert_eq!(config.reasoning_effort, None);
     }
 
     #[test]

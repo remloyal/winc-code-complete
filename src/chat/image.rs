@@ -80,6 +80,14 @@ impl ImageAttachment {
             }
         }))
     }
+
+    pub fn acp_block(&self) -> Result<Value, String> {
+        Ok(json!({
+            "type": "image",
+            "mimeType": self.mime()?,
+            "data": self.base64()?
+        }))
+    }
 }
 
 pub fn detect_mime(path: &Path) -> Result<&'static str, String> {

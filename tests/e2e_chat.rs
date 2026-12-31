@@ -4243,6 +4243,18 @@ async fn e2e_chat_dynamic_model_list_picker() {
     );
     assert!(saved_text.contains("Reasoning: default"), "{saved_text}");
     assert!(saved_text.contains("Reasoning: high"), "{saved_text}");
+    assert!(
+        saved_text.contains("\"id\":\"quick_model\""),
+        "{saved_text}"
+    );
+    assert!(
+        saved_text.contains("\"label\":\"Model A · group/model-a\""),
+        "{saved_text}"
+    );
+    assert!(
+        saved_text.contains("\"group\":\"127.0.0.1:"),
+        "{saved_text}"
+    );
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
     let models = saved["provider_profiles"][0]["models"].as_array().unwrap();
@@ -4304,6 +4316,12 @@ async fn e2e_chat_dynamic_model_list_picker() {
             && msg.to_string().contains("\"id\":\"reasoning_effort\"")
     })
     .await;
+    let persisted_reasoning: Value =
+        serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted_reasoning["provider_profiles"][0]["models"][1]["reasoning_selected"], "high",
+        "{persisted_reasoning}"
+    );
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/submit",
@@ -4321,6 +4339,7 @@ async fn e2e_chat_dynamic_model_list_picker() {
         assert_eq!(bodies.len(), 1, "expected one chat request: {bodies:?}");
         assert_eq!(bodies[0]["model"], "group/model-b");
         assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert_eq!(bodies[0]["max_tokens"], 524_288);
         let user = bodies[0]["messages"]
             .as_array()
             .unwrap()
@@ -4332,6 +4351,39 @@ async fn e2e_chat_dynamic_model_list_picker() {
             "{user}"
         );
     }
+
+    // Quick-switch the active model from the composer bottom bar.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "quick_model",
+            "property": "value", "value": 0
+        }
+    }))
+    .await;
+    let switched = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Switched model:")
+        })
+        .await;
+    let switched_text = switched.to_string();
+    assert!(
+        switched_text.contains("\"text\":\"custom/group/model-a\""),
+        "{switched_text}"
+    );
+    assert!(
+        switched_text.contains("\"id\":\"quick_model\""),
+        "{switched_text}"
+    );
+    let after_switch: Value =
+        serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    assert_eq!(
+        after_switch["provider_profiles"][0]["chat_model"], "group/model-a",
+        "{after_switch}"
+    );
     let seen = requests.lock().await;
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[0].starts_with("GET /v1/models"), "{seen:?}");

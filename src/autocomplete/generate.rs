@@ -33,6 +33,8 @@ pub struct FimRequest {
     pub max_lines: usize,
     /// Number of inline completion candidates to request (1-4).
     pub candidates: usize,
+    /// Reasoning API value selected for the active model (None = legacy low effort).
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +320,13 @@ impl FimClient {
                 "stop": &stop,
             });
             if with_reasoning_effort {
-                body["reasoning_effort"] = json!("low");
+                let effort = req
+                    .reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|effort| !effort.is_empty())
+                    .unwrap_or("low");
+                body["reasoning_effort"] = json!(effort);
             }
             if with_candidates {
                 body["n"] = json!(req.candidates.clamp(1, 4));
@@ -388,6 +396,8 @@ impl FimClient {
             &req.api_key,
             &messages,
             None,
+            Some(req.max_tokens),
+            req.reasoning_effort.as_deref(),
             &mut |delta: &str| {
                 if ttft_ms.is_none() {
                     ttft_ms = Some(started.elapsed().as_millis() as u64);

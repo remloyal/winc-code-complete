@@ -106,7 +106,7 @@ pub fn line_content_chars(line: ropey::RopeSlice<'_>) -> usize {
     len
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct DocumentStore {
     docs: HashMap<u64, DocumentState>,
 }

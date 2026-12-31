@@ -144,6 +144,60 @@ fn terminal_lookup(params: &Value) -> Result<Arc<TerminalEntry>, AcpError> {
         .ok_or_else(|| AcpError::new(INVALID_PARAMS, "Unknown terminal."))
 }
 
+fn terminal_snapshot_text(id: &str) -> Option<String> {
+    let entry = terminals()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(id)
+        .cloned()?;
+    let (output, truncated) = entry
+        .output
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot();
+    let mut text = format!("[terminal {id}]");
+    let output = output.trim();
+    if !output.is_empty() {
+        text.push('\n');
+        text.push_str(output);
+    }
+    if truncated {
+        text.push_str("\n[output truncated]");
+    }
+    if let Some(code) = entry.exit_code().flatten() {
+        text.push_str(&format!("\nexit code: {code}"));
+    }
+    Some(text)
+}
+
+fn format_tool_content(items: &[Content]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for item in items {
+        match item {
+            Content::Text(text) => {
+                if !text.trim().is_empty() {
+                    parts.push(text.clone());
+                }
+            }
+            Content::Diff { path, old, new } => {
+                let mut text = format!("diff {path}");
+                if let Some(old) = old.as_deref().filter(|old| !old.trim().is_empty()) {
+                    text.push_str("\n--- old\n");
+                    text.push_str(&tools::truncate_output(old, 4000));
+                }
+                text.push_str("\n+++ new\n");
+                text.push_str(&tools::truncate_output(new, 6000));
+                parts.push(text);
+            }
+            Content::Terminal(id) => {
+                parts
+                    .push(terminal_snapshot_text(id).unwrap_or_else(|| format!("[terminal {id}]")));
+            }
+        }
+    }
+    parts
+}
+
 fn kill_all_terminals() {
     let entries: Vec<Arc<TerminalEntry>> = terminals()
         .lock()
@@ -390,6 +444,28 @@ fn select_index(value: &Value) -> Option<usize> {
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
+fn filter_acp_prompt_blocks(
+    blocks: Vec<Value>,
+    capabilities: &crate::acp::Capabilities,
+) -> Vec<Value> {
+    if capabilities.image {
+        return blocks;
+    }
+    blocks
+        .into_iter()
+        .map(|block| {
+            if block.get("type").and_then(Value::as_str) == Some("image") {
+                json!({
+                    "type": "text",
+                    "text": "[image omitted: ACP agent does not advertise image prompt support]"
+                })
+            } else {
+                block
+            }
+        })
+        .collect()
+}
+
 /// Creates a session on an initialized connection and sends the prompt.
 #[allow(clippy::too_many_arguments)]
 fn acp_session_and_prompt(
@@ -418,7 +494,7 @@ fn acp_session_and_prompt(
             event: AcpEvent::SessionReady {
                 seq,
                 session_id: session_id.clone(),
-                capabilities,
+                capabilities: capabilities.clone(),
                 auth_methods,
                 modes,
                 config_options,
@@ -426,6 +502,7 @@ fn acp_session_and_prompt(
         });
         Ok(session_id)
     })();
+    let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
     match started {
         Ok(session_id) => {
             let result = conn.request(
@@ -464,6 +541,7 @@ impl Engine {
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
         self.chat.pending_models_profile = None;
+        self.chat.agent_in_flight.clear();
         page::set_chat_search(false, String::new());
         cleanup_all_terminals();
         page::set_acp_view(None);
@@ -502,6 +580,7 @@ impl Engine {
         self.chat.agent_turn_active = false;
         self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;
         self.chat.pending_apply_target = None;
         self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
@@ -562,18 +641,32 @@ impl Engine {
             return true;
         }
         if let Some(config_id) = id.strip_prefix("acp_config:") {
-            let Some(index) = select_index(value) else {
-                return true;
-            };
-            let option = self
+            let Some(option) = self
                 .chat
                 .acp
                 .as_ref()
                 .and_then(|rt| rt.config_options.iter().find(|item| item.id == config_id))
-                .and_then(|item| item.options.get(index))
-                .map(|option| option.value.clone());
-            if let Some(value) = option {
-                self.acp_set_config_option(config_id.to_owned(), value);
+                .cloned()
+            else {
+                return true;
+            };
+            match option.kind {
+                crate::acp::ConfigOptionKind::Boolean => {
+                    if let Some(flag) = value.as_bool() {
+                        self.acp_set_config_option(config_id.to_owned(), Value::Bool(flag));
+                    }
+                }
+                crate::acp::ConfigOptionKind::Select => {
+                    let Some(index) = select_index(value) else {
+                        return true;
+                    };
+                    if let Some(option) = option.options.get(index) {
+                        self.acp_set_config_option(
+                            config_id.to_owned(),
+                            Value::String(option.value.clone()),
+                        );
+                    }
+                }
             }
             return true;
         }
@@ -612,7 +705,7 @@ impl Engine {
     }
 
     /// Sends `session/set_config_option` and updates the local value optimistically.
-    pub fn acp_set_config_option(&mut self, config_id: String, value: String) -> bool {
+    pub fn acp_set_config_option(&mut self, config_id: String, value: Value) -> bool {
         if self.chat.session.streaming {
             return false;
         }
@@ -630,7 +723,17 @@ impl Engine {
                 .iter_mut()
                 .find(|option| option.id == config_id)
             {
-                option.current_value = value.clone();
+                match option.kind {
+                    crate::acp::ConfigOptionKind::Boolean => {
+                        option.boolean_value = value.as_bool().unwrap_or(false);
+                        option.current_value = option.boolean_value.to_string();
+                    }
+                    crate::acp::ConfigOptionKind::Select => {
+                        if let Some(text) = value.as_str() {
+                            option.current_value = text.to_owned();
+                        }
+                    }
+                }
             }
         }
         self.sync_acp_view();
@@ -1001,6 +1104,7 @@ impl Engine {
             rt.thought.clear();
         }
         self.sync_acp_view();
+        let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
         let worker_tx = self.worker_tx.clone();
         std::thread::spawn(move || {
             let result = conn.request(
@@ -1167,7 +1271,17 @@ impl Engine {
                         if let Some(option) =
                             rt.config_options.iter_mut().find(|item| item.id == id)
                         {
-                            option.current_value = value;
+                            match option.kind {
+                                crate::acp::ConfigOptionKind::Boolean => {
+                                    option.boolean_value = value.as_bool().unwrap_or(false);
+                                    option.current_value = option.boolean_value.to_string();
+                                }
+                                crate::acp::ConfigOptionKind::Select => {
+                                    if let Some(text) = value.as_str() {
+                                        option.current_value = text.to_owned();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1419,11 +1533,30 @@ impl Engine {
                 {
                     return;
                 }
-                self.chat
-                    .session
-                    .current_mut()
-                    .messages
-                    .push(ChatMessage::new("user", text));
+                if replaying {
+                    if let Some(last) = self
+                        .chat
+                        .session
+                        .current_mut()
+                        .messages
+                        .last_mut()
+                        .filter(|message| message.role == "user")
+                    {
+                        last.content.push_str(&text);
+                    } else {
+                        self.chat
+                            .session
+                            .current_mut()
+                            .messages
+                            .push(ChatMessage::new("user", text));
+                    }
+                } else {
+                    self.chat
+                        .session
+                        .current_mut()
+                        .messages
+                        .push(ChatMessage::new("user", text));
+                }
                 self.chat.session.save();
                 if self.chat.open {
                     self.render_chat_full();
@@ -1556,36 +1689,30 @@ impl Engine {
                 ));
             self.chat.session.save();
         }
+        let mut parts = Vec::new();
+        if let Some(status) = report
+            .status
+            .as_deref()
+            .filter(|status| !status.trim().is_empty())
+        {
+            parts.push(format!("status: {status}"));
+        }
         if let Some(items) = &report.content {
-            let mut parts = Vec::new();
-            for item in items {
-                match item {
-                    Content::Text(text) => parts.push(text.clone()),
-                    Content::Diff { path, new, .. } => parts.push(format!(
-                        "diff {path} ({} lines)",
-                        new.lines().count().max(1)
-                    )),
-                    Content::Terminal(id) => parts.push(format!("[terminal {id}]")),
+            parts.extend(format_tool_content(items));
+        }
+        let text = parts.join("\n");
+        if !text.trim().is_empty() {
+            let clipped = tools::truncate_output(&text, tools::MAX_TOOL_RESULT_CHARS);
+            let messages = &mut self.chat.session.current_mut().messages;
+            if let Some(existing) = messages.iter_mut().rev().find(|message| {
+                message.role == "tool" && message.tool_call_id.as_deref() == Some(id.as_str())
+            }) {
+                if existing.content != clipped {
+                    existing.content = clipped;
+                    self.chat.session.save();
                 }
-            }
-            let text = parts.join("\n");
-            if !text.trim().is_empty() {
-                let duplicate = self
-                    .chat
-                    .session
-                    .current()
-                    .messages
-                    .iter()
-                    .rev()
-                    .any(|message| {
-                        message.role == "tool"
-                            && message.tool_call_id.as_deref() == Some(id.as_str())
-                            && message.content == text
-                    });
-                if !duplicate {
-                    let clipped = tools::truncate_output(&text, tools::MAX_TOOL_RESULT_CHARS);
-                    self.chat.session.push_tool_result(&id, &clipped);
-                }
+            } else {
+                self.chat.session.push_tool_result(&id, &clipped);
             }
         }
         self.render_chat_full();
@@ -1638,6 +1765,14 @@ impl Engine {
                 if let Some(input) = &tool.input {
                     detail.push_str(input);
                     detail.push('\n');
+                }
+                if let Some(items) = &tool.content {
+                    let content = format_tool_content(items).join("\n");
+                    if !content.trim().is_empty() {
+                        detail.push_str("content: ");
+                        detail.push_str(&tools::truncate_output(&content, 4000));
+                        detail.push('\n');
+                    }
                 }
                 detail.push_str("options: ");
                 detail.push_str(

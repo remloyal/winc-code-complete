@@ -546,74 +546,105 @@ pub struct ConfigValue {
     pub description: String,
 }
 
-/// A select config option reported by `session/new` or `config_option_update`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConfigOptionKind {
+    #[default]
+    Select,
+    Boolean,
+}
+
+/// A config option reported by `session/new` or `config_option_update`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigOption {
     pub id: String,
     pub name: String,
     pub description: String,
     pub category: Option<String>,
+    pub kind: ConfigOptionKind,
     pub current_value: String,
+    pub boolean_value: bool,
     pub options: Vec<ConfigValue>,
 }
 
-/// Reads the select entries of a `configOptions` array.
+/// Reads the select and boolean entries of a `configOptions` array.
 pub fn config_options(value: &Value) -> Vec<ConfigOption> {
     value
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .filter(|item| item["type"].as_str() == Some("select"))
         .filter_map(|item| {
             let id = item["id"].as_str()?.trim();
             if id.is_empty() {
                 return None;
             }
-            let mut options = Vec::new();
-            for entry in item["options"].as_array()?.iter() {
-                let group = entry["options"].as_array();
-                for option in group.map_or(std::slice::from_ref(entry), Vec::as_slice) {
-                    let Some(value) = option["value"].as_str() else {
-                        continue;
-                    };
-                    let name = option["name"].as_str().unwrap_or_default();
-                    options.push(ConfigValue {
-                        value: value.to_owned(),
-                        name: if name.trim().is_empty() {
-                            value.to_owned()
-                        } else {
-                            name.to_owned()
-                        },
-                        description: option["description"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    });
-                }
-            }
-            if options.is_empty() {
-                return None;
-            }
             let name = item["name"].as_str().unwrap_or_default();
-            let current = item["currentValue"].as_str().unwrap_or_default();
-            let current_value = if options.iter().any(|option| option.value == current) {
-                current.to_owned()
+            let name = if name.trim().is_empty() {
+                id.to_owned()
             } else {
-                options[0].value.clone()
+                name.to_owned()
             };
-            Some(ConfigOption {
-                id: id.to_owned(),
-                name: if name.trim().is_empty() {
-                    id.to_owned()
-                } else {
-                    name.to_owned()
-                },
-                description: item["description"].as_str().unwrap_or_default().to_owned(),
-                category: item["category"].as_str().map(str::to_owned),
-                current_value,
-                options,
-            })
+            let description = item["description"].as_str().unwrap_or_default().to_owned();
+            let category = item["category"].as_str().map(str::to_owned);
+            match item["type"].as_str() {
+                Some("boolean") => {
+                    let boolean_value = item["currentValue"].as_bool().unwrap_or(false);
+                    Some(ConfigOption {
+                        id: id.to_owned(),
+                        name,
+                        description,
+                        category,
+                        kind: ConfigOptionKind::Boolean,
+                        current_value: boolean_value.to_string(),
+                        boolean_value,
+                        options: Vec::new(),
+                    })
+                }
+                Some("select") => {
+                    let mut options = Vec::new();
+                    for entry in item["options"].as_array()?.iter() {
+                        let group = entry["options"].as_array();
+                        for option in group.map_or(std::slice::from_ref(entry), Vec::as_slice) {
+                            let Some(value) = option["value"].as_str() else {
+                                continue;
+                            };
+                            let option_name = option["name"].as_str().unwrap_or_default();
+                            options.push(ConfigValue {
+                                value: value.to_owned(),
+                                name: if option_name.trim().is_empty() {
+                                    value.to_owned()
+                                } else {
+                                    option_name.to_owned()
+                                },
+                                description: option["description"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                    if options.is_empty() {
+                        return None;
+                    }
+                    let current = item["currentValue"].as_str().unwrap_or_default();
+                    let current_value = if options.iter().any(|option| option.value == current) {
+                        current.to_owned()
+                    } else {
+                        options[0].value.clone()
+                    };
+                    Some(ConfigOption {
+                        id: id.to_owned(),
+                        name,
+                        description,
+                        category,
+                        kind: ConfigOptionKind::Select,
+                        current_value,
+                        boolean_value: false,
+                        options,
+                    })
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -710,6 +741,40 @@ pub enum Update {
     Ignored,
 }
 
+fn content_value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(content_value_text).collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(_) => match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => value.get("text").and_then(Value::as_str).map(str::to_owned),
+            "image" => Some("[image]".to_owned()),
+            "resource_link" => value
+                .get("uri")
+                .or_else(|| value.get("name"))
+                .and_then(Value::as_str)
+                .map(|uri| format!("[resource link: {uri}]")),
+            "resource" => {
+                if let Some(text) = value
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    Some(text.to_owned())
+                } else if let Some(uri) = value.pointer("/resource/uri").and_then(Value::as_str) {
+                    Some(format!("[resource: {uri}]"))
+                } else {
+                    value.get("text").and_then(Value::as_str).map(str::to_owned)
+                }
+            }
+            _ => value.get("text").and_then(Value::as_str).map(str::to_owned),
+        },
+        _ => None,
+    }
+}
+
 fn tool_report(update: &Value) -> Option<ToolReport> {
     let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
     let content = update
@@ -720,8 +785,11 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
                 .iter()
                 .filter_map(|item| match item.get("type").and_then(Value::as_str)? {
                     "content" => {
-                        let text = item.pointer("/content/text").and_then(Value::as_str)?;
-                        Some(Content::Text(text.to_owned()))
+                        let text = content_value_text(item.get("content")?)?;
+                        Some(Content::Text(text))
+                    }
+                    "resource_link" | "resource" | "image" => {
+                        content_value_text(item).map(Content::Text)
                     }
                     "diff" => Some(Content::Diff {
                         path: item.get("path").and_then(Value::as_str)?.to_owned(),
@@ -784,15 +852,9 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
     })
 }
 
-/// Reads the content text of a message chunk (plain string or `{ type: "text", text }`).
+/// Reads the content text of a message chunk (plain string, text block, resource, or image).
 fn chunk_text(update: &Value) -> Option<String> {
-    match update.get("content")? {
-        Value::String(text) => Some(text.clone()),
-        content => content
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }
+    update.get("content").and_then(content_value_text)
 }
 
 /// Reads the `update` object of a `session/update` notification.
@@ -895,7 +957,7 @@ pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
 }
 
 /// Params of `session/set_config_option`: `{ sessionId, configId, value }`.
-pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
+pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &Value) -> Value {
     json!({ "sessionId": session_id, "configId": config_id, "value": value })
 }
 
@@ -914,7 +976,7 @@ pub fn authenticate_params(method_id: &str) -> Value {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlKind {
     SetMode(String),
-    SetConfig { id: String, value: String },
+    SetConfig { id: String, value: Value },
     Authenticate(String),
     List { cwd: String },
     Load { session_id: String, cwd: String },
@@ -979,7 +1041,7 @@ pub fn session_set_config_option(
     conn: &Connection,
     session_id: &str,
     config_id: &str,
-    value: &str,
+    value: &Value,
 ) -> Result<Value, AcpError> {
     conn.request(
         "session/set_config_option",
@@ -1285,7 +1347,7 @@ pub fn run_mock_agent() {
             ]
         })
     }
-    fn config_payload(model: &str, verbosity: &str) -> Value {
+    fn config_payload(model: &str, verbosity: &str, fast: bool) -> Value {
         json!([
             {
                 "id": "model",
@@ -1309,6 +1371,14 @@ pub fn run_mock_agent() {
                     { "value": "low", "name": "Low" },
                     { "value": "high", "name": "High" }
                 ]
+            },
+            {
+                "id": "fast",
+                "name": "Fast mode",
+                "description": "Prefer faster responses",
+                "category": "behavior",
+                "type": "boolean",
+                "currentValue": fast
             }
         ])
     }
@@ -1354,6 +1424,7 @@ pub fn run_mock_agent() {
     let mut mode_current = String::from("ask");
     let mut model_current = String::from("mock-model-1");
     let mut verbosity_current = String::from("low");
+    let mut fast_current = false;
     let mut authenticated = std::env::var("WINC_ACP_MOCK_AUTH_REQUIRED")
         .map(|value| value != "1" && !value.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
@@ -1412,7 +1483,7 @@ pub fn run_mock_agent() {
                     json!({
                         "sessionId": session,
                         "modes": modes_payload(&mode_current),
-                        "configOptions": config_payload(&model_current, &verbosity_current)
+                        "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
                     }),
                 );
             }
@@ -1432,19 +1503,27 @@ pub fn run_mock_agent() {
                 log(&format!("set_config_option: {params}"));
                 if let (Some(config_id), Some(value)) = (
                     params.get("configId").and_then(Value::as_str),
-                    params.get("value").and_then(Value::as_str),
+                    params.get("value"),
                 ) {
                     if config_id == "model" {
-                        model_current = value.to_owned();
+                        if let Some(value) = value.as_str() {
+                            model_current = value.to_owned();
+                        }
                     } else if config_id == "verbosity" {
-                        verbosity_current = value.to_owned();
+                        if let Some(value) = value.as_str() {
+                            verbosity_current = value.to_owned();
+                        }
+                    } else if config_id == "fast" {
+                        if let Some(value) = value.as_bool() {
+                            fast_current = value;
+                        }
                     }
                 }
                 reply(
                     &mut out,
                     &id,
                     json!({
-                        "configOptions": config_payload(&model_current, &verbosity_current)
+                        "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
                     }),
                 );
             }
@@ -1495,7 +1574,7 @@ pub fn run_mock_agent() {
                     json!({
                         "sessionId": session,
                         "modes": modes_payload(&mode_current),
-                        "configOptions": config_payload(&model_current, &verbosity_current)
+                        "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
                     }),
                 );
             }
@@ -1550,7 +1629,7 @@ pub fn run_mock_agent() {
                         &session,
                         json!({
                             "sessionUpdate": "config_option_update",
-                            "configOptions": config_payload(&model_current, &verbosity_current)
+                            "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
                         }),
                     );
                 }
@@ -2028,13 +2107,19 @@ mod tests {
             },
             { "id": "fast", "name": "Fast", "type": "boolean", "currentValue": true }
         ]));
-        assert_eq!(configs.len(), 1);
+        assert_eq!(configs.len(), 2);
         assert_eq!(configs[0].id, "model");
+        assert_eq!(configs[0].kind, ConfigOptionKind::Select);
         assert_eq!(configs[0].category.as_deref(), Some("model"));
         assert_eq!(configs[0].current_value, "m2");
         assert_eq!(configs[0].options.len(), 3);
         assert_eq!(configs[0].options[0].value, "m1");
         assert_eq!(configs[0].options[0].description, "fast");
+        assert_eq!(configs[1].id, "fast");
+        assert_eq!(configs[1].kind, ConfigOptionKind::Boolean);
+        assert!(configs[1].boolean_value);
+        assert_eq!(configs[1].current_value, "true");
+        assert!(configs[1].options.is_empty());
 
         let (sessions, next) = listed_sessions(&json!({
             "sessions": [
@@ -2148,8 +2233,12 @@ mod tests {
             json!({ "sessionId": "s1", "modeId": "code" })
         );
         assert_eq!(
-            session_set_config_option_params("s1", "model", "m2"),
+            session_set_config_option_params("s1", "model", &json!("m2")),
             json!({ "sessionId": "s1", "configId": "model", "value": "m2" })
+        );
+        assert_eq!(
+            session_set_config_option_params("s1", "fast", &json!(true)),
+            json!({ "sessionId": "s1", "configId": "fast", "value": true })
         );
         assert_eq!(session_id_params("s1"), json!({ "sessionId": "s1" }));
         assert_eq!(authenticate_params("login"), json!({ "methodId": "login" }));

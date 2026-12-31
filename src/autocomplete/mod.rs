@@ -58,6 +58,14 @@ pub enum WorkerEvent {
         call_id: String,
         result: Result<String, String>,
     },
+    AgentRead {
+        call_id: String,
+        result: Result<String, String>,
+    },
+    AgentSubagent {
+        call_id: String,
+        result: Result<String, String>,
+    },
     McpReady {
         generation: u64,
         connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,

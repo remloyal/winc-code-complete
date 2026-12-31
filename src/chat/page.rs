@@ -11,8 +11,8 @@ use crate::autocomplete::generate::TokenUsage;
 use crate::chat::cost::{self, ModelPrice};
 use crate::chat::hunks::hunk_label;
 use crate::chat::panel_settings::{
-    value_index, ReasoningLevel, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES,
-    PROVIDER_VALUES,
+    value_index, QuickModelChoice, ReasoningLevel, SettingsDraft, ACP_AGENT_VALUES,
+    APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
@@ -320,6 +320,10 @@ pub struct ChatViewOptions<'a> {
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
     pub approval_policy: Option<&'a str>,
+    /// All configured profile models for the composer quick switch (hidden when <= 1).
+    pub quick_models: &'a [QuickModelChoice],
+    /// Selected index into `quick_models`.
+    pub quick_model_index: usize,
     /// Reasoning levels configured on the active model; empty hides the composer selector.
     pub reasoning_levels: &'a [ReasoningLevel],
     /// Currently selected reasoning API value (None = send no reasoning_effort).
@@ -2033,9 +2037,13 @@ fn tool_call_card(call: &ToolCall) -> Value {
         if tools::is_known_tool(&call.name) {
             tools::summarize_args(&call.name, &args)
         } else {
-            // ACP tool calls carry their title in `name`; the raw input is shown in the approval
-            // card or tool result instead of duplicating the title.
-            String::new()
+            // ACP tool calls carry their title in `name`; show a compact raw input preview.
+            let raw = call.arguments.trim();
+            if raw.is_empty() {
+                String::new()
+            } else {
+                clip_chars(&raw.split_whitespace().collect::<Vec<_>>().join(" "), 100)
+            }
         }
     } else {
         clip_chars(&call.arguments, 80)
@@ -2918,72 +2926,12 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     } else {
         let query = draft.to_ascii_lowercase();
         let mut shown = 0usize;
-        for (name, description) in &builtins {
-            let full = format!("/{name}");
-            if !full.starts_with(&query) {
-                continue;
-            }
-            if shown >= 10 {
-                break;
-            }
-            shown += 1;
-            children.push(json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 6,
-                "children": [
-                    button(
-                        &format!("insertcmd:{name}"),
-                        &full,
-                        false,
-                        true,
-                        true,
-                        description
-                    ),
-                    muted_text(description)
-                ]
-            }));
-        }
-        for (name, description) in &session.custom_command_entries {
-            let full = format!("/{name}");
-            if !full.starts_with(&query) {
-                continue;
-            }
-            if shown >= 10 {
-                break;
-            }
-            shown += 1;
-            let description = if description.trim().is_empty() {
-                match locale {
-                    UiLocale::En => "Custom command",
-                    UiLocale::Zh => "自定义命令",
-                }
-            } else {
-                description.as_str()
-            };
-            children.push(json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 6,
-                "children": [
-                    button(
-                        &format!("insertcmd:{name}"),
-                        &full,
-                        false,
-                        true,
-                        true,
-                        description
-                    ),
-                    muted_text(description)
-                ]
-            }));
-        }
         for (name, description) in &acp_commands {
             let full = format!("/{name}");
             if !full.starts_with(&query) {
                 continue;
             }
-            if shown >= 10 {
+            if shown >= 12 {
                 break;
             }
             shown += 1;
@@ -3012,11 +2960,45 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 ]
             }));
         }
+        for (name, description) in &session.custom_command_entries {
+            let full = format!("/{name}");
+            if !full.starts_with(&query) {
+                continue;
+            }
+            if shown >= 12 {
+                break;
+            }
+            shown += 1;
+            let description = if description.trim().is_empty() {
+                match locale {
+                    UiLocale::En => "Custom command",
+                    UiLocale::Zh => "自定义命令",
+                }
+            } else {
+                description.as_str()
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
         for (full, prompt) in &prompt_commands {
             if !full.to_ascii_lowercase().starts_with(&query) {
                 continue;
             }
-            if shown >= 10 {
+            if shown >= 12 {
                 break;
             }
             shown += 1;
@@ -3033,6 +3015,32 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                     button(
                         &format!("insertcmd:{}", full.trim_start_matches('/')),
                         full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
+        for (name, description) in &builtins {
+            let full = format!("/{name}");
+            if !full.starts_with(&query) {
+                continue;
+            }
+            if shown >= 12 {
+                break;
+            }
+            shown += 1;
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &full,
                         false,
                         true,
                         true,
@@ -3192,7 +3200,10 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         let mut configs = view
             .config_options
             .iter()
-            .filter(|option| !option.options.is_empty())
+            .filter(|option| {
+                matches!(option.kind, crate::acp::ConfigOptionKind::Boolean)
+                    || !option.options.is_empty()
+            })
             .collect::<Vec<_>>();
         configs.sort_by_key(|option| match option.category.as_deref() {
             Some("model") => 0,
@@ -3201,6 +3212,23 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         });
         configs.truncate(4);
         for option in configs {
+            let tooltip = if option.description.trim().is_empty() {
+                option.name.clone()
+            } else {
+                option.description.clone()
+            };
+            if matches!(option.kind, crate::acp::ConfigOptionKind::Boolean) {
+                let mut checkbox = json!({
+                    "type": "checkbox",
+                    "id": format!("acp_config:{}", option.id),
+                    "label": option.name,
+                    "value": option.boolean_value,
+                    "tooltip": tooltip
+                });
+                checkbox["disabled"] = json!(session.streaming);
+                controls.push(checkbox);
+                continue;
+            }
             let labels = option
                 .options
                 .iter()
@@ -3211,11 +3239,6 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 .iter()
                 .position(|item| item.value == option.current_value)
                 .unwrap_or(0);
-            let tooltip = if option.description.trim().is_empty() {
-                option.name.clone()
-            } else {
-                option.description.clone()
-            };
             let mut select = select_control(
                 &format!("acp_config:{}", option.id),
                 labels,
@@ -3237,26 +3260,40 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             }));
         }
         if !view.commands.is_empty() {
-            let names = view
-                .commands
-                .iter()
-                .take(8)
-                .map(|(name, _)| format!("/{name}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let text = match locale {
-                UiLocale::En => format!("ACP commands: {names}"),
-                UiLocale::Zh => format!("ACP 命令：{names}"),
-            };
-            children.push(muted_text(&text));
+            let mut buttons = Vec::new();
+            for (name, description) in view.commands.iter().take(8) {
+                let label = format!("/{name}");
+                let tip = if description.trim().is_empty() {
+                    label.clone()
+                } else {
+                    description.clone()
+                };
+                buttons.push(button(
+                    &format!("insertcmd:{name}"),
+                    &label,
+                    false,
+                    true,
+                    true,
+                    &tip,
+                ));
+            }
+            let mut row = vec![muted_text("ACP")];
+            row.extend(buttons);
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": row
+            }));
         }
     }
     if let Some(usage) = opts.acp_menu.and_then(|menu| menu.usage.as_ref()) {
+        let mut parts = Vec::new();
         if usage.size > 0 {
             let percent = ((usage.used as u128 * 100 + (usage.size as u128) / 2)
                 / usage.size as u128)
                 .min(100);
-            let base = match locale {
+            parts.push(match locale {
                 UiLocale::En => format!(
                     "ACP usage: {} / {} tokens ({}%)",
                     usage.used, usage.size, percent
@@ -3265,12 +3302,18 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                     "ACP 用量：{} / {} Token（{}%）",
                     usage.used, usage.size, percent
                 ),
-            };
-            let line = match &usage.cost {
-                Some(cost) if !cost.trim().is_empty() => format!("{base} · {cost}"),
-                _ => base,
-            };
-            children.push(muted_text(&line));
+            });
+        }
+        if let Some(cost) = &usage.cost {
+            if !cost.trim().is_empty() {
+                parts.push(match locale {
+                    UiLocale::En => format!("ACP cost: {cost}"),
+                    UiLocale::Zh => format!("ACP 费用：{cost}"),
+                });
+            }
+        }
+        if !parts.is_empty() {
+            children.push(muted_text(&parts.join(" · ")));
         }
     }
 
@@ -3395,6 +3438,34 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     );
     mode_button["disabled"] = json!(session.streaming);
     actions.push(mode_button);
+    if opts.quick_models.len() > 1 {
+        let options: Vec<Value> = opts
+            .quick_models
+            .iter()
+            .map(|choice| {
+                json!({
+                    "label": choice.label,
+                    "group": choice.profile_name,
+                    "note": choice.model_id
+                })
+            })
+            .collect();
+        let mut quick_select = json!({
+            "type": "select",
+            "id": "quick_model",
+            "kind": "dropdown",
+            "options": options,
+            "value": opts.quick_model_index.min(opts.quick_models.len() - 1),
+            "compact": true,
+            "opens": "up",
+            "tooltip": match locale {
+                UiLocale::En => "Quick switch model / provider",
+                UiLocale::Zh => "快速切换模型 / 服务商",
+            }
+        });
+        quick_select["disabled"] = json!(session.streaming);
+        actions.push(quick_select);
+    }
     if !opts.reasoning_levels.is_empty() {
         let default_label = match locale {
             UiLocale::En => "Reasoning: default".to_owned(),
@@ -3673,6 +3744,8 @@ mod tests {
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
+            quick_models: &[],
+            quick_model_index: 0,
             reasoning_levels: &[],
             reasoning_effort: None,
             connection_test: None,
@@ -4036,25 +4109,39 @@ mod tests {
                     },
                 ],
             }),
-            config_options: vec![crate::acp::ConfigOption {
-                id: "model".into(),
-                name: "Model".into(),
-                description: "Model used".into(),
-                category: Some("model".into()),
-                current_value: "m2".into(),
-                options: vec![
-                    crate::acp::ConfigValue {
-                        value: "m1".into(),
-                        name: "Model 1".into(),
-                        description: String::new(),
-                    },
-                    crate::acp::ConfigValue {
-                        value: "m2".into(),
-                        name: "Model 2".into(),
-                        description: String::new(),
-                    },
-                ],
-            }],
+            config_options: vec![
+                crate::acp::ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: "Model used".into(),
+                    category: Some("model".into()),
+                    kind: crate::acp::ConfigOptionKind::Select,
+                    current_value: "m2".into(),
+                    boolean_value: false,
+                    options: vec![
+                        crate::acp::ConfigValue {
+                            value: "m1".into(),
+                            name: "Model 1".into(),
+                            description: String::new(),
+                        },
+                        crate::acp::ConfigValue {
+                            value: "m2".into(),
+                            name: "Model 2".into(),
+                            description: String::new(),
+                        },
+                    ],
+                },
+                crate::acp::ConfigOption {
+                    id: "fast".into(),
+                    name: "Fast mode".into(),
+                    description: "Faster responses".into(),
+                    category: Some("behavior".into()),
+                    kind: crate::acp::ConfigOptionKind::Boolean,
+                    current_value: "true".into(),
+                    boolean_value: true,
+                    options: Vec::new(),
+                },
+            ],
             commands: vec![
                 ("review".into(), "Review changes".into()),
                 ("test".into(), "Run tests".into()),
@@ -4070,7 +4157,9 @@ mod tests {
         assert!(text.contains("\"options\":[\"Ask\",\"Code\"]"), "{text}");
         assert!(text.contains("\"id\":\"acp_config:model\""), "{text}");
         assert!(text.contains("\"value\":1"), "{text}");
-        assert!(text.contains("ACP commands: /review /test"), "{text}");
+        assert!(text.contains("\"id\":\"acp_config:fast\""), "{text}");
+        assert!(text.contains("insertcmd:review"), "{text}");
+        assert!(text.contains("insertcmd:test"), "{text}");
         assert!(text.contains("\"id\":\"acp_thought\""), "{text}");
         assert!(text.contains("Checking the files"), "{text}");
         assert!(text.contains("\"disabled\":true"), "{text}");
@@ -4162,7 +4251,7 @@ mod tests {
         assert!(text.contains("\"icon\":\"winc:add\""), "{text}");
         assert!(text.contains("ACP sessions"), "{text}");
         assert!(
-            text.contains("ACP usage: 1000 / 4000 tokens (25%) · 0.25 USD"),
+            text.contains("ACP usage: 1000 / 4000 tokens (25%) · ACP cost: 0.25 USD"),
             "{text}"
         );
 
