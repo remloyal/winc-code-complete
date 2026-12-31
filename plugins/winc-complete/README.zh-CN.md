@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.19）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、会话内消息搜索、完整页面内设置、动态模型列表、连接测试、Agent 网页抓取与任务清单及后台终端命令、删除/移动/编辑器命令工具、多文件 `apply_patch`、语义检索 `search_codebase`、多模态图片输入、自定义网关 FIM 回退、对话压缩与 Markdown/JSON/HTML 导出、MCP 工具与提示词（stdio、Streamable HTTP、旧版 SSE；resources/prompts/OAuth）、全局始终允许工具、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围与 `@prompt:`/`@codebase`/`@terminal`/`@clipboard` 上下文、`@` 提及候选、每条回复的 Token/费用/缓存明细、上下文窗口提示与历史预算裁剪、逐块撤销/重做、多候选补全循环、Next Edit、`/help` 命令面板、置顶/分支/导入历史、格式化提供者，以及 ACP 终端/模式/配置选项、右上角 `+` 会话菜单、MCP 转发与用量更新。
+> 开发预览（`remloyal.winc-complete`，v0.0.20）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、会话内消息搜索、聚焦 Chat/Agent 的页面内设置、动态模型列表、连接测试、Agent 网页抓取与任务清单及后台终端命令、删除/移动/编辑器命令工具、多文件 `apply_patch`、语义检索 `search_codebase`、多模态图片输入、自定义网关 FIM 回退、对话压缩与 Markdown/JSON/HTML 导出、MCP 工具与提示词（stdio、Streamable HTTP、旧版 SSE；resources/prompts/OAuth）、全局始终允许工具、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围与 `@prompt:`/`@codebase`/`@terminal`/`@clipboard` 上下文、`@` 提及候选、每条回复的 Token/费用/缓存明细、上下文窗口提示与历史预算裁剪、逐块撤销/重做、多候选补全循环、Next Edit、`/help` 命令面板、置顶/分支/导入历史、格式化提供者，以及 ACP 终端/模式/配置选项、右上角 `+` 会话菜单、MCP 转发与用量更新。
 
 ## 功能
 
@@ -46,10 +46,10 @@
 
 ### 面板布局与页面内设置
 
-- 顶部为紧凑 **＋** 菜单（新建聊天，以及 ACP 条目：新建 ACP 对话、刷新/加载/恢复会话、关闭/删除当前会话、登录认证）和图标按钮：**搜索**（搜索当前对话）、**历史**（会话列表）、**齿轮**（页面内设置）、**删除**（清空当前对话）；第二行显示 `模式：Chat/Agent` 切换与当前模型名。搜索图标会打开消息过滤输入框，按内容与工具调用名称/参数筛选当前消息，并显示 `显示 N 条匹配“关键词”的消息。` / `没有匹配“关键词”的消息。`。
+- 顶部为紧凑 **＋** 菜单（新建聊天，以及 ACP 条目：新建 ACP 对话、刷新/加载/恢复会话、关闭/删除当前会话、登录认证）和图标按钮：**搜索**（搜索当前对话）、**历史**（会话列表）、**齿轮**（页面内设置）、**删除**（清空当前对话）；第二行显示 `模式：Chat/Agent` 切换与当前模型名：**Chat** 为纯对话、不调用工具；**Agent** 可读写文件、运行命令、使用 MCP（需审批），或在 `agentBackend=acp` 时使用外部 ACP Agent；切换模式会重置 ACP 会话。搜索图标会打开消息过滤输入框，按内容与工具调用名称/参数筛选当前消息，并显示 `显示 N 条匹配“关键词”的消息。` / `没有匹配“关键词”的消息。`。
 - 输入区由提示条、已附加的上下文标签、多行输入框和底部工具栏组成：**＋**（附加选区/文件）、**文件**（附加打开文件）、模式切换、审批策略下拉（`每次询问` / `自动编辑` / `全部允许`，ACP Agent 模式隐藏）、**重新生成**、**发送/停止**。
 - **历史** 视图改为会话卡片：标题、最后一条消息摘要、相对时间（`刚刚`、`8 个月前` 等）、重命名/删除按钮、实时搜索以及“更多（N）”分页（首屏 8 条，每次再加载 20 条）。
-- 点击 **齿轮** 打开页面内设置：服务提供方、`chatModel`（+ 从提供方 `/models` 或 Ollama `/api/tags` 动态 **选择**）、补全模型覆盖、Base URL、嵌入模型/嵌入端点、配置文件、**测试连接**、API Key 状态与指引、FIM 模板/上下文大小/多行/防抖/候选数/禁用语言/上下文窗口覆盖、终端与剪贴板上下文复选框、审批策略、始终允许的工具、`autoContext`、Agent 后端（内置/ACP）、ACP 预设与命令、规则文件。**保存** 只把与 Winc 插件设置不同的值写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复 Winc 设置** 删除覆盖文件并回到 Winc 设置；**取消** 丢弃草稿。API Key 不会写入该文件，仍只保存在 Winc 系统凭据库。
+- 点击 **齿轮** 打开页面内设置（聚焦 Chat/Agent）：服务提供方、`chatModel`（+ 从提供方 `/models` 或 Ollama `/api/tags` 动态 **选择**）、Base URL、**测试连接**、API Key 状态与指引、上下文窗口覆盖、审批策略、始终允许的工具、`autoContext`、Agent 后端（内置/ACP）、ACP 预设与命令、规则文件。行内补全设置（`model`、`embeddingModel`、`embeddingBaseUrl`、`configFile`、FIM 模板/上下文大小/多行/防抖/候选数/禁用语言、终端与剪贴板上下文）仍在 Winc → 设置 → 插件 → Winc Complete 中调整且继续生效，已保存的页面覆盖也不会丢失。**保存** 只把与 Winc 插件设置不同的值写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复 Winc 设置** 删除覆盖文件并回到 Winc 设置；**取消** 丢弃草稿。API Key 不会写入该文件，仍只保存在 Winc 系统凭据库。
 - **测试连接** 会使用表单中当前填写的值（包括尚未保存的修改）以及从 Winc 凭据库读取的 API Key 发送一次最小对话请求（`max_tokens: 1`，内容 `ping`）。成功时显示 `连接成功：HTTP 200 · model … · N ms`；失败时用红色文字显示原因（缺少 API Key、Base URL/模型为空、URL 无效、网络/超时错误，或 HTTP 状态码 + 服务端错误信息，并对 401/403、404、429 给出提示）。修改任意设置字段或关闭页面后结果会清除。
 
 ### 自定义斜杠命令与作用域规则

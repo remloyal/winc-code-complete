@@ -3526,6 +3526,20 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         .await;
     let settings_text = settings.to_string();
     for id in [
+        "set_provider",
+        "set_chat_model",
+        "set_base_url",
+        "set_context_window",
+        "set_always_allow_tools",
+        "set_approval",
+        "set_auto_context",
+        "set_backend",
+        "set_rules_file",
+    ] {
+        assert!(settings_text.contains(id), "missing {id}: {settings_text}");
+    }
+    for id in [
+        "set_model",
         "set_embedding_model",
         "set_embedding_base_url",
         "set_config_file",
@@ -3535,37 +3549,15 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         "set_debounce_ms",
         "set_candidates",
         "set_disabled_languages",
-        "set_context_window",
         "set_terminal_context",
         "set_clipboard_context",
     ] {
-        assert!(settings_text.contains(id), "missing {id}: {settings_text}");
+        assert!(!settings_text.contains(id), "unexpected FIM control {id}");
     }
 
     for (id, value) in [
-        ("set_template", json!(2)),
-        ("set_context_size", json!(2)),
-        ("set_multiline", json!(1)),
-        ("set_terminal_context", json!(false)),
-        ("set_clipboard_context", json!(true)),
-    ] {
-        host.send(json!({
-            "jsonrpc": "2.0",
-            "method": "winc/change",
-            "params": { "page": "chat", "tab": 42, "id": id, "property": "value", "value": value }
-        }))
-        .await;
-        host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
-            .await;
-    }
-    for (id, value) in [
-        ("set_debounce_ms", "120"),
-        ("set_candidates", "3"),
         ("set_context_window", "32000"),
-        ("set_disabled_languages", "markdown, plaintext, toml"),
-        ("set_embedding_model", "text-embed"),
-        ("set_embedding_base_url", "http://127.0.0.1:9/v1"),
-        ("set_config_file", ".winc-complete/config.json"),
+        ("set_always_allow_tools", "edit_file, run_command"),
     ] {
         host.send(json!({
             "jsonrpc": "2.0",
@@ -3587,27 +3579,13 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
     .await;
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
-    assert_eq!(saved["template"], "deepseek", "{saved}");
-    assert_eq!(saved["context_size"], "large", "{saved}");
-    assert_eq!(saved["multiline"], "always", "{saved}");
-    assert_eq!(saved["terminal_context"], false, "{saved}");
-    assert_eq!(saved["clipboard_context"], true, "{saved}");
-    assert_eq!(saved["debounce_ms"], 120, "{saved}");
-    assert_eq!(saved["candidates"], 3, "{saved}");
     assert_eq!(saved["context_window"], 32_000, "{saved}");
     assert_eq!(
-        saved["disabled_languages"], "markdown, plaintext, toml",
+        saved["always_allow_tools"],
+        json!(["edit_file", "run_command"]),
         "{saved}"
     );
-    assert_eq!(saved["embedding_model"], "text-embed", "{saved}");
-    assert_eq!(
-        saved["embedding_base_url"], "http://127.0.0.1:9/v1",
-        "{saved}"
-    );
-    assert_eq!(
-        saved["config_file"], ".winc-complete/config.json",
-        "{saved}"
-    );
+    assert!(saved.get("template").is_none(), "{saved}");
 
     let _ = std::fs::remove_file(&host.settings_path);
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

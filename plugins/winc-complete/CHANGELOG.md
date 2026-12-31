@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.20
+
+### Clearer mode tooltip and focused in-page settings
+- **Mode tooltip**: the `Mode: Chat/Agent` button now explains the difference explicitly — Chat is a plain conversation without tools, Agent can read/edit files, run commands and use MCP (with approvals; or an external ACP agent when `agentBackend=acp`).
+- **Focused in-page settings**: removed 12 inline-completion-only controls from the chat panel settings view (`model`, `embeddingModel`, `embeddingBaseUrl`, `configFile`, `template`, `contextSize`, `multiline`, `debounceMs`, `candidates`, `disabledLanguages`, `terminalContext`, `clipboardContext`). They remain available in Winc → Settings → Plugins → Winc Complete, and any previously saved panel overrides are still applied (saved drafts preserve them). The panel now focuses on Chat/Agent settings: provider, `chatModel` (+ Pick), Base URL, `contextWindow`, approval policy, always-allow tools, `autoContext`, Agent backend/ACP fields, and rules file.
+- Tests: 182 unit + 50 e2e = 232 passing.
+
 ## 0.0.19
 
 ### Background commands, terminal output tool and in-conversation search

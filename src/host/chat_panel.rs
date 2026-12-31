@@ -1177,21 +1177,10 @@ impl Engine {
         }
         match id {
             "set_chat_model" => self.chat.settings_draft.chat_model = value.to_owned(),
-            "set_model" => self.chat.settings_draft.model = value.to_owned(),
             "set_base_url" => self.chat.settings_draft.base_url = value.to_owned(),
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
-            "set_embedding_model" => self.chat.settings_draft.embedding_model = value.to_owned(),
-            "set_embedding_base_url" => {
-                self.chat.settings_draft.embedding_base_url = value.to_owned()
-            }
-            "set_config_file" => self.chat.settings_draft.config_file = value.to_owned(),
-            "set_debounce_ms" => self.chat.settings_draft.debounce_ms = value.to_owned(),
-            "set_candidates" => self.chat.settings_draft.candidates = value.to_owned(),
             "set_context_window" => self.chat.settings_draft.context_window = value.to_owned(),
-            "set_disabled_languages" => {
-                self.chat.settings_draft.disabled_languages = value.to_owned()
-            }
             "set_always_allow_tools" => {
                 self.chat.settings_draft.always_allow_tools = value.to_owned()
             }
@@ -1247,27 +1236,6 @@ impl Engine {
             }
             "set_auto_context" => {
                 self.chat.settings_draft.auto_context = value.as_bool().unwrap_or(false);
-            }
-            "set_terminal_context" => {
-                self.chat.settings_draft.terminal_context = value.as_bool().unwrap_or(false);
-            }
-            "set_clipboard_context" => {
-                self.chat.settings_draft.clipboard_context = value.as_bool().unwrap_or(false);
-            }
-            "set_context_size" => {
-                if let Some(v) = index.and_then(|i| page::CONTEXT_SIZE_VALUES.get(i).copied()) {
-                    self.chat.settings_draft.context_size = v.to_owned();
-                }
-            }
-            "set_template" => {
-                if let Some(v) = index.and_then(|i| page::TEMPLATE_VALUES.get(i).copied()) {
-                    self.chat.settings_draft.template = v.to_owned();
-                }
-            }
-            "set_multiline" => {
-                if let Some(v) = index.and_then(|i| page::MULTILINE_VALUES.get(i).copied()) {
-                    self.chat.settings_draft.multiline = v.to_owned();
-                }
             }
             _ => return,
         }
