@@ -160,6 +160,58 @@ fn frontmatter_field(frontmatter: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Loads a reusable prompt Markdown file for `@prompt:name` mentions.
+/// Names without path separators resolve to `<workspace>/.winc-complete/prompts/<name>.md`
+/// (or `<name>` if it already ends in `.md`); explicit paths are workspace-bounded.
+pub fn load_prompt_file(workspace_root: Option<&Path>, name: &str) -> Result<String, String> {
+    let Some(root) = workspace_root else {
+        return Err("no workspace folder is open".to_owned());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("prompt name is empty".to_owned());
+    }
+    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let explicit = name.contains('/') || name.contains('\\');
+    let candidates = if explicit {
+        vec![root.join(name)]
+    } else {
+        let file = if name.ends_with(".md") {
+            name.to_owned()
+        } else {
+            format!("{name}.md")
+        };
+        let mut list = vec![root.join(".winc-complete").join("prompts").join(file)];
+        if name.ends_with(".md") {
+            list.push(root.join(name));
+        }
+        list
+    };
+    let canonical = candidates
+        .iter()
+        .find_map(|candidate| candidate.canonicalize().ok())
+        .ok_or_else(|| {
+            if explicit {
+                format!("prompt file `{name}` not found")
+            } else {
+                format!("prompt `{name}` not found in .winc-complete/prompts")
+            }
+        })?;
+    if !canonical.starts_with(&root_canon) {
+        return Err("prompt file is outside the workspace".to_owned());
+    }
+    let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return Err("prompt file is too large or not a file".to_owned());
+    }
+    let text = fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("prompt file is empty".to_owned());
+    }
+    Ok(clip_chars(text, MAX_TEMPLATE_CHARS))
+}
+
 fn clip_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
@@ -239,6 +291,34 @@ mod tests {
             "Check compile errors and report findings.\n\nonly lib"
         );
         assert!(load_commands(None).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_prompt_files_by_name_and_path() {
+        let root = temp_root("prompts");
+        fs::create_dir_all(root.join(".winc-complete/prompts")).unwrap();
+        fs::write(
+            root.join(".winc-complete/prompts/review.md"),
+            "Review this change carefully.",
+        )
+        .unwrap();
+        fs::write(root.join("docs-style.md"), "Use short sentences.").unwrap();
+        assert_eq!(
+            load_prompt_file(Some(&root), "review").unwrap(),
+            "Review this change carefully."
+        );
+        assert_eq!(
+            load_prompt_file(Some(&root), "review.md").unwrap(),
+            "Review this change carefully."
+        );
+        assert_eq!(
+            load_prompt_file(Some(&root), "docs-style.md").unwrap(),
+            "Use short sentences."
+        );
+        assert!(load_prompt_file(Some(&root), "missing").is_err());
+        assert!(load_prompt_file(Some(&root), "../outside.md").is_err());
+        assert!(load_prompt_file(None, "review").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

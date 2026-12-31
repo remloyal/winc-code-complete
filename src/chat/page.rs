@@ -1,6 +1,7 @@
 //! Builds the Winc page node tree for the Chat/Agent panel and computes incremental
 //! node updates while streaming. Pure functions — no I/O or RPC here.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,30 @@ pub const HISTORY_LIST_ID: &str = "history_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
+
+/// Snapshot of the active ACP session shown by the panel (modes, config options, commands and
+/// streaming thought text). Only present while an ACP session is ready in Agent mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpView {
+    pub modes: Option<crate::acp::SessionModes>,
+    pub config_options: Vec<crate::acp::ConfigOption>,
+    pub commands: Vec<(String, String)>,
+    pub thought: String,
+}
+
+thread_local! {
+    static ACP_VIEW: RefCell<Option<AcpView>> = const { RefCell::new(None) };
+}
+
+/// Updates the ACP snapshot rendered by the panel (called by the host).
+pub fn set_acp_view(view: Option<AcpView>) {
+    ACP_VIEW.with(|slot| *slot.borrow_mut() = view);
+}
+
+/// Reads the current ACP snapshot, if any.
+pub fn acp_view() -> Option<AcpView> {
+    ACP_VIEW.with(|slot| slot.borrow().clone())
+}
 
 /// View state supplied by the host when rendering the panel.
 pub struct ChatViewOptions<'a> {
@@ -1341,6 +1366,27 @@ fn build_chat(
         }
     }
 
+    if agent_mode {
+        if let Some(view) = acp_view() {
+            let thought = view.thought.trim();
+            if !thought.is_empty() {
+                let label = match locale {
+                    UiLocale::En => "Thinking…",
+                    UiLocale::Zh => "思考中…",
+                };
+                children.push(json!({
+                    "type": "box",
+                    "id": "acp_thought",
+                    "gap": 2,
+                    "children": [
+                        muted_text(label),
+                        muted_text(&clip_chars(thought, 2000))
+                    ]
+                }));
+            }
+        }
+    }
+
     if session.streaming {
         let label = match (agent_mode, locale) {
             (true, UiLocale::En) => "Agent running…",
@@ -1560,6 +1606,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     }
     let mut children = Vec::new();
     let builtins = builtin_command_descriptions(locale);
+    let acp_commands = acp_view().map(|view| view.commands).unwrap_or_default();
     let close_label = match locale {
         UiLocale::En => "Close",
         UiLocale::Zh => "关闭",
@@ -1610,12 +1657,41 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 ]
             }));
         }
+        if !acp_commands.is_empty() {
+            children.push(bold_text(match locale {
+                UiLocale::En => "ACP commands",
+                UiLocale::Zh => "ACP 命令",
+            }));
+            for (name, description) in &acp_commands {
+                let label = if description.trim().is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("/{name} — {}", clip_chars(description, 60))
+                };
+                children.push(json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 6,
+                    "children": [
+                        button(
+                            &format!("insertcmd:{name}"),
+                            &format!("/{name}"),
+                            false,
+                            true,
+                            true,
+                            &label
+                        ),
+                        muted_text(&label)
+                    ]
+                }));
+            }
+        }
         children.push(muted_text(match locale {
             UiLocale::En => {
-                "Mentions: @file:path[:start-end], @symbol:name, @image:path, @codebase, @terminal, @clipboard. Type / to filter commands."
+                "Mentions: @file:path[:start-end], @symbol:name, @image:path, @prompt:name, @codebase, @terminal, @clipboard. Type / to filter commands."
             }
             UiLocale::Zh => {
-                "引用：@file:路径[:起-止]、@symbol:名称、@image:路径、@codebase、@terminal、@clipboard。输入 / 可筛选命令。"
+                "引用：@file:路径[:起-止]、@symbol:名称、@image:路径、@prompt:名称、@codebase、@terminal、@clipboard。输入 / 可筛选命令。"
             }
         }));
         children.push(json!({
@@ -1687,6 +1763,40 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 ]
             }));
         }
+        for (name, description) in &acp_commands {
+            let full = format!("/{name}");
+            if !full.starts_with(&query) {
+                continue;
+            }
+            if shown >= 8 {
+                break;
+            }
+            shown += 1;
+            let description = if description.trim().is_empty() {
+                match locale {
+                    UiLocale::En => "ACP command",
+                    UiLocale::Zh => "ACP 命令",
+                }
+            } else {
+                description.as_str()
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
         if shown == 0 {
             children.push(muted_text(match locale {
                 UiLocale::En => "No matching commands",
@@ -1706,6 +1816,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
 fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
+    let acp = if opts.agent_mode { acp_view() } else { None };
 
     if !session.attached.is_empty() || !session.attached_images.is_empty() {
         let mut chips = Vec::new();
@@ -1743,6 +1854,97 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             }));
         }
         children.push(json!({ "type": "box", "gap": 2, "children": chips }));
+    }
+
+    if let Some(view) = &acp {
+        let mut controls = Vec::new();
+        if let Some(modes) = &view.modes {
+            if !modes.available_modes.is_empty() {
+                let labels = modes
+                    .available_modes
+                    .iter()
+                    .map(|mode| mode.name.clone())
+                    .collect::<Vec<_>>();
+                let selected = modes
+                    .available_modes
+                    .iter()
+                    .position(|mode| mode.id == modes.current_mode_id)
+                    .unwrap_or(0);
+                let mut select = select_control(
+                    "acp_mode",
+                    labels,
+                    selected,
+                    true,
+                    match locale {
+                        UiLocale::En => "ACP session mode",
+                        UiLocale::Zh => "ACP 会话模式",
+                    },
+                );
+                select["disabled"] = json!(session.streaming);
+                controls.push(select);
+            }
+        }
+        let mut configs = view
+            .config_options
+            .iter()
+            .filter(|option| !option.options.is_empty())
+            .collect::<Vec<_>>();
+        configs.sort_by_key(|option| match option.category.as_deref() {
+            Some("model") => 0,
+            Some("mode") => 1,
+            _ => 2,
+        });
+        configs.truncate(4);
+        for option in configs {
+            let labels = option
+                .options
+                .iter()
+                .map(|item| item.name.clone())
+                .collect::<Vec<_>>();
+            let selected = option
+                .options
+                .iter()
+                .position(|item| item.value == option.current_value)
+                .unwrap_or(0);
+            let tooltip = if option.description.trim().is_empty() {
+                option.name.clone()
+            } else {
+                option.description.clone()
+            };
+            let mut select = select_control(
+                &format!("acp_config:{}", option.id),
+                labels,
+                selected,
+                true,
+                &tooltip,
+            );
+            select["disabled"] = json!(session.streaming);
+            controls.push(select);
+        }
+        if !controls.is_empty() {
+            let mut row = vec![muted_text("ACP")];
+            row.extend(controls);
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": row
+            }));
+        }
+        if !view.commands.is_empty() {
+            let names = view
+                .commands
+                .iter()
+                .take(8)
+                .map(|(name, _)| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = match locale {
+                UiLocale::En => format!("ACP commands: {names}"),
+                UiLocale::Zh => format!("ACP 命令：{names}"),
+            };
+            children.push(muted_text(&text));
+        }
     }
 
     children.push(json!({
@@ -2325,5 +2527,79 @@ mod tests {
         assert!(text.contains("redohunk:0:0"), "{text}");
         assert!(text.contains("Redo hunk"), "{text}");
         assert!(text.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn builds_acp_mode_config_commands_and_thought() {
+        set_acp_view(Some(AcpView {
+            modes: Some(crate::acp::SessionModes {
+                current_mode_id: "code".into(),
+                available_modes: vec![
+                    crate::acp::ModeOption {
+                        id: "ask".into(),
+                        name: "Ask".into(),
+                        description: String::new(),
+                    },
+                    crate::acp::ModeOption {
+                        id: "code".into(),
+                        name: "Code".into(),
+                        description: String::new(),
+                    },
+                ],
+            }),
+            config_options: vec![crate::acp::ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                description: "Model used".into(),
+                category: Some("model".into()),
+                current_value: "m2".into(),
+                options: vec![
+                    crate::acp::ConfigValue {
+                        value: "m1".into(),
+                        name: "Model 1".into(),
+                        description: String::new(),
+                    },
+                    crate::acp::ConfigValue {
+                        value: "m2".into(),
+                        name: "Model 2".into(),
+                        description: String::new(),
+                    },
+                ],
+            }],
+            commands: vec![
+                ("review".into(), "Review changes".into()),
+                ("test".into(), "Run tests".into()),
+            ],
+            thought: "Checking the files".into(),
+        }));
+        let mut s = sample_session();
+        s.streaming = true;
+        let mut opts = base_opts("ACP · Claude", UiLocale::En);
+        opts.agent_mode = true;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"acp_mode\""), "{text}");
+        assert!(text.contains("\"options\":[\"Ask\",\"Code\"]"), "{text}");
+        assert!(text.contains("\"id\":\"acp_config:model\""), "{text}");
+        assert!(text.contains("\"value\":1"), "{text}");
+        assert!(text.contains("ACP commands: /review /test"), "{text}");
+        assert!(text.contains("\"id\":\"acp_thought\""), "{text}");
+        assert!(text.contains("Checking the files"), "{text}");
+        assert!(text.contains("\"disabled\":true"), "{text}");
+
+        opts.agent_mode = false;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(!text.contains("acp_mode"), "{text}");
+        assert!(!text.contains("acp_config:model"), "{text}");
+        assert!(!text.contains("acp_thought"), "{text}");
+
+        opts.agent_mode = true;
+        s.streaming = false;
+        s.show_help = true;
+        s.draft.clear();
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"acp_mode\""), "{text}");
+        assert!(text.contains("\"disabled\":false"), "{text}");
+        assert!(text.contains("ACP commands"), "{text}");
+        set_acp_view(None);
     }
 }

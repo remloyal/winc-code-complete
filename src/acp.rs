@@ -389,6 +389,256 @@ pub struct ToolReport {
     pub target: Option<String>,
 }
 
+/// Agent capabilities reported by `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `session/load` is available.
+    pub load: bool,
+    /// `session/list` is available.
+    pub list: bool,
+    /// `session/resume` is available.
+    pub resume: bool,
+    /// `session/close` is available.
+    pub close: bool,
+    /// `session/delete` is available.
+    pub delete: bool,
+    /// Prompts may contain images.
+    pub image: bool,
+    /// Prompts may contain embedded resources.
+    pub embedded_context: bool,
+    /// MCP servers may use the HTTP transport.
+    pub mcp_http: bool,
+    /// MCP servers may use the legacy SSE transport.
+    pub mcp_sse: bool,
+}
+
+/// Reads the capabilities of an `initialize` result.
+pub fn capabilities(init: &Value) -> Capabilities {
+    let caps = &init["agentCapabilities"];
+    let session = &caps["sessionCapabilities"];
+    let present = |value: &Value| value.is_object() || value == true;
+    Capabilities {
+        load: caps["loadSession"] == true,
+        list: present(&session["list"]),
+        resume: present(&session["resume"]),
+        close: present(&session["close"]),
+        delete: present(&session["delete"]),
+        image: caps["promptCapabilities"]["image"] == true,
+        embedded_context: caps["promptCapabilities"]["embeddedContext"] == true,
+        mcp_http: caps["mcpCapabilities"]["http"] == true,
+        mcp_sse: caps["mcpCapabilities"]["sse"] == true,
+    }
+}
+
+/// A sign-in method of an `initialize` result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+}
+
+/// Reads the sign-in methods of an `initialize` result.
+pub fn auth_methods(value: &Value) -> Vec<AuthMethod> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = item["name"].as_str().unwrap_or_default();
+            Some(AuthMethod {
+                id: id.to_owned(),
+                name: if name.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    name.to_owned()
+                },
+                description: item["description"].as_str().unwrap_or_default().to_owned(),
+                kind: item["type"].as_str().unwrap_or("agent").to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// One selectable mode of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeOption {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+/// The session modes reported by `session/new`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionModes {
+    pub current_mode_id: String,
+    pub available_modes: Vec<ModeOption>,
+}
+
+/// Reads the `modes` object of a `session/new` result.
+pub fn session_modes(value: &Value) -> Option<SessionModes> {
+    let modes: Vec<ModeOption> = value["availableModes"]
+        .as_array()?
+        .iter()
+        .filter_map(|mode| {
+            let id = mode["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = mode["name"].as_str().unwrap_or_default();
+            Some(ModeOption {
+                id: id.to_owned(),
+                name: if name.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    name.to_owned()
+                },
+                description: mode["description"].as_str().unwrap_or_default().to_owned(),
+            })
+        })
+        .collect();
+    if modes.is_empty() {
+        return None;
+    }
+    let current = value["currentModeId"].as_str().unwrap_or_default();
+    let current_mode_id = if modes.iter().any(|mode| mode.id == current) {
+        current.to_owned()
+    } else {
+        modes[0].id.clone()
+    };
+    Some(SessionModes {
+        current_mode_id,
+        available_modes: modes,
+    })
+}
+
+/// A selectable value of a config option.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigValue {
+    pub value: String,
+    pub name: String,
+    pub description: String,
+}
+
+/// A select config option reported by `session/new` or `config_option_update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub current_value: String,
+    pub options: Vec<ConfigValue>,
+}
+
+/// Reads the select entries of a `configOptions` array.
+pub fn config_options(value: &Value) -> Vec<ConfigOption> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item["type"].as_str() == Some("select"))
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let mut options = Vec::new();
+            for entry in item["options"].as_array()?.iter() {
+                let group = entry["options"].as_array();
+                for option in group.map_or(std::slice::from_ref(entry), Vec::as_slice) {
+                    let Some(value) = option["value"].as_str() else {
+                        continue;
+                    };
+                    let name = option["name"].as_str().unwrap_or_default();
+                    options.push(ConfigValue {
+                        value: value.to_owned(),
+                        name: if name.trim().is_empty() {
+                            value.to_owned()
+                        } else {
+                            name.to_owned()
+                        },
+                        description: option["description"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    });
+                }
+            }
+            if options.is_empty() {
+                return None;
+            }
+            let name = item["name"].as_str().unwrap_or_default();
+            let current = item["currentValue"].as_str().unwrap_or_default();
+            let current_value = if options.iter().any(|option| option.value == current) {
+                current.to_owned()
+            } else {
+                options[0].value.clone()
+            };
+            Some(ConfigOption {
+                id: id.to_owned(),
+                name: if name.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    name.to_owned()
+                },
+                description: item["description"].as_str().unwrap_or_default().to_owned(),
+                category: item["category"].as_str().map(str::to_owned),
+                current_value,
+                options,
+            })
+        })
+        .collect()
+}
+
+/// A session entry of a `session/list` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSession {
+    pub id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub updated: Option<String>,
+}
+
+/// Reads a `session/list` result into sessions and the next cursor.
+pub fn listed_sessions(result: &Value) -> (Vec<ListedSession>, Option<String>) {
+    let sessions = result["sessions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let id = item["sessionId"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let title = item["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned);
+            Some(ListedSession {
+                id: id.to_owned(),
+                cwd: item["cwd"].as_str().unwrap_or_default().to_owned(),
+                title,
+                updated: item["updatedAt"].as_str().map(str::to_owned),
+            })
+        })
+        .collect();
+    let next = result["nextCursor"]
+        .as_str()
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned);
+    (sessions, next)
+}
+
 /// What a `session/update` notification says (the subset rendered by the chat panel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
@@ -397,6 +647,8 @@ pub enum Update {
     Tool(ToolReport),
     Plan(Vec<(String, String)>),
     Commands(Vec<(String, String)>),
+    ConfigOptions(Vec<ConfigOption>),
+    Mode(String),
     Ignored,
 }
 
@@ -509,6 +761,14 @@ pub fn update(update: &Value) -> Update {
                 })
                 .unwrap_or_default(),
         ),
+        Some("config_option_update") => {
+            Update::ConfigOptions(config_options(&update["configOptions"]))
+        }
+        Some("current_mode_update") => update["currentModeId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map_or(Update::Ignored, |id| Update::Mode(id.to_owned())),
+        Some("usage_update") => Update::Ignored,
         Some("available_commands_update") => Update::Commands(
             update
                 .get("availableCommands")
@@ -537,6 +797,120 @@ pub fn update(update: &Value) -> Update {
         ),
         _ => Update::Ignored,
     }
+}
+
+/// Params of `session/list`: `{ cwd, cursor? }`.
+pub fn session_list_params(cwd: &str, cursor: Option<&str>) -> Value {
+    let mut params = json!({ "cwd": cwd });
+    if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+        params["cursor"] = json!(cursor);
+    }
+    params
+}
+
+/// Params of `session/load` / `session/resume`: `{ sessionId, cwd, mcpServers: [] }`.
+pub fn session_reopen_params(session_id: &str, cwd: &str) -> Value {
+    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
+}
+
+/// Params of `session/set_mode`: `{ sessionId, modeId }`.
+pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
+    json!({ "sessionId": session_id, "modeId": mode_id })
+}
+
+/// Params of `session/set_config_option`: `{ sessionId, configId, value }`.
+pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
+    json!({ "sessionId": session_id, "configId": config_id, "value": value })
+}
+
+/// Params of `session/close` / `session/delete`: `{ sessionId }`.
+pub fn session_id_params(session_id: &str) -> Value {
+    json!({ "sessionId": session_id })
+}
+
+/// Params of `authenticate`: `{ methodId }`.
+pub fn authenticate_params(method_id: &str) -> Value {
+    json!({ "methodId": method_id })
+}
+
+/// The kind of an active client request, used to apply its result.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlKind {
+    SetMode(String),
+    SetConfig { id: String, value: String },
+    Authenticate(String),
+    List { cwd: String },
+    Load { session_id: String, cwd: String },
+    Resume { session_id: String, cwd: String },
+    Close(String),
+    Delete(String),
+}
+
+/// Calls `session/list` and reads its result.
+#[allow(dead_code)]
+pub fn session_list(
+    conn: &Connection,
+    cwd: &str,
+    cursor: Option<&str>,
+) -> Result<(Vec<ListedSession>, Option<String>), AcpError> {
+    let result = conn.request("session/list", session_list_params(cwd, cursor))?;
+    Ok(listed_sessions(&result))
+}
+
+/// Calls `session/load`.
+#[allow(dead_code)]
+pub fn session_load(conn: &Connection, session_id: &str, cwd: &str) -> Result<Value, AcpError> {
+    conn.request("session/load", session_reopen_params(session_id, cwd))
+}
+
+/// Calls `session/resume`.
+#[allow(dead_code)]
+pub fn session_resume(conn: &Connection, session_id: &str, cwd: &str) -> Result<Value, AcpError> {
+    conn.request("session/resume", session_reopen_params(session_id, cwd))
+}
+
+/// Calls `session/set_mode`.
+pub fn session_set_mode(
+    conn: &Connection,
+    session_id: &str,
+    mode_id: &str,
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/set_mode",
+        session_set_mode_params(session_id, mode_id),
+    )
+}
+
+/// Calls `session/set_config_option`.
+pub fn session_set_config_option(
+    conn: &Connection,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/set_config_option",
+        session_set_config_option_params(session_id, config_id, value),
+    )
+}
+
+/// Calls `session/close`.
+#[allow(dead_code)]
+pub fn session_close(conn: &Connection, session_id: &str) -> Result<Value, AcpError> {
+    conn.request("session/close", session_id_params(session_id))
+}
+
+/// Calls `session/delete`.
+#[allow(dead_code)]
+pub fn session_delete(conn: &Connection, session_id: &str) -> Result<Value, AcpError> {
+    conn.request("session/delete", session_id_params(session_id))
+}
+
+/// Calls `authenticate`.
+#[allow(dead_code)]
+pub fn authenticate(conn: &Connection, method_id: &str) -> Result<Value, AcpError> {
+    conn.request("authenticate", authenticate_params(method_id))
 }
 
 /// An option of a `session/request_permission` request.
@@ -743,10 +1117,22 @@ pub enum AcpEvent {
     SessionReady {
         seq: u64,
         session_id: String,
+        capabilities: Capabilities,
+        auth_methods: Vec<AuthMethod>,
+        modes: Option<SessionModes>,
+        config_options: Vec<ConfigOption>,
     },
     PromptDone {
         seq: u64,
         result: Result<Value, AcpError>,
+    },
+    ControlDone {
+        kind: ControlKind,
+        result: Result<Value, AcpError>,
+    },
+    #[allow(dead_code)]
+    ListDone {
+        result: Result<(Vec<ListedSession>, Option<String>), AcpError>,
     },
 }
 
@@ -780,6 +1166,42 @@ pub fn run_mock_agent() {
                 "content": { "type": "text", "text": text }
             }),
         );
+    }
+    fn modes_payload(current: &str) -> Value {
+        json!({
+            "currentModeId": current,
+            "availableModes": [
+                { "id": "ask", "name": "Ask", "description": "Ask before acting" },
+                { "id": "code", "name": "Code", "description": "Edit files directly" }
+            ]
+        })
+    }
+    fn config_payload(model: &str, verbosity: &str) -> Value {
+        json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "description": "Model used by the agent",
+                "category": "model",
+                "type": "select",
+                "currentValue": model,
+                "options": [
+                    { "value": "mock-model-1", "name": "Mock Model 1", "description": "Fast model" },
+                    { "value": "mock-model-2", "name": "Mock Model 2", "description": "Smart model" }
+                ]
+            },
+            {
+                "id": "verbosity",
+                "name": "Verbosity",
+                "category": "behavior",
+                "type": "select",
+                "currentValue": verbosity,
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ])
     }
     fn wait_reply(reader: &mut impl BufRead, id: u64, log: &dyn Fn(&str)) -> Value {
         let mut line = String::new();
@@ -820,6 +1242,9 @@ pub fn run_mock_agent() {
     let mut cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut mode_current = String::from("ask");
+    let mut model_current = String::from("mock-model-1");
+    let mut verbosity_current = String::from("low");
     let mut next_id = 100u64;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -841,8 +1266,20 @@ pub fn run_mock_agent() {
                     &id,
                     json!({
                         "protocolVersion": 1,
-                        "agentCapabilities": {},
-                        "authMethods": []
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": {
+                                "list": {},
+                                "resume": {},
+                                "close": {},
+                                "delete": {}
+                            },
+                            "promptCapabilities": { "image": true, "embeddedContext": true },
+                            "mcpCapabilities": { "http": true, "sse": false }
+                        },
+                        "authMethods": [
+                            { "id": "mock-auth", "name": "Mock login", "description": "Mock sign-in" }
+                        ]
                     }),
                 );
             }
@@ -852,7 +1289,98 @@ pub fn run_mock_agent() {
                 }
                 log(&format!("session/new: {params}"));
                 session = "mock-session-1".to_owned();
-                reply(&mut out, &id, json!({ "sessionId": session }));
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "sessionId": session,
+                        "modes": modes_payload(&mode_current),
+                        "configOptions": config_payload(&model_current, &verbosity_current)
+                    }),
+                );
+            }
+            "session/set_mode" => {
+                log(&format!("set_mode: {params}"));
+                if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
+                    mode_current = mode.to_owned();
+                }
+                update(
+                    &mut out,
+                    &session,
+                    json!({ "sessionUpdate": "current_mode_update", "currentModeId": mode_current }),
+                );
+                reply(&mut out, &id, json!({}));
+            }
+            "session/set_config_option" => {
+                log(&format!("set_config_option: {params}"));
+                if let (Some(config_id), Some(value)) = (
+                    params.get("configId").and_then(Value::as_str),
+                    params.get("value").and_then(Value::as_str),
+                ) {
+                    if config_id == "model" {
+                        model_current = value.to_owned();
+                    } else if config_id == "verbosity" {
+                        verbosity_current = value.to_owned();
+                    }
+                }
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "configOptions": config_payload(&model_current, &verbosity_current)
+                    }),
+                );
+            }
+            "session/list" => {
+                log(&format!("session/list: {params}"));
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "sessions": [
+                            {
+                                "sessionId": session,
+                                "cwd": cwd,
+                                "title": "Mock session",
+                                "updatedAt": "2026-01-01T00:00:00Z"
+                            }
+                        ],
+                        "nextCursor": null
+                    }),
+                );
+            }
+            "session/load" | "session/resume" => {
+                log(&format!("{method}: {params}"));
+                if let Some(s) = params.get("sessionId").and_then(Value::as_str) {
+                    session = s.to_owned();
+                }
+                if method == "session/load" {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "Replayed session." }
+                        }),
+                    );
+                }
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "sessionId": session,
+                        "modes": modes_payload(&mode_current),
+                        "configOptions": config_payload(&model_current, &verbosity_current)
+                    }),
+                );
+            }
+            "session/close" | "session/delete" => {
+                log(&format!("{method}: {params}"));
+                reply(&mut out, &id, json!({}));
+            }
+            "authenticate" => {
+                log(&format!("authenticate: {params}"));
+                reply(&mut out, &id, json!({}));
             }
             "session/prompt" => {
                 if let Some(s) = params.get("sessionId").and_then(Value::as_str) {
@@ -870,6 +1398,47 @@ pub fn run_mock_agent() {
                     })
                     .unwrap_or_default();
                 log(&format!("prompt: {prompt}"));
+                if prompt.contains("ACP_MODES") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": "Inspecting modes and options." }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [
+                                { "name": "review", "description": "Review current changes" },
+                                { "name": "test", "description": "Run the test suite" }
+                            ]
+                        }),
+                    );
+                    verbosity_current = "high".to_owned();
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": config_payload(&model_current, &verbosity_current)
+                        }),
+                    );
+                }
+                if prompt.contains("ACP_CURRENT_MODE") {
+                    mode_current = "code".to_owned();
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": mode_current
+                        }),
+                    );
+                }
                 chunk(&mut out, &session, "Hello from ACP.");
                 if prompt.contains("permission") {
                     let rid = next_id;
@@ -1209,5 +1778,157 @@ mod tests {
             assert_eq!(npx.program, "cmd");
             assert_eq!(npx.args[0], "/C");
         }
+    }
+
+    #[test]
+    fn parses_capabilities_modes_and_config_options() {
+        let caps = capabilities(&json!({
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {
+                    "list": {},
+                    "resume": true,
+                    "close": { "supported": true },
+                    "delete": false
+                },
+                "promptCapabilities": { "image": true, "embeddedContext": true },
+                "mcpCapabilities": { "http": true, "sse": false }
+            }
+        }));
+        assert_eq!(
+            caps,
+            Capabilities {
+                load: true,
+                list: true,
+                resume: true,
+                close: true,
+                delete: false,
+                image: true,
+                embedded_context: true,
+                mcp_http: true,
+                mcp_sse: false,
+            }
+        );
+        assert_eq!(capabilities(&json!({})), Capabilities::default());
+
+        let methods = auth_methods(&json!([
+            { "id": "login", "name": "Login", "description": "Sign in" },
+            { "id": "term", "name": "", "type": "terminal" },
+            { "name": "missing id" }
+        ]));
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].id, "login");
+        assert_eq!(methods[0].kind, "agent");
+        assert_eq!(methods[1].name, "term");
+        assert_eq!(methods[1].kind, "terminal");
+
+        let modes = session_modes(&json!({
+            "currentModeId": "code",
+            "availableModes": [
+                { "id": "ask", "name": "Ask", "description": "Ask first" },
+                { "id": "code", "name": "Code" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(modes.current_mode_id, "code");
+        assert_eq!(modes.available_modes.len(), 2);
+        assert_eq!(modes.available_modes[0].description, "Ask first");
+        assert_eq!(modes.available_modes[1].name, "Code");
+        assert!(session_modes(&json!({})).is_none());
+        let fallback = session_modes(&json!({
+            "availableModes": [{ "id": "ask", "name": "Ask" }]
+        }))
+        .unwrap();
+        assert_eq!(fallback.current_mode_id, "ask");
+
+        let configs = config_options(&json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "description": "Model used",
+                "category": "model",
+                "type": "select",
+                "currentValue": "m2",
+                "options": [
+                    { "group": "g", "name": "Group", "options": [
+                        { "value": "m1", "name": "M1", "description": "fast" },
+                        { "value": "m2", "name": "M2" }
+                    ] },
+                    { "value": "m3", "name": "M3" }
+                ]
+            },
+            { "id": "fast", "name": "Fast", "type": "boolean", "currentValue": true }
+        ]));
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].id, "model");
+        assert_eq!(configs[0].category.as_deref(), Some("model"));
+        assert_eq!(configs[0].current_value, "m2");
+        assert_eq!(configs[0].options.len(), 3);
+        assert_eq!(configs[0].options[0].value, "m1");
+        assert_eq!(configs[0].options[0].description, "fast");
+
+        let (sessions, next) = listed_sessions(&json!({
+            "sessions": [
+                { "sessionId": "s1", "cwd": "/w", "title": "One", "updatedAt": "2026-01-01T00:00:00Z" },
+                { "sessionId": "" }
+            ],
+            "nextCursor": "c2"
+        }));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title.as_deref(), Some("One"));
+        assert_eq!(next.as_deref(), Some("c2"));
+
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "hmm" }
+            })),
+            Update::Thought("hmm".into())
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{ "name": "review", "description": "Review" }]
+            })),
+            Update::Commands(vec![("review".into(), "Review".into())])
+        );
+        let Update::ConfigOptions(options) = update(&json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "model", "name": "Model", "type": "select",
+                "currentValue": "m1", "options": [{ "value": "m1", "name": "M1" }]
+            }]
+        })) else {
+            panic!("expected config option update");
+        };
+        assert_eq!(options[0].current_value, "m1");
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "current_mode_update", "currentModeId": "code" })),
+            Update::Mode("code".into())
+        );
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 })),
+            Update::Ignored
+        );
+
+        assert_eq!(session_list_params("/w", None), json!({ "cwd": "/w" }));
+        assert_eq!(
+            session_list_params("/w", Some("next")),
+            json!({ "cwd": "/w", "cursor": "next" })
+        );
+        assert_eq!(
+            session_reopen_params("s1", "/w"),
+            json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": [] })
+        );
+        assert_eq!(
+            session_set_mode_params("s1", "code"),
+            json!({ "sessionId": "s1", "modeId": "code" })
+        );
+        assert_eq!(
+            session_set_config_option_params("s1", "model", "m2"),
+            json!({ "sessionId": "s1", "configId": "model", "value": "m2" })
+        );
+        assert_eq!(session_id_params("s1"), json!({ "sessionId": "s1" }));
+        assert_eq!(authenticate_params("login"), json!({ "methodId": "login" }));
     }
 }

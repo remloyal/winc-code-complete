@@ -434,7 +434,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 18);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -1991,6 +1991,77 @@ async fn e2e_agent_editor_command_and_send_keys_tools() {
         assert!(second.contains("Sent editor keys: <Esc>:w<CR>"), "{second}");
     }
 
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_search_codebase_lexical_fallback() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_search_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    unique_marker();\n}\n",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = if index == 0 {
+                sse_tool_call(
+                    "call_search",
+                    "search_codebase",
+                    r#"{"query":"unique_marker"}"#,
+                )
+            } else {
+                sse_text("Search done.")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({ "approvalPolicy": "auto" })).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Find the marker" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Search done.")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("text search results"), "{second}");
+        assert!(second.contains("src/main.rs"), "{second}");
+        assert!(second.contains("unique_marker"), "{second}");
+    }
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;

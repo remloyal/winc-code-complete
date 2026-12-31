@@ -39,6 +39,20 @@ pub struct PendingApproval {
 pub struct AcpRuntime {
     pub conn: Arc<crate::acp::Connection>,
     pub session_id: Option<String>,
+    /// Capabilities reported by `initialize`.
+    pub capabilities: crate::acp::Capabilities,
+    /// Sign-in methods reported by `initialize`.
+    pub auth_methods: Vec<crate::acp::AuthMethod>,
+    /// Modes reported by `session/new` (or `session/load`/`resume`).
+    pub modes: Option<crate::acp::SessionModes>,
+    /// Select config options reported by the session.
+    pub config_options: Vec<crate::acp::ConfigOption>,
+    /// Commands reported by `available_commands_update`.
+    pub commands: Vec<(String, String)>,
+    /// Current streaming thought text from `agent_thought_chunk`.
+    pub thought: String,
+    /// Sessions reported by `session/list`.
+    pub sessions: Vec<crate::acp::ListedSession>,
 }
 
 /// A pending `session/request_permission` request from the ACP agent.

@@ -1010,6 +1010,9 @@ impl Engine {
 
     /// Handles `winc/change` values from select/checkbox controls.
     fn handle_chat_change(&mut self, id: &str, value: &Value) {
+        if self.acp_handle_change(id, value) {
+            return;
+        }
         let index = value
             .as_u64()
             .map(|n| n as usize)
@@ -2500,6 +2503,17 @@ impl Engine {
                     }
                     continue;
                 }
+                Mention::Prompt(name) => match commands::load_prompt_file(Some(&root), &name) {
+                    Ok(text) => ContextItem {
+                        label: format!("prompt:{name}"),
+                        code: text,
+                        target: None,
+                    },
+                    Err(err) => {
+                        self.chat.session.notice = Some(format!("@prompt:{name}: {err}"));
+                        continue;
+                    }
+                },
                 Mention::Terminal => {
                     let Some(text) = self.terminal_history.latest_text(12_000) else {
                         self.chat.session.notice = Some(match self.locale {
@@ -2965,6 +2979,7 @@ impl Engine {
             "edit_file" | "create_file" => self.execute_write_tool(call, args),
             "apply_patch" => self.execute_patch_tool(call, args),
             "delete_file" | "move_file" => self.execute_delete_move_tool(call, args),
+            "search_codebase" => self.execute_codebase_search_tool(call, args),
             "run_editor_command" => self.execute_editor_command_tool(call, args),
             "send_editor_keys" => self.execute_editor_keys_tool(call, args),
             "get_diagnostics" | "get_symbols" | "find_references" => {
@@ -3376,6 +3391,97 @@ impl Engine {
             "winc/writeFile",
             json!({ "path": abs_path, "text": after }),
         );
+    }
+
+    fn execute_codebase_search_tool(&mut self, call: ToolCall, args: Value) {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if query.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: query is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 10) as usize;
+        if let (Some(cfg), Some(index)) = (self.embedding_config(), self.embeddings_index.clone()) {
+            let tx = self.worker_tx.clone();
+            let call_id = call.id.clone();
+            tokio::spawn(async move {
+                let result = async {
+                    let client = reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(10))
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let mut vectors =
+                        crate::autocomplete::embeddings::fetch_embeddings(&client, &cfg, &[query])
+                            .await?;
+                    let vector = vectors
+                        .pop()
+                        .ok_or_else(|| "embedding response was empty".to_owned())?;
+                    let results = crate::autocomplete::embeddings::search(&index, &vector, top_k);
+                    if results.is_empty() {
+                        Ok("No matching codebase chunks found.".to_owned())
+                    } else {
+                        Ok(crate::autocomplete::embeddings::format_results(
+                            &results, 12_000,
+                        ))
+                    }
+                }
+                .await;
+                let _ = tx.send(WorkerEvent::AgentCodebase { call_id, result });
+            });
+            return;
+        }
+        // Lexical fallback when no embedding index is configured.
+        self.sensitive.refresh();
+        let Some(root) = self.workspace_root.clone() else {
+            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+            self.process_next_tool_call();
+            return;
+        };
+        let pattern = query
+            .split_whitespace()
+            .find(|word| word.chars().count() >= 3)
+            .unwrap_or(query.as_str())
+            .to_owned();
+        let text = match tools::execute_read_tool(
+            "grep_search",
+            &json!({ "pattern": pattern, "case_sensitive": false }),
+            &root,
+            &self.docs,
+            &self.sensitive,
+        ) {
+            Ok(matches) => format!(
+                "Semantic index unavailable (configure embeddingModel for @codebase); text search results for `{pattern}`:\n{matches}"
+            ),
+            Err(err) => format!("Error: {err}"),
+        };
+        self.append_agent_tool_result(&call.id, &text);
+        self.process_next_tool_call();
+    }
+
+    pub(super) fn chat_agent_codebase_event(
+        &mut self,
+        call_id: String,
+        result: Result<String, String>,
+    ) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.append_agent_tool_result(&call_id, &text);
+        self.process_next_tool_call();
     }
 
     fn execute_editor_command_tool(&mut self, call: ToolCall, args: Value) {

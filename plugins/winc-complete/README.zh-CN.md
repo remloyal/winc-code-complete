@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.15）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、页面内设置、连接测试、Agent 网页抓取与任务清单、删除/移动/编辑器命令工具、多模态图片输入、自定义网关 FIM 回退、对话压缩与历史导出、MCP 工具（stdio、Streamable HTTP、旧版 SSE；resources/prompts/OAuth）、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围与 `@codebase`/`@terminal`/`@clipboard` 上下文、每条回复的 Token/费用/缓存明细、上下文窗口提示、逐块撤销/重做、多候选补全循环、Next Edit、`/help` 命令面板、置顶/分支/导入历史、格式化提供者，以及 ACP 终端能力。
+> 开发预览（`remloyal.winc-complete`，v0.0.16）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、页面内设置、连接测试、Agent 网页抓取与任务清单、删除/移动/编辑器命令工具、语义检索 `search_codebase`、多模态图片输入、自定义网关 FIM 回退、对话压缩与历史导出、MCP 工具（stdio、Streamable HTTP、旧版 SSE；resources/prompts/OAuth）、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围与 `@prompt:`/`@codebase`/`@terminal`/`@clipboard` 上下文、每条回复的 Token/费用/缓存明细、上下文窗口提示、逐块撤销/重做、多候选补全循环、Next Edit、`/help` 命令面板、置顶/分支/导入历史、格式化提供者，以及 ACP 终端/模式/配置选项能力。
 
 ## 功能
 
@@ -34,7 +34,7 @@
 - **长对话压缩**：`/compact`（或当会话超过 40 条消息或 8 万字符时自动触发，保留最近 4 轮用户消息）会把较早消息替换为“较早用户请求 + 使用过的工具”的本地摘要。摘要显示为 **历史摘要** 卡片、随历史持久化，并在后续 Chat/Agent 请求中作为 system 消息注入。
 - **导出**：顶部导出图标可把当前对话保存为 Markdown（`winc-complete-chat-<slug>-<timestamp>.md`），在历史视图则导出全部会话 Markdown；历史视图还提供 **导出全部（Markdown）** 与 **导出 JSON**（`winc-complete-history-<timestamp>.json`）。文件通过 Winc 的 `winc/writeFile` + `winc/keepChanges` 写入工作区根目录。
 - **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。`autoContext` 开启（默认）时，未手动附加上下文直接发送消息会自动附带当前选区（或当前文件）；敏感文件与 `.winc-completeignore` 命中的文件会跳过。
-- **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文；加上 1 起始的行范围 `@file:路径:10-20` 或单行 `@file:路径:7` 可只引用对应行（超出文件末尾会自动截断，非法范围会显示提示）。`@symbol:名称` 在活动文件挂载了语言服务器时会通过 `textDocument/documentSymbol` 提取完整符号源码（含嵌套成员）作为上下文，未挂载 LSP 或未找到时回退到工作区 grep 匹配行。点击输入框工具栏的图片按钮（经 `winc/chooseFile`）或写 `@image:路径` 可附加 png/jpg/gif/webp 图片（≤5 MB、每条消息最多 4 张），以 OpenAI `image_url` 或 Anthropic base64 image block 发送给支持视觉的模型。`@codebase` 对缓存的工作区嵌入索引做语义检索（配置 `embeddingModel`，可选 `embeddingBaseUrl`），`@terminal` 附加最近命令输出或通过输入框终端按钮打开的 Winc 终端实时输出，`@clipboard` 读取系统剪贴板（最多 2 万字符）。
+- **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文；加上 1 起始的行范围 `@file:路径:10-20` 或单行 `@file:路径:7` 可只引用对应行（超出文件末尾会自动截断，非法范围会显示提示）。`@symbol:名称` 在活动文件挂载了语言服务器时会通过 `textDocument/documentSymbol` 提取完整符号源码（含嵌套成员）作为上下文，未挂载 LSP 或未找到时回退到工作区 grep 匹配行。点击输入框工具栏的图片按钮（经 `winc/chooseFile`）或写 `@image:路径` 可附加 png/jpg/gif/webp 图片（≤5 MB、每条消息最多 4 张），以 OpenAI `image_url` 或 Anthropic base64 image block 发送给支持视觉的模型。`@codebase` 对缓存的工作区嵌入索引做语义检索（配置 `embeddingModel`，可选 `embeddingBaseUrl`），`@terminal` 附加最近命令输出或通过输入框终端按钮打开的 Winc 终端实时输出，`@clipboard` 读取系统剪贴板（最多 2 万字符），`@prompt:名称` 附加 `.winc-complete/prompts/<名称>.md` 或显式工作区 `.md` 路径中的可复用提示词文件。
 - 每条用户消息有 **编辑** 按钮（把文本载回输入框，并从该消息起截断历史以便重发）；每条普通助手回复有 **重试** 按钮，可从该回复重新生成。
 - **历史** 视图支持搜索（按标题或消息内容实时过滤）、**重命名**（经 Winc 输入框）、两步 **删除**（删除 → 确认删除）、会话/消息 **置顶**（置顶会话排在前面，置顶消息显示在 **置顶消息** 卡片中）以及 **导入 JSON**（经 `winc/chooseFile`）。任意非工具消息可通过 **分支** 从该处创建新对话。每条助手回复下方会显示该次请求的 Token 明细（`Token：输入 N / 输出 M · 缓存命中 H / 未命中 X`）及估算费用（可通过 `<工作区>/.winc-complete/pricing.json` 覆盖价格），随历史持久化并包含在 Markdown/JSON 导出中；输入区底部显示累计 Token/费用与上下文窗口提示（`上下文：12.3k / 128k tokens（10%）`）。输入 `/` 打开命令面板，`/help` 显示命令与引用语法卡片。
 - 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
@@ -88,6 +88,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `move_file` | **需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`） |
 | `run_editor_command` | **需批准** | 经 `winc/runCommand` 运行允许的 Winc 编辑器命令 |
 | `send_editor_keys` | **需批准** | 经 `winc/sendKeys` 发送 Vim 按键序列（需开启 Winc Vim 模式） |
+| `search_codebase` | 自动 | 使用嵌入索引对工作区片段做语义检索；未配置 `embeddingModel` 时回退文本搜索 |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（本对话内自动允许该工具，新建/清空/切换对话或切换模式后重置）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。

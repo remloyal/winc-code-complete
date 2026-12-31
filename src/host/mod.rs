@@ -572,6 +572,9 @@ impl Engine {
             } => {
                 self.chat_next_edit_event(document, revision, before, result);
             }
+            WorkerEvent::AgentCodebase { call_id, result } => {
+                self.chat_agent_codebase_event(call_id, result);
+            }
             WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
                 seq,

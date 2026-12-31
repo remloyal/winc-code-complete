@@ -79,6 +79,11 @@ pub enum WorkerEvent {
         before: String,
         result: Result<String, String>,
     },
+    /// Agent `search_codebase` tool finished.
+    AgentCodebase {
+        call_id: String,
+        result: Result<String, String>,
+    },
     Acp {
         event: crate::acp::AcpEvent,
     },

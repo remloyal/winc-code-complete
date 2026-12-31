@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.16
+
+### Prompt files, Agent semantic search and ACP modes/config options
+- **`@prompt:name` mentions**: attach reusable prompt Markdown files from `<workspace>/.winc-complete/prompts/<name>.md` (or an explicit workspace-relative `.md` path) as `<code label="prompt:name">` context; missing/empty/escaping files show a notice and files are capped at 8000 chars.
+- **Agent `search_codebase` tool** (auto-approved): embeds the query and returns the top `top_k` (1–10, default 5) semantic chunks from the workspace embedding index; when no `embeddingModel`/index is configured it falls back to a case-insensitive workspace text search and says so in the result.
+- **ACP modes, config options and richer updates**: parse `initialize` capabilities/authMethods and `session/new` `modes`/`configOptions`; ACP Agent mode shows a mode selector (`acp_mode`) and select config options (including model selection via `acp_config:<id>`) that call `session/set_mode` / `session/set_config_option`; `agent_thought_chunk` renders as muted thought text, `available_commands_update` displays the agent's slash commands, and `config_option_update` / `current_mode_update` update the panel. Client helpers cover `session/list`, `session/load`, `session/resume`, `session/close`, `session/delete` and `authenticate` when advertised.
+- Tests: 137 unit + 39 e2e (4 ACP, 14 Agent, 16 Chat, 5 protocol) covering prompt files, `search_codebase` fallback, embeddings semantic FIM context, and ACP modes/config/commands/thought plus session control methods.
+
 ## 0.0.15
 
 ### Chat, MCP, FIM and Winc protocol completion pass

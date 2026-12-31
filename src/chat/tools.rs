@@ -275,6 +275,21 @@ pub fn tool_schemas() -> Value {
                     "required": ["keys"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_codebase",
+                "description": "Semantic search across workspace files using the configured embedding index (falls back to text search when no embeddingModel is configured). Returns matching snippets with paths and line ranges.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Natural-language or code query." },
+                        "top_k": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Number of chunks to return (default 5)." }
+                    },
+                    "required": ["query"]
+                }
+            }
         }
     ])
 }
@@ -314,6 +329,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "move_file"
             | "run_editor_command"
             | "send_editor_keys"
+            | "search_codebase"
     )
 }
 
@@ -331,6 +347,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
          - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
          - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
+         - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
          - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\
@@ -382,6 +399,7 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
             clip_preview(&str_arg(args, "command"), 120)
         ),
         "send_editor_keys" => format!("keys {:?}", clip_preview(&str_arg(args, "keys"), 80)),
+        "search_codebase" => format!("codebase {:?}", clip_preview(&str_arg(args, "query"), 120)),
         other => other.to_owned(),
     }
 }
@@ -1219,6 +1237,13 @@ mod tests {
         assert!(names.contains(&"move_file"));
         assert!(names.contains(&"run_editor_command"));
         assert!(names.contains(&"send_editor_keys"));
+        assert!(names.contains(&"search_codebase"));
+        assert!(!needs_approval("search_codebase"));
+        assert!(is_known_tool("search_codebase"));
+        assert_eq!(
+            summarize_args("search_codebase", &json!({ "query": "jwt validation" })),
+            "codebase \"jwt validation\""
+        );
         assert!(!needs_approval("read_file"));
         assert!(needs_approval("edit_file"));
         assert!(needs_approval("create_file"));

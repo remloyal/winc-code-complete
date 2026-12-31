@@ -22,6 +22,7 @@ use crate::acp::{
     METHOD_NOT_FOUND,
 };
 use crate::autocomplete::WorkerEvent;
+use crate::chat::page;
 use crate::chat::session::{ChatMessage, ToolCall};
 use crate::chat::tools;
 use crate::chat::{AcpPermission, AcpRuntime, CHAT_FLUSH_INTERVAL};
@@ -381,6 +382,14 @@ fn acp_terminal_release(params: &Value) -> Result<Value, AcpError> {
     Ok(json!({}))
 }
 
+fn select_index(value: &Value) -> Option<usize> {
+    value
+        .as_u64()
+        .map(|n| n as usize)
+        .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as usize))
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
 impl Engine {
     fn acp_text(&self, en: &str, zh: &str) -> String {
         match self.locale {
@@ -396,9 +405,273 @@ impl Engine {
         self.chat.todo_items.clear();
         self.chat.symbol_lookup = None;
         cleanup_all_terminals();
+        page::set_acp_view(None);
         if let Some(rt) = self.chat.acp.take() {
             rt.conn.stop(rt.session_id);
         }
+    }
+
+    /// Mirrors the active ACP session state into the page snapshot used by the renderer.
+    fn sync_acp_view(&self) {
+        let view = if self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.chat.agent_mode
+        {
+            self.chat
+                .acp
+                .as_ref()
+                .filter(|rt| rt.session_id.is_some())
+                .map(|rt| page::AcpView {
+                    modes: rt.modes.clone(),
+                    config_options: rt.config_options.clone(),
+                    commands: rt.commands.clone(),
+                    thought: rt.thought.clone(),
+                })
+        } else {
+            None
+        };
+        page::set_acp_view(view);
+    }
+
+    /// Applies `winc/change` on the ACP mode / config option selects.
+    pub fn acp_handle_change(&mut self, id: &str, value: &Value) -> bool {
+        if self.chat.session.streaming {
+            return true;
+        }
+        if id == "acp_mode" {
+            let Some(index) = select_index(value) else {
+                return true;
+            };
+            let mode = self
+                .chat
+                .acp
+                .as_ref()
+                .and_then(|rt| rt.modes.as_ref())
+                .and_then(|modes| modes.available_modes.get(index))
+                .map(|mode| mode.id.clone());
+            if let Some(mode) = mode {
+                self.acp_set_mode(mode);
+            }
+            return true;
+        }
+        if let Some(config_id) = id.strip_prefix("acp_config:") {
+            let Some(index) = select_index(value) else {
+                return true;
+            };
+            let option = self
+                .chat
+                .acp
+                .as_ref()
+                .and_then(|rt| rt.config_options.iter().find(|item| item.id == config_id))
+                .and_then(|item| item.options.get(index))
+                .map(|option| option.value.clone());
+            if let Some(value) = option {
+                self.acp_set_config_option(config_id.to_owned(), value);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Sends `session/set_mode` and updates the local mode optimistically.
+    pub fn acp_set_mode(&mut self, mode_id: String) -> bool {
+        if self.chat.session.streaming {
+            return false;
+        }
+        let Some((conn, session_id)) = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| Some((rt.conn.clone(), rt.session_id.clone()?)))
+        else {
+            return false;
+        };
+        if let Some(rt) = self.chat.acp.as_mut() {
+            if let Some(modes) = &mut rt.modes {
+                modes.current_mode_id = mode_id.clone();
+            }
+        }
+        self.sync_acp_view();
+        let worker_tx = self.worker_tx.clone();
+        let kind = crate::acp::ControlKind::SetMode(mode_id.clone());
+        thread::spawn(move || {
+            let result = crate::acp::session_set_mode(&conn, &session_id, &mode_id);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        self.render_chat_full();
+        true
+    }
+
+    /// Sends `session/set_config_option` and updates the local value optimistically.
+    pub fn acp_set_config_option(&mut self, config_id: String, value: String) -> bool {
+        if self.chat.session.streaming {
+            return false;
+        }
+        let Some((conn, session_id)) = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| Some((rt.conn.clone(), rt.session_id.clone()?)))
+        else {
+            return false;
+        };
+        if let Some(rt) = self.chat.acp.as_mut() {
+            if let Some(option) = rt
+                .config_options
+                .iter_mut()
+                .find(|option| option.id == config_id)
+            {
+                option.current_value = value.clone();
+            }
+        }
+        self.sync_acp_view();
+        let worker_tx = self.worker_tx.clone();
+        let kind = crate::acp::ControlKind::SetConfig {
+            id: config_id.clone(),
+            value: value.clone(),
+        };
+        thread::spawn(move || {
+            let result =
+                crate::acp::session_set_config_option(&conn, &session_id, &config_id, &value);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        self.render_chat_full();
+        true
+    }
+
+    /// Calls `session/list` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_list_sessions(&mut self, cwd: String, cursor: Option<String>) -> bool {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            return false;
+        };
+        if !rt.capabilities.list {
+            return false;
+        }
+        let conn = rt.conn.clone();
+        let worker_tx = self.worker_tx.clone();
+        thread::spawn(move || {
+            let result = crate::acp::session_list(&conn, &cwd, cursor.as_deref());
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ListDone { result },
+            });
+        });
+        true
+    }
+
+    /// Calls `session/load` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_load_session(&mut self, session_id: String, cwd: String) -> bool {
+        self.acp_reopen_session(session_id, cwd, true)
+    }
+
+    /// Calls `session/resume` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_resume_session(&mut self, session_id: String, cwd: String) -> bool {
+        self.acp_reopen_session(session_id, cwd, false)
+    }
+
+    #[allow(dead_code)]
+    fn acp_reopen_session(&mut self, session_id: String, cwd: String, load: bool) -> bool {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            return false;
+        };
+        if (load && !rt.capabilities.load) || (!load && !rt.capabilities.resume) {
+            return false;
+        }
+        let conn = rt.conn.clone();
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.session_id = Some(session_id.clone());
+            rt.thought.clear();
+        }
+        self.sync_acp_view();
+        let worker_tx = self.worker_tx.clone();
+        let kind = if load {
+            crate::acp::ControlKind::Load {
+                session_id: session_id.clone(),
+                cwd: cwd.clone(),
+            }
+        } else {
+            crate::acp::ControlKind::Resume {
+                session_id: session_id.clone(),
+                cwd: cwd.clone(),
+            }
+        };
+        thread::spawn(move || {
+            let result = if load {
+                crate::acp::session_load(&conn, &session_id, &cwd)
+            } else {
+                crate::acp::session_resume(&conn, &session_id, &cwd)
+            };
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        self.render_chat_full();
+        true
+    }
+
+    /// Calls `session/close` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_close_session(&mut self, session_id: String) -> bool {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            return false;
+        };
+        if !rt.capabilities.close {
+            return false;
+        }
+        let conn = rt.conn.clone();
+        let worker_tx = self.worker_tx.clone();
+        let kind = crate::acp::ControlKind::Close(session_id.clone());
+        thread::spawn(move || {
+            let result = crate::acp::session_close(&conn, &session_id);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        true
+    }
+
+    /// Calls `session/delete` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_delete_session(&mut self, session_id: String) -> bool {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            return false;
+        };
+        if !rt.capabilities.delete {
+            return false;
+        }
+        let conn = rt.conn.clone();
+        let worker_tx = self.worker_tx.clone();
+        let kind = crate::acp::ControlKind::Delete(session_id.clone());
+        thread::spawn(move || {
+            let result = crate::acp::session_delete(&conn, &session_id);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        true
+    }
+
+    /// Calls `authenticate` for one of the sign-in methods of `initialize`.
+    #[allow(dead_code)]
+    pub fn acp_authenticate(&mut self, method_id: String) -> bool {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            return false;
+        };
+        let conn = rt.conn.clone();
+        let worker_tx = self.worker_tx.clone();
+        let kind = crate::acp::ControlKind::Authenticate(method_id.clone());
+        thread::spawn(move || {
+            let result = crate::acp::authenticate(&conn, &method_id);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        true
     }
 
     /// Sends a prompt to the ACP agent, starting it (and a new session) on first use.
@@ -453,7 +726,15 @@ impl Engine {
             self.chat.acp = Some(AcpRuntime {
                 conn: conn.clone(),
                 session_id: None,
+                capabilities: crate::acp::Capabilities::default(),
+                auth_methods: Vec::new(),
+                modes: None,
+                config_options: Vec::new(),
+                commands: Vec::new(),
+                thought: String::new(),
+                sessions: Vec::new(),
             });
+            page::set_acp_view(None);
             let worker_tx = self.worker_tx.clone();
             let thread_conn = conn.clone();
             let thread_cwd = cwd.clone();
@@ -474,6 +755,8 @@ impl Engine {
                         }),
                     )?;
                     log_debug!("acp initialize: {}", init);
+                    let capabilities = crate::acp::capabilities(&init);
+                    let auth_methods = crate::acp::auth_methods(&init["authMethods"]);
                     let session = thread_conn.request(
                         "session/new",
                         json!({ "cwd": thread_cwd, "mcpServers": [] }),
@@ -485,10 +768,16 @@ impl Engine {
                         .ok_or_else(|| {
                             AcpError::new(INTERNAL, "session/new did not return a sessionId")
                         })?;
+                    let modes = crate::acp::session_modes(&session["modes"]);
+                    let config_options = crate::acp::config_options(&session["configOptions"]);
                     let _ = worker_tx.send(WorkerEvent::Acp {
                         event: AcpEvent::SessionReady {
                             seq,
                             session_id: session_id.clone(),
+                            capabilities,
+                            auth_methods,
+                            modes,
+                            config_options,
                         },
                     });
                     Ok(session_id)
@@ -531,6 +820,10 @@ impl Engine {
             return false;
         };
         let conn = rt.conn.clone();
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.thought.clear();
+        }
+        self.sync_acp_view();
         let worker_tx = self.worker_tx.clone();
         std::thread::spawn(move || {
             let result = conn.request(
@@ -546,11 +839,23 @@ impl Engine {
 
     pub fn chat_acp_event(&mut self, event: AcpEvent) {
         match event {
-            AcpEvent::SessionReady { seq, session_id } => {
+            AcpEvent::SessionReady {
+                seq,
+                session_id,
+                capabilities,
+                auth_methods,
+                modes,
+                config_options,
+            } => {
                 if seq == self.chat.stream_seq {
                     if let Some(rt) = self.chat.acp.as_mut() {
                         rt.session_id = Some(session_id);
+                        rt.capabilities = capabilities;
+                        rt.auth_methods = auth_methods;
+                        rt.modes = modes;
+                        rt.config_options = config_options;
                     }
+                    self.sync_acp_view();
                     if self.chat.session.streaming {
                         self.chat.session.notice = None;
                         self.render_chat_full();
@@ -558,6 +863,8 @@ impl Engine {
                 }
             }
             AcpEvent::PromptDone { seq, result } => self.acp_prompt_done(seq, result),
+            AcpEvent::ControlDone { kind, result } => self.acp_control_done(kind, result),
+            AcpEvent::ListDone { result } => self.acp_list_done(result),
             AcpEvent::Incoming { incoming } => match incoming {
                 Incoming::Notification { method, params } => {
                     self.acp_notification(&method, &params);
@@ -575,6 +882,10 @@ impl Engine {
             return;
         }
         self.chat.acp_permission = None;
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.thought.clear();
+        }
+        self.sync_acp_view();
         match result {
             Ok(value) => {
                 let stop = value
@@ -617,6 +928,135 @@ impl Engine {
                 };
                 self.finish_chat_error(message);
             }
+        }
+    }
+
+    fn acp_control_failed(&mut self, action: &str, err: &AcpError) {
+        log_warn!("acp {} failed ({}): {}", action, err.code, err.message);
+        let message = match self.locale {
+            UiLocale::En => format!("ACP {action} failed ({}): {}", err.code, err.message),
+            UiLocale::Zh => format!("ACP {action} 失败（{}）：{}", err.code, err.message),
+        };
+        self.chat.session.notice = Some(message);
+    }
+
+    fn acp_control_done(&mut self, kind: crate::acp::ControlKind, result: Result<Value, AcpError>) {
+        use crate::acp::ControlKind;
+        match kind {
+            ControlKind::SetMode(mode_id) => match result {
+                Ok(value) => {
+                    if let Some(rt) = self.chat.acp.as_mut() {
+                        if let Some(modes) = crate::acp::session_modes(&value["modes"]) {
+                            rt.modes = Some(modes);
+                        } else if let Some(modes) = &mut rt.modes {
+                            modes.current_mode_id = mode_id;
+                        }
+                    }
+                }
+                Err(err) => self.acp_control_failed("set_mode", &err),
+            },
+            ControlKind::SetConfig { id, value } => match result {
+                Ok(result) => {
+                    let updated = crate::acp::config_options(&result["configOptions"]);
+                    if !updated.is_empty() {
+                        if let Some(rt) = self.chat.acp.as_mut() {
+                            rt.config_options = updated;
+                        }
+                    } else if let Some(rt) = self.chat.acp.as_mut() {
+                        if let Some(option) =
+                            rt.config_options.iter_mut().find(|item| item.id == id)
+                        {
+                            option.current_value = value;
+                        }
+                    }
+                }
+                Err(err) => self.acp_control_failed("set_config_option", &err),
+            },
+            ControlKind::Authenticate(method_id) => match result {
+                Ok(_) => {
+                    let message = match self.locale {
+                        UiLocale::En => format!("ACP authentication completed: {method_id}"),
+                        UiLocale::Zh => format!("ACP 认证完成：{method_id}"),
+                    };
+                    self.chat.session.notice = Some(message);
+                }
+                Err(err) => self.acp_control_failed("authenticate", &err),
+            },
+            ControlKind::List { .. } => {}
+            ControlKind::Load { session_id, .. } | ControlKind::Resume { session_id, .. } => {
+                match result {
+                    Ok(value) => {
+                        let modes = crate::acp::session_modes(&value["modes"]);
+                        let configs = crate::acp::config_options(&value["configOptions"]);
+                        if let Some(rt) = self.chat.acp.as_mut() {
+                            if let Some(id) = value["sessionId"].as_str() {
+                                if !id.trim().is_empty() {
+                                    rt.session_id = Some(id.to_owned());
+                                }
+                            }
+                            if rt.session_id.is_none() {
+                                rt.session_id = Some(session_id);
+                            }
+                            if let Some(modes) = modes {
+                                rt.modes = Some(modes);
+                            }
+                            if !configs.is_empty() {
+                                rt.config_options = configs;
+                            }
+                            rt.thought.clear();
+                        }
+                    }
+                    Err(err) => self.acp_control_failed("load/resume", &err),
+                }
+            }
+            ControlKind::Close(session_id) => match result {
+                Ok(_) => {
+                    if let Some(rt) = self.chat.acp.as_mut() {
+                        if rt.session_id.as_deref() == Some(session_id.as_str()) {
+                            rt.session_id = None;
+                            rt.modes = None;
+                            rt.config_options.clear();
+                            rt.thought.clear();
+                        }
+                    }
+                }
+                Err(err) => self.acp_control_failed("close", &err),
+            },
+            ControlKind::Delete(session_id) => match result {
+                Ok(_) => {
+                    if let Some(rt) = self.chat.acp.as_mut() {
+                        rt.sessions.retain(|item| item.id != session_id);
+                    }
+                }
+                Err(err) => self.acp_control_failed("delete", &err),
+            },
+        }
+        self.sync_acp_view();
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
+    fn acp_list_done(
+        &mut self,
+        result: Result<(Vec<crate::acp::ListedSession>, Option<String>), AcpError>,
+    ) {
+        match result {
+            Ok((sessions, next)) => {
+                log_debug!(
+                    "acp session/list: {} session(s), next={:?}",
+                    sessions.len(),
+                    next
+                );
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.sessions = sessions;
+                }
+            }
+            Err(err) => self.acp_control_failed("session/list", &err),
+        }
+        self.sync_acp_view();
+        if self.chat.open {
+            self.render_chat_full();
         }
     }
 
@@ -676,7 +1116,72 @@ impl Engine {
                     .collect();
                 self.render_chat_full();
             }
-            Update::Thought(_) | Update::Commands(_) | Update::Ignored => {}
+            Update::Thought(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.thought.push_str(&text);
+                }
+                self.sync_acp_view();
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::Commands(commands) => {
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.commands = commands;
+                }
+                self.sync_acp_view();
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::ConfigOptions(options) => {
+                if options.is_empty() {
+                    return;
+                }
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.config_options = options;
+                }
+                self.sync_acp_view();
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::Mode(mode_id) => {
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    match &mut rt.modes {
+                        Some(modes) => {
+                            if modes.available_modes.iter().any(|mode| mode.id == mode_id) {
+                                modes.current_mode_id = mode_id;
+                            } else {
+                                modes.current_mode_id = mode_id.clone();
+                                modes.available_modes.push(crate::acp::ModeOption {
+                                    id: mode_id.clone(),
+                                    name: mode_id,
+                                    description: String::new(),
+                                });
+                            }
+                        }
+                        None => {
+                            rt.modes = Some(crate::acp::SessionModes {
+                                current_mode_id: mode_id.clone(),
+                                available_modes: vec![crate::acp::ModeOption {
+                                    id: mode_id.clone(),
+                                    name: mode_id,
+                                    description: String::new(),
+                                }],
+                            });
+                        }
+                    }
+                }
+                self.sync_acp_view();
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::Ignored => {}
         }
     }
 
@@ -1052,6 +1557,7 @@ impl Engine {
 
     fn acp_closed(&mut self) {
         cleanup_all_terminals();
+        page::set_acp_view(None);
         let Some(rt) = self.chat.acp.take() else {
             return;
         };

@@ -10,6 +10,7 @@ pub enum Mention {
     },
     Symbol(String),
     Image(String),
+    Prompt(String),
     Codebase,
     Terminal,
     Clipboard,
@@ -28,6 +29,8 @@ pub fn parse_mentions(input: &str) -> Vec<Mention> {
             out.push(parse_file_mention(raw));
         } else if let Some(path) = rest.strip_prefix("image:").filter(|s| !s.is_empty()) {
             out.push(Mention::Image(path.to_owned()));
+        } else if let Some(name) = rest.strip_prefix("prompt:").filter(|s| !s.is_empty()) {
+            out.push(Mention::Prompt(name.to_owned()));
         } else if let Some(name) = rest.strip_prefix("symbol:").filter(|s| !s.is_empty()) {
             out.push(Mention::Symbol(name.to_owned()));
         } else if rest.eq_ignore_ascii_case("codebase") {
@@ -135,6 +138,13 @@ mod tests {
         assert_eq!(
             parse_mentions("use @codebase @terminal and @clipboard"),
             vec![Mention::Codebase, Mention::Terminal, Mention::Clipboard]
+        );
+        assert_eq!(
+            parse_mentions("follow @prompt:review and @prompt:docs/style.md"),
+            vec![
+                Mention::Prompt("review".into()),
+                Mention::Prompt("docs/style.md".into())
+            ]
         );
     }
 

@@ -936,3 +936,162 @@ async fn e2e_multi_candidate_cycling_and_transform_completion() {
     let _ = plugin.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn e2e_embeddings_semantic_fim_context() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_protocol_embed_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn main() {\n    \n}\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+    std::fs::write(
+        root.join("src/auth.rs"),
+        "pub fn validate_jwt(token: &str) -> bool {\n    token.starts_with(\"jwt_\")\n}\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let embedding_calls = Arc::new(Mutex::new(0usize));
+    let embedding_srv = embedding_calls.clone();
+    let fim_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fim_srv = fim_bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            if body.get("input").is_some() {
+                *embedding_srv.lock().await += 1;
+                let inputs: Vec<String> = body["input"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let data: Vec<Value> = inputs
+                    .iter()
+                    .map(|input| {
+                        let vector = if input.to_ascii_lowercase().contains("jwt") {
+                            json!([1.0, 0.0])
+                        } else {
+                            json!([0.0, 1.0])
+                        };
+                        json!({ "embedding": vector })
+                    })
+                    .collect();
+                let payload = json!({ "data": data }).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            } else {
+                fim_srv.lock().await.push(body);
+                let sse = "data: {\"choices\":[{\"text\":\"done()\"}]}\n\ndata: [DONE]\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut plugin = spawn_plugin().await;
+    let mut requests = Vec::new();
+    let mut params = initialize_params(json!({
+        "provider": "custom",
+        "baseUrl": format!("http://{addr}/v1"),
+        "model": "qwen2.5-coder:7b",
+        "template": "qwen-coder",
+        "contextSize": "compact",
+        "multiline": "auto",
+        "debounceMs": 50,
+        "embeddingModel": "mock-embed",
+        "disabledLanguages": "markdown,plaintext",
+        "customApiKey": ""
+    }));
+    params["workspace"] = json!({ "path": root.to_string_lossy() });
+    plugin
+        .send(&json!({ "jsonrpc": "2.0", "method": "winc/initialize", "params": params }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "name": "main.rs",
+                "path": root.join("src/main.rs").to_string_lossy(),
+                "language": "rust",
+                "readOnly": false,
+                "modified": false,
+                "text": source
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "selections": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 3 }
+            }
+        }))
+        .await;
+    // Wait for the workspace embedding index to be built.
+    for _ in 0..60 {
+        if *embedding_calls.lock().await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "trigger" }
+        }))
+        .await;
+    plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"] == "done()"
+            },
+            &mut requests,
+        )
+        .await;
+    {
+        let bodies = fim_bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one FIM request");
+        let prompt = bodies[0]["prompt"].as_str().unwrap_or("");
+        assert!(prompt.contains("Semantic codebase matches:"), "{prompt}");
+        assert!(prompt.contains("src/auth.rs"), "{prompt}");
+        assert!(prompt.contains("validate_jwt"), "{prompt}");
+    }
+    let _ = plugin.shutdown().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
