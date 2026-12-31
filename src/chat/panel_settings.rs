@@ -19,32 +19,162 @@ pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
 pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
 pub const ACP_AGENT_VALUES: &[&str] = &["claude", "codex", "gemini", "cline", "qwen", "custom"];
 
-fn default_true() -> bool {
-    true
+/// One reasoning effort option: UI tier and the value sent to the provider API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReasoningLevel {
+    pub tier: String,
+    pub api_value: String,
+}
+
+impl ReasoningLevel {
+    pub fn from_tier(tier: impl Into<String>) -> Self {
+        let tier = tier.into();
+        Self {
+            api_value: tier.clone(),
+            tier,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReasoningLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Entry {
+            Text(String),
+            Object {
+                #[serde(default, alias = "level")]
+                tier: String,
+                #[serde(default, alias = "value", alias = "effort")]
+                api_value: String,
+            },
+        }
+        match Entry::deserialize(deserializer)? {
+            Entry::Text(text) => Ok(Self::from_tier(text.trim())),
+            Entry::Object { tier, api_value } => {
+                let tier = tier.trim().to_owned();
+                let api_value = api_value.trim().to_owned();
+                Ok(Self {
+                    api_value: if api_value.is_empty() {
+                        tier.clone()
+                    } else {
+                        api_value
+                    },
+                    tier,
+                })
+            }
+        }
+    }
+}
+
+pub const REASONING_TIERS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Fixed tier options plus any extra tier names already present in `levels`.
+pub fn reasoning_tier_options(levels: &[ReasoningLevel]) -> Vec<String> {
+    let mut options: Vec<String> = REASONING_TIERS
+        .iter()
+        .map(|tier| (*tier).to_owned())
+        .collect();
+    for level in levels {
+        let tier = level.tier.trim();
+        if !tier.is_empty() && !options.iter().any(|existing| existing == tier) {
+            options.push(tier.to_owned());
+        }
+    }
+    options
+}
+
+pub fn default_reasoning_levels() -> Vec<ReasoningLevel> {
+    vec![
+        ReasoningLevel::from_tier("low"),
+        ReasoningLevel::from_tier("medium"),
+        ReasoningLevel::from_tier("high"),
+    ]
 }
 
 /// One model entry configured under a provider profile.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelProfile {
     pub id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub display_name: String,
-    /// Model context window in tokens (0 = use heuristic / global override).
-    #[serde(default)]
     pub context_window: u64,
-    #[serde(default)]
     pub max_output_tokens: u64,
-    #[serde(default = "default_true")]
     pub input_text: bool,
-    #[serde(default)]
     pub input_image: bool,
-    /// Reasoning effort levels advertised by the provider (e.g. `low`, `high`, `max`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reasoning_levels: Vec<String>,
-    /// Request parameters the model supports (e.g. `tools`, `tool_choice`, `reasoning`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<ReasoningLevel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supported_parameters: Vec<String>,
+}
+
+impl Default for ModelProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            context_window: 0,
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: false,
+            reasoning: false,
+            reasoning_levels: Vec::new(),
+            supported_parameters: Vec::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Wire {
+            id: String,
+            display_name: String,
+            context_window: u64,
+            max_output_tokens: u64,
+            input_text: bool,
+            input_image: bool,
+            reasoning: Option<bool>,
+            reasoning_levels: Vec<ReasoningLevel>,
+            supported_parameters: Vec<String>,
+        }
+        impl Default for Wire {
+            fn default() -> Self {
+                Self {
+                    id: String::new(),
+                    display_name: String::new(),
+                    context_window: 0,
+                    max_output_tokens: 0,
+                    input_text: true,
+                    input_image: false,
+                    reasoning: None,
+                    reasoning_levels: Vec::new(),
+                    supported_parameters: Vec::new(),
+                }
+            }
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let reasoning = wire.reasoning.unwrap_or(!wire.reasoning_levels.is_empty());
+        Ok(Self {
+            id: wire.id,
+            display_name: wire.display_name,
+            context_window: wire.context_window,
+            max_output_tokens: wire.max_output_tokens,
+            input_text: wire.input_text,
+            input_image: wire.input_image,
+            reasoning,
+            reasoning_levels: wire.reasoning_levels,
+            supported_parameters: wire.supported_parameters,
+        })
+    }
 }
 
 /// A provider service profile shown as a card in the Model & service settings tab.
@@ -104,6 +234,7 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
         max_output_tokens: 0,
         input_text: true,
         input_image: false,
+        reasoning: false,
         reasoning_levels: Vec::new(),
         supported_parameters: Vec::new(),
     }];
@@ -115,6 +246,7 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
             max_output_tokens: 0,
             input_text: true,
             input_image: false,
+            reasoning: false,
             reasoning_levels: Vec::new(),
             supported_parameters: Vec::new(),
         });
@@ -183,6 +315,9 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
         } else {
             info.reasoning_levels.clone()
         };
+        let reasoning = info.reasoning
+            || !reasoning_levels.is_empty()
+            || old.map(|model| model.reasoning).unwrap_or(false);
         let supported_parameters = if info.supported_parameters.is_empty() {
             old.map(|model| model.supported_parameters.clone())
                 .unwrap_or_default()
@@ -196,6 +331,7 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
             max_output_tokens,
             input_text,
             input_image,
+            reasoning,
             reasoning_levels,
             supported_parameters,
         });
@@ -433,7 +569,7 @@ fn parse_context_window(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
-/// Parses comma-separated metadata tags (reasoning levels / supported parameters), lowercased
+/// Parses comma-separated metadata tags (supported parameters), lowercased
 /// without duplicates while preserving order.
 pub fn parse_tag_list(raw: &str) -> Vec<String> {
     let mut tags = Vec::new();
@@ -691,6 +827,7 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning: false,
                 reasoning_levels: vec![],
                 supported_parameters: vec![],
             },
@@ -701,7 +838,8 @@ mod tests {
                 max_output_tokens: 1024,
                 input_text: true,
                 input_image: false,
-                reasoning_levels: vec!["medium".into()],
+                reasoning: true,
+                reasoning_levels: vec![ReasoningLevel::from_tier("medium")],
                 supported_parameters: vec!["tools".into()],
             },
         ];
@@ -713,7 +851,12 @@ mod tests {
                 max_output_tokens: 393_216,
                 input_text: true,
                 input_image: true,
-                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                reasoning: true,
+                reasoning_levels: vec![
+                    ReasoningLevel::from_tier("low"),
+                    ReasoningLevel::from_tier("high"),
+                    ReasoningLevel::from_tier("max"),
+                ],
                 supported_parameters: vec![
                     "tools".into(),
                     "tool_choice".into(),
@@ -727,6 +870,7 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning: false,
                 reasoning_levels: vec![],
                 supported_parameters: vec![],
             },
@@ -737,7 +881,8 @@ mod tests {
                 max_output_tokens: 2048,
                 input_text: true,
                 input_image: false,
-                reasoning_levels: vec!["high".into()],
+                reasoning: true,
+                reasoning_levels: vec![ReasoningLevel::from_tier("high")],
                 supported_parameters: vec!["tools".into()],
             },
         ];
@@ -748,7 +893,15 @@ mod tests {
         assert_eq!(merged[0].context_window, 1_000_000);
         assert_eq!(merged[0].max_output_tokens, 393_216);
         assert!(merged[0].input_image);
-        assert_eq!(merged[0].reasoning_levels, vec!["low", "high", "max"]);
+        assert!(merged[0].reasoning);
+        assert_eq!(
+            merged[0].reasoning_levels,
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("high"),
+                ReasoningLevel::from_tier("max"),
+            ]
+        );
         assert_eq!(
             merged[0].supported_parameters,
             vec!["tools", "tool_choice", "reasoning"]
@@ -757,7 +910,11 @@ mod tests {
         assert_eq!(merged[1].display_name, "My Name");
         assert_eq!(merged[1].context_window, 8192);
         assert_eq!(merged[1].max_output_tokens, 1024);
-        assert_eq!(merged[1].reasoning_levels, vec!["medium"]);
+        assert!(merged[1].reasoning);
+        assert_eq!(
+            merged[1].reasoning_levels,
+            vec![ReasoningLevel::from_tier("medium")]
+        );
         assert_eq!(merged[1].supported_parameters, vec!["tools"]);
         // New model falls back to its id and uses the API values.
         assert_eq!(merged[2].display_name, "new/b");
@@ -765,7 +922,11 @@ mod tests {
         assert_eq!(merged[2].context_window, 0);
         assert!(merged[2].input_text);
         assert!(!merged[2].input_image);
-        assert_eq!(merged[2].reasoning_levels, vec!["high"]);
+        assert!(merged[2].reasoning);
+        assert_eq!(
+            merged[2].reasoning_levels,
+            vec![ReasoningLevel::from_tier("high")]
+        );
         assert_eq!(merged[2].supported_parameters, vec!["tools"]);
     }
 
@@ -779,6 +940,58 @@ mod tests {
         assert_eq!(
             format_tag_list(&["low".into(), "high".into(), "max".into()]),
             "low, high, max"
+        );
+    }
+
+    #[test]
+    fn reasoning_levels_support_legacy_strings_and_custom_api_values() {
+        let legacy: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning_levels": ["low", "high"]
+        }))
+        .unwrap();
+        assert!(legacy.reasoning);
+        assert_eq!(
+            legacy.reasoning_levels,
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("high")
+            ]
+        );
+
+        let custom: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning": true,
+            "reasoning_levels": [{"tier": "high", "api_value": "high-2025"}]
+        }))
+        .unwrap();
+        assert!(custom.reasoning);
+        assert_eq!(custom.reasoning_levels[0].tier, "high");
+        assert_eq!(custom.reasoning_levels[0].api_value, "high-2025");
+
+        let serialized = serde_json::to_string(&custom).unwrap();
+        assert!(serialized.contains("\"api_value\":\"high-2025\""));
+
+        let disabled: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning": false,
+            "reasoning_levels": [{"tier": "low", "api_value": "low"}]
+        }))
+        .unwrap();
+        assert!(!disabled.reasoning);
+
+        let options = reasoning_tier_options(&[ReasoningLevel::from_tier("ultra")]);
+        assert!(options.contains(&"off".to_owned()));
+        assert!(options.contains(&"xhigh".to_owned()));
+        assert!(options.contains(&"ultra".to_owned()));
+        assert!(options.ends_with(&["ultra".to_owned()]));
+        assert_eq!(
+            default_reasoning_levels(),
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("medium"),
+                ReasoningLevel::from_tier("high"),
+            ]
         );
     }
 

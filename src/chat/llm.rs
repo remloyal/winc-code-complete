@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::autocomplete::generate::{FimError, TokenUsage};
+use crate::chat::panel_settings::ReasoningLevel;
 use crate::chat::session::{ChatMessage, ToolCall};
 use crate::config::{
     load_role, PluginConfig, Provider, ALLOWED_SECRET_KEYS, ANTHROPIC_DEFAULT_BASE,
@@ -218,7 +219,8 @@ pub struct ModelInfo {
     pub max_output_tokens: u64,
     pub input_text: bool,
     pub input_image: bool,
-    pub reasoning_levels: Vec<String>,
+    pub reasoning: bool,
+    pub reasoning_levels: Vec<ReasoningLevel>,
     pub supported_parameters: Vec<String>,
 }
 
@@ -231,6 +233,7 @@ impl Default for ModelInfo {
             max_output_tokens: 0,
             input_text: true,
             input_image: false,
+            reasoning: false,
             reasoning_levels: Vec::new(),
             supported_parameters: Vec::new(),
         }
@@ -401,7 +404,7 @@ fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>,
                 .unwrap_or(0)
         };
         let (input_text, input_image) = model_modalities(item);
-        let mut reasoning_levels: Vec<String> = item
+        let mut level_tags: Vec<String> = item
             .get("reasoning_levels")
             .and_then(Value::as_array)
             .map(|values| tag_strings(values, Some("effort")))
@@ -411,11 +414,20 @@ fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>,
             .and_then(Value::as_array)
         {
             for level in tag_strings(values, Some("effort")) {
-                if !reasoning_levels.contains(&level) {
-                    reasoning_levels.push(level);
+                if !level_tags.contains(&level) {
+                    level_tags.push(level);
                 }
             }
         }
+        let reasoning_levels: Vec<ReasoningLevel> = level_tags
+            .into_iter()
+            .map(ReasoningLevel::from_tier)
+            .collect();
+        let reasoning = item
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || !reasoning_levels.is_empty();
         let supported_parameters = item
             .get("supported_parameters")
             .and_then(Value::as_array)
@@ -427,6 +439,7 @@ fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>,
         info.max_output_tokens = max_output_tokens;
         info.input_text = input_text;
         info.input_image = input_image;
+        info.reasoning = reasoning;
         info.reasoning_levels = reasoning_levels;
         info.supported_parameters = supported_parameters;
         models.push(info);
@@ -1386,7 +1399,12 @@ mod tests {
                 max_output_tokens: 393_216,
                 input_text: true,
                 input_image: true,
-                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                reasoning: true,
+                reasoning_levels: vec![
+                    ReasoningLevel::from_tier("low"),
+                    ReasoningLevel::from_tier("high"),
+                    ReasoningLevel::from_tier("max"),
+                ],
                 supported_parameters: vec![
                     "tools".into(),
                     "tool_choice".into(),
@@ -1403,6 +1421,7 @@ mod tests {
                 max_output_tokens: 524_288,
                 input_text: false,
                 input_image: true,
+                reasoning: false,
                 reasoning_levels: vec![],
                 supported_parameters: vec![],
             }
@@ -1416,6 +1435,7 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning: false,
                 reasoning_levels: vec![],
                 supported_parameters: vec![],
             }
@@ -1429,7 +1449,8 @@ mod tests {
                 max_output_tokens: 4096,
                 input_text: true,
                 input_image: true,
-                reasoning_levels: vec!["high".into()],
+                reasoning: true,
+                reasoning_levels: vec![ReasoningLevel::from_tier("high")],
                 supported_parameters: vec![],
             }
         );

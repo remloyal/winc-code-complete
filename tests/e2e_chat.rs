@@ -4115,11 +4115,49 @@ async fn e2e_chat_dynamic_model_list_picker() {
     assert!(applied_text.contains("Model A"), "{applied_text}");
     assert!(applied_text.contains("1000000"), "{applied_text}");
     assert!(applied_text.contains("393216"), "{applied_text}");
-    assert!(applied_text.contains("low, high, max"), "{applied_text}");
+    assert!(
+        applied_text.contains("model:0:0:reasoning_on"),
+        "{applied_text}"
+    );
+    assert!(applied_text.contains("\"toggle\":true"), "{applied_text}");
+    assert!(applied_text.contains("model:0:0:text"), "{applied_text}");
+    assert!(applied_text.contains("model:0:0:level:0"), "{applied_text}");
+    assert!(applied_text.contains("model:0:0:api:0"), "{applied_text}");
+    assert!(applied_text.contains("model:0:0:api:1"), "{applied_text}");
+    assert!(applied_text.contains("model:0:0:api:2"), "{applied_text}");
+    assert!(applied_text.contains("reasoning_add:0:0"), "{applied_text}");
     assert!(
         applied_text.contains("tools, tool_choice, reasoning"),
         "{applied_text}"
     );
+
+    // Add and remove a reasoning tier row.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "reasoning_add:0:0" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("model:0:0:level:3")
+            && text.contains("model:0:0:api:3")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "reasoning_del:0:0:3" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let msg_text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !msg_text.contains("model:0:0:level:3")
+            && msg_text.contains("model:0:0:level:2")
+    })
+    .await;
 
     host.send(json!({
         "jsonrpc": "2.0",
@@ -4158,9 +4196,14 @@ async fn e2e_chat_dynamic_model_list_picker() {
     assert_eq!(models[0]["max_output_tokens"], 393_216, "{saved}");
     assert_eq!(models[0]["input_text"], true, "{saved}");
     assert_eq!(models[0]["input_image"], true, "{saved}");
+    assert_eq!(models[0]["reasoning"], true, "{saved}");
     assert_eq!(
         models[0]["reasoning_levels"],
-        serde_json::json!(["low", "high", "max"]),
+        serde_json::json!([
+            {"tier": "low", "api_value": "low"},
+            {"tier": "high", "api_value": "high"},
+            {"tier": "max", "api_value": "max"}
+        ]),
         "{saved}"
     );
     assert_eq!(
@@ -4174,9 +4217,10 @@ async fn e2e_chat_dynamic_model_list_picker() {
     assert_eq!(models[1]["max_output_tokens"], 524_288, "{saved}");
     assert_eq!(models[1]["input_text"], true, "{saved}");
     assert_eq!(models[1]["input_image"], false, "{saved}");
+    assert_eq!(models[1]["reasoning"], true, "{saved}");
     assert_eq!(
         models[1]["reasoning_levels"],
-        serde_json::json!(["high"]),
+        serde_json::json!([{"tier": "high", "api_value": "high"}]),
         "{saved}"
     );
     assert_eq!(

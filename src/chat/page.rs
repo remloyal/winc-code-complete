@@ -1238,17 +1238,41 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         UiLocale::En => "Max output tokens (0=default)",
         UiLocale::Zh => "最大输出 Token（0=默认）",
     };
-    let reasoning_placeholder = match locale {
-        UiLocale::En => "Reasoning levels (e.g. low, high, max)",
-        UiLocale::Zh => "推理等级（如 low, high, max）",
+    let input_type_label = match locale {
+        UiLocale::En => "Input types",
+        UiLocale::Zh => "输入类型",
+    };
+    let text_label = match locale {
+        UiLocale::En => "Text",
+        UiLocale::Zh => "文本",
+    };
+    let image_label = match locale {
+        UiLocale::En => "Image",
+        UiLocale::Zh => "图片",
+    };
+    let reasoning_label = match locale {
+        UiLocale::En => "Reasoning levels",
+        UiLocale::Zh => "推理等级",
+    };
+    let reasoning_tip = match locale {
+        UiLocale::En => "Enable reasoning and configure selectable effort tiers",
+        UiLocale::Zh => "开启并配置可选的推理档位",
+    };
+    let tier_placeholder = match locale {
+        UiLocale::En => "Tier",
+        UiLocale::Zh => "档位",
+    };
+    let api_value_placeholder = match locale {
+        UiLocale::En => "API value",
+        UiLocale::Zh => "API 参数值",
+    };
+    let add_level_label = match locale {
+        UiLocale::En => "+ Add level",
+        UiLocale::Zh => "+ 添加档位",
     };
     let params_placeholder = match locale {
         UiLocale::En => "Supported parameters (e.g. tools, reasoning)",
         UiLocale::Zh => "支持的参数（如 tools, reasoning）",
-    };
-    let image_label = match locale {
-        UiLocale::En => "Image input",
-        UiLocale::Zh => "支持图片输入",
     };
     let api_key_hint = match locale {
         UiLocale::En => {
@@ -1426,63 +1450,117 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
                     delete_label,
                 ),
             ];
+            let mut model_children = vec![
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": row_children
+                }),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        text_input(
+                            &format!("model:{p_index}:{m_index}:ctx"),
+                            &model.context_window.to_string(),
+                            context_placeholder,
+                        ),
+                        text_input(
+                            &format!("model:{p_index}:{m_index}:max"),
+                            &model.max_output_tokens.to_string(),
+                            max_output_placeholder,
+                        )
+                    ]
+                }),
+                muted_text(input_type_label),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        {
+                            "type": "checkbox",
+                            "id": format!("model:{p_index}:{m_index}:text"),
+                            "label": text_label,
+                            "value": model.input_text,
+                            "tooltip": text_label
+                        },
+                        {
+                            "type": "checkbox",
+                            "id": format!("model:{p_index}:{m_index}:image"),
+                            "label": image_label,
+                            "value": model.input_image,
+                            "tooltip": image_label
+                        }
+                    ]
+                }),
+                json!({
+                    "type": "checkbox",
+                    "id": format!("model:{p_index}:{m_index}:reasoning_on"),
+                    "label": reasoning_label,
+                    "value": model.reasoning,
+                    "toggle": true,
+                    "tooltip": reasoning_tip
+                }),
+            ];
+            if model.reasoning {
+                let tier_options =
+                    crate::chat::panel_settings::reasoning_tier_options(&model.reasoning_levels);
+                for (level_index, level) in model.reasoning_levels.iter().enumerate() {
+                    let selected = tier_options
+                        .iter()
+                        .position(|option| option.eq_ignore_ascii_case(level.tier.trim()))
+                        .unwrap_or(0);
+                    model_children.push(json!({
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": [
+                            select_control(
+                                &format!("model:{p_index}:{m_index}:level:{level_index}"),
+                                tier_options.clone(),
+                                selected,
+                                false,
+                                tier_placeholder,
+                            ),
+                            text_input(
+                                &format!("model:{p_index}:{m_index}:api:{level_index}"),
+                                &level.api_value,
+                                api_value_placeholder,
+                            ),
+                            icon_button(
+                                &format!("reasoning_del:{p_index}:{m_index}:{level_index}"),
+                                "winc:delete",
+                                "",
+                                false,
+                                true,
+                                true,
+                                delete_label,
+                            )
+                        ]
+                    }));
+                }
+                model_children.push(button(
+                    &format!("reasoning_add:{p_index}:{m_index}"),
+                    add_level_label,
+                    false,
+                    true,
+                    true,
+                    add_level_label,
+                ));
+            }
+            model_children.push(text_input(
+                &format!("model:{p_index}:{m_index}:params"),
+                &crate::chat::panel_settings::format_tag_list(&model.supported_parameters),
+                params_placeholder,
+            ));
             card.push(json!({
                 "type": "box",
                 "style": "card",
                 "gap": 4,
-                "children": [
-                    {
-                        "type": "box",
-                        "direction": "row",
-                        "gap": 4,
-                        "children": row_children
-                    },
-                    {
-                        "type": "box",
-                        "direction": "row",
-                        "gap": 4,
-                        "children": [
-                            text_input(
-                                &format!("model:{p_index}:{m_index}:ctx"),
-                                &model.context_window.to_string(),
-                                context_placeholder,
-                            ),
-                            text_input(
-                                &format!("model:{p_index}:{m_index}:max"),
-                                &model.max_output_tokens.to_string(),
-                                max_output_placeholder,
-                            )
-                        ]
-                    },
-                    {
-                        "type": "box",
-                        "direction": "row",
-                        "gap": 4,
-                        "children": [
-                            text_input(
-                                &format!("model:{p_index}:{m_index}:reasoning"),
-                                &crate::chat::panel_settings::format_tag_list(
-                                    &model.reasoning_levels,
-                                ),
-                                reasoning_placeholder,
-                            ),
-                            text_input(
-                                &format!("model:{p_index}:{m_index}:params"),
-                                &crate::chat::panel_settings::format_tag_list(
-                                    &model.supported_parameters,
-                                ),
-                                params_placeholder,
-                            )
-                        ]
-                    },
-                    {
-                        "type": "checkbox",
-                        "id": format!("model:{p_index}:{m_index}:image"),
-                        "label": image_label,
-                        "value": model.input_image,
-                        "tooltip": image_label
-                    }
-                ]
+                "children": model_children
             }));
         }
         if let Some(picker) = opts

@@ -1105,6 +1105,23 @@ impl Engine {
                     ) {
                         self.profile_model_delete(p, m);
                     }
+                } else if let Some(rest) = id.strip_prefix("reasoning_add:") {
+                    let mut parts = rest.splitn(2, ':');
+                    if let (Some(p), Some(m)) = (
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                    ) {
+                        self.reasoning_level_add(p, m);
+                    }
+                } else if let Some(rest) = id.strip_prefix("reasoning_del:") {
+                    let mut parts = rest.splitn(3, ':');
+                    if let (Some(p), Some(m), Some(l)) = (
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                    ) {
+                        self.reasoning_level_delete(p, m, l);
+                    }
                 } else if let Some(rest) = id.strip_prefix("fetch_models:") {
                     if let Ok(index) = rest.parse::<usize>() {
                         self.start_fetch_profile_models(index);
@@ -1293,14 +1310,19 @@ impl Engine {
                     "name" => model.display_name = value.to_owned(),
                     "ctx" => model.context_window = value.trim().parse().unwrap_or(0),
                     "max" => model.max_output_tokens = value.trim().parse().unwrap_or(0),
-                    "reasoning" => {
-                        model.reasoning_levels = crate::chat::panel_settings::parse_tag_list(value)
-                    }
                     "params" => {
                         model.supported_parameters =
                             crate::chat::panel_settings::parse_tag_list(value)
                     }
-                    _ => {}
+                    field => {
+                        if let Some(level_index) = field.strip_prefix("api:") {
+                            if let Ok(level_index) = level_index.parse::<usize>() {
+                                if let Some(level) = model.reasoning_levels.get_mut(level_index) {
+                                    level.api_value = value.trim().to_owned();
+                                }
+                            }
+                        }
+                    }
                 }
             }
             return true;
@@ -1445,16 +1467,46 @@ impl Engine {
                 return true;
             };
             let field = parts.next().unwrap_or("");
-            if field == "image" {
-                if let Some(model) = self
-                    .chat
-                    .settings_draft
-                    .profiles
-                    .get_mut(p_index)
-                    .and_then(|profile| profile.models.get_mut(m_index))
-                {
-                    model.input_image = value.as_bool().unwrap_or(false);
+            let Some(model) = self
+                .chat
+                .settings_draft
+                .profiles
+                .get_mut(p_index)
+                .and_then(|profile| profile.models.get_mut(m_index))
+            else {
+                return true;
+            };
+            if let Some(level_index) = field.strip_prefix("level:") {
+                let Ok(level_index) = level_index.parse::<usize>() else {
+                    return true;
+                };
+                let options =
+                    crate::chat::panel_settings::reasoning_tier_options(&model.reasoning_levels);
+                if let Some(tier) = index.and_then(|index| options.get(index)).cloned() {
+                    if let Some(level) = model.reasoning_levels.get_mut(level_index) {
+                        let old = level.tier.clone();
+                        level.tier = tier.clone();
+                        if level.api_value.trim().is_empty()
+                            || level.api_value.eq_ignore_ascii_case(&old)
+                        {
+                            level.api_value = tier;
+                        }
+                    }
                 }
+                return true;
+            }
+            match field {
+                "image" => model.input_image = value.as_bool().unwrap_or(false),
+                "text" => model.input_text = value.as_bool().unwrap_or(false),
+                "reasoning_on" => {
+                    let enabled = value.as_bool().unwrap_or(false);
+                    model.reasoning = enabled;
+                    if enabled && model.reasoning_levels.is_empty() {
+                        model.reasoning_levels =
+                            crate::chat::panel_settings::default_reasoning_levels();
+                    }
+                }
+                _ => {}
             }
             return true;
         }
@@ -2050,6 +2102,7 @@ impl Engine {
                     max_output_tokens: 0,
                     input_text: true,
                     input_image: false,
+                    reasoning: false,
                     reasoning_levels: Vec::new(),
                     supported_parameters: Vec::new(),
                 }],
@@ -2205,6 +2258,7 @@ impl Engine {
                     max_output_tokens: 0,
                     input_text: true,
                     input_image: false,
+                    reasoning: false,
                     reasoning_levels: Vec::new(),
                     supported_parameters: Vec::new(),
                 });
@@ -2235,6 +2289,66 @@ impl Engine {
             profile.completion_model.clear();
         }
         self.chat.connection_test = None;
+        self.render_chat_full();
+        self.sync_settings_inputs();
+    }
+
+    fn reasoning_level_add(&mut self, profile_index: usize, model_index: usize) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        let Some(model) = self
+            .chat
+            .settings_draft
+            .profiles
+            .get_mut(profile_index)
+            .and_then(|profile| profile.models.get_mut(model_index))
+        else {
+            return;
+        };
+        let preferred = ["low", "medium", "high", "max", "minimal", "xhigh", "off"];
+        let tier = preferred
+            .iter()
+            .chain(crate::chat::panel_settings::REASONING_TIERS.iter())
+            .find(|tier| {
+                !model
+                    .reasoning_levels
+                    .iter()
+                    .any(|level| level.tier.eq_ignore_ascii_case(tier))
+            })
+            .copied()
+            .unwrap_or("medium")
+            .to_owned();
+        model
+            .reasoning_levels
+            .push(crate::chat::panel_settings::ReasoningLevel::from_tier(tier));
+        model.reasoning = true;
+        self.render_chat_full();
+        self.sync_settings_inputs();
+    }
+
+    fn reasoning_level_delete(
+        &mut self,
+        profile_index: usize,
+        model_index: usize,
+        level_index: usize,
+    ) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        let Some(model) = self
+            .chat
+            .settings_draft
+            .profiles
+            .get_mut(profile_index)
+            .and_then(|profile| profile.models.get_mut(model_index))
+        else {
+            return;
+        };
+        if level_index >= model.reasoning_levels.len() {
+            return;
+        }
+        model.reasoning_levels.remove(level_index);
         self.render_chat_full();
         self.sync_settings_inputs();
     }
@@ -3120,10 +3234,12 @@ impl Engine {
                     &format!("model:{p_index}:{m_index}:max"),
                     &model.max_output_tokens.to_string(),
                 );
-                self.set_page_input(
-                    &format!("model:{p_index}:{m_index}:reasoning"),
-                    &crate::chat::panel_settings::format_tag_list(&model.reasoning_levels),
-                );
+                for (level_index, level) in model.reasoning_levels.iter().enumerate() {
+                    self.set_page_input(
+                        &format!("model:{p_index}:{m_index}:api:{level_index}"),
+                        &level.api_value,
+                    );
+                }
                 self.set_page_input(
                     &format!("model:{p_index}:{m_index}:params"),
                     &crate::chat::panel_settings::format_tag_list(&model.supported_parameters),
