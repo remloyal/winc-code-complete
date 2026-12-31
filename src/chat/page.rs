@@ -26,6 +26,21 @@ pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
 
+pub const TEMPLATE_VALUES: &[&str] = &[
+    "auto",
+    "qwen-coder",
+    "deepseek",
+    "codestral",
+    "starcoder",
+    "codellama",
+    "codegemma",
+    "granite4",
+    "seed-coder",
+    "hole-filler",
+];
+pub const CONTEXT_SIZE_VALUES: &[&str] = &["compact", "balanced", "large"];
+pub const MULTILINE_VALUES: &[&str] = &["auto", "always", "never"];
+
 /// Snapshot of the active ACP session shown by the panel (modes, config options, commands and
 /// streaming thought text). Only present while an ACP session is ready in Agent mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +49,183 @@ pub struct AcpView {
     pub config_options: Vec<crate::acp::ConfigOption>,
     pub commands: Vec<(String, String)>,
     pub thought: String,
+}
+
+/// ACP usage snapshot shown in the panel footer (from `usage_update`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpUsageView {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<String>,
+}
+
+/// One stored ACP session shown in the top-right menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpSessionView {
+    pub id: String,
+    pub title: Option<String>,
+    pub updated: Option<String>,
+    pub cwd: String,
+}
+
+/// One ACP authentication method shown in the top-right menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpAuthMethodView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+/// Header/menu snapshot for the ACP backend (available in both Chat and Agent modes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpMenuView {
+    pub enabled: bool,
+    pub agent_mode: bool,
+    pub session_id: Option<String>,
+    pub sessions: Vec<AcpSessionView>,
+    pub auth_methods: Vec<AcpAuthMethodView>,
+    pub can_load: bool,
+    pub can_resume: bool,
+    pub can_list: bool,
+    pub can_close: bool,
+    pub can_delete: bool,
+    pub usage: Option<AcpUsageView>,
+}
+
+/// Action selected from the top-right `+` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewMenuAction {
+    NewChat,
+    NewAcpChat,
+    RefreshAcpSessions,
+    LoadAcpSession { id: String, cwd: String, load: bool },
+    CloseAcpSession,
+    DeleteAcpSession,
+    Authenticate(String),
+}
+
+/// One rendered entry of the top-right `+` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMenuItem {
+    pub action: NewMenuAction,
+    pub label: String,
+    pub group: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Builds the entries of the top-right `+` menu. The handler in the host rebuilds the same list
+/// from current state and indexes into it by the `winc/change` option index.
+pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMenuItem> {
+    let new_chat = match locale {
+        UiLocale::En => "New chat",
+        UiLocale::Zh => "新建聊天",
+    };
+    let mut items = vec![NewMenuItem {
+        action: NewMenuAction::NewChat,
+        label: new_chat.to_owned(),
+        group: None,
+        note: None,
+    }];
+    let Some(view) = acp.filter(|view| view.enabled) else {
+        return items;
+    };
+    let acp_group = match locale {
+        UiLocale::En => "ACP",
+        UiLocale::Zh => "ACP",
+    };
+    let sessions_group = match locale {
+        UiLocale::En => "ACP sessions",
+        UiLocale::Zh => "ACP 会话",
+    };
+    let new_acp = match locale {
+        UiLocale::En => "New ACP conversation",
+        UiLocale::Zh => "新建 ACP 对话",
+    };
+    items.push(NewMenuItem {
+        action: NewMenuAction::NewAcpChat,
+        label: new_acp.to_owned(),
+        group: Some(acp_group.to_owned()),
+        note: None,
+    });
+    if view.can_list {
+        let refresh = match locale {
+            UiLocale::En => "Refresh ACP sessions",
+            UiLocale::Zh => "刷新 ACP 会话",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::RefreshAcpSessions,
+            label: refresh.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.can_load || view.can_resume {
+        for session in view.sessions.iter().take(20) {
+            let title = session
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| session.id.clone());
+            let note = session
+                .updated
+                .as_deref()
+                .filter(|updated| !updated.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let cwd = session.cwd.trim();
+                    (!cwd.is_empty()).then(|| cwd.to_owned())
+                });
+            items.push(NewMenuItem {
+                action: NewMenuAction::LoadAcpSession {
+                    id: session.id.clone(),
+                    cwd: session.cwd.clone(),
+                    load: view.can_load,
+                },
+                label: title,
+                group: Some(sessions_group.to_owned()),
+                note,
+            });
+        }
+    }
+    if view.session_id.is_some() && view.can_close {
+        let label = match locale {
+            UiLocale::En => "Close current ACP session",
+            UiLocale::Zh => "关闭当前 ACP 会话",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::CloseAcpSession,
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.session_id.is_some() && view.can_delete {
+        let label = match locale {
+            UiLocale::En => "Delete current ACP session",
+            UiLocale::Zh => "删除当前 ACP 会话",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::DeleteAcpSession,
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if !view.auth_methods.is_empty() {
+        let label = match locale {
+            UiLocale::En => "Sign in to ACP agent…",
+            UiLocale::Zh => "ACP 登录认证…",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::Authenticate(String::new()),
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    items
 }
 
 thread_local! {
@@ -70,6 +262,12 @@ pub struct ChatViewOptions<'a> {
     pub todo_items: &'a [TodoItem],
     /// Optional per-model pricing overrides loaded from `.winc-complete/pricing.json`.
     pub pricing_overrides: &'a HashMap<String, ModelPrice>,
+    /// Header/menu snapshot for the ACP backend.
+    pub acp_menu: Option<&'a AcpMenuView>,
+    /// Workspace root used for `@` mention suggestions.
+    pub workspace_root: Option<&'a std::path::Path>,
+    /// Explicit context window override in tokens (0 = model-name heuristic).
+    pub context_window_override: u64,
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {
@@ -205,10 +403,6 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         (false, false, UiLocale::En) => "Chat",
         (false, false, UiLocale::Zh) => "聊天",
     };
-    let new_tip = match locale {
-        UiLocale::En => "New chat",
-        UiLocale::Zh => "新对话",
-    };
     let history_tip = match (opts.history_mode, locale) {
         (true, UiLocale::En) => "Back to chat",
         (true, UiLocale::Zh) => "返回对话",
@@ -234,8 +428,37 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let disabled = session.streaming;
     let mut top_children = vec![bold_text(title)];
     top_children.push(json!({ "type": "box", "grow": true, "children": [] }));
+    let menu_items = new_menu_items(opts.acp_menu, locale);
+    let menu_options: Vec<Value> = menu_items
+        .iter()
+        .map(|item| {
+            let mut entry = json!({ "label": item.label });
+            if let Some(group) = &item.group {
+                entry["group"] = json!(group);
+            }
+            if let Some(note) = &item.note {
+                entry["note"] = json!(note);
+            }
+            entry
+        })
+        .collect();
+    let new_tip = match locale {
+        UiLocale::En => "New chat / ACP sessions",
+        UiLocale::Zh => "新建聊天 / ACP 会话",
+    };
+    let mut menu = json!({
+        "type": "select",
+        "id": "new_menu",
+        "kind": "menu",
+        "compact": true,
+        "icon": "winc:add",
+        "options": menu_options,
+        "opens": "down",
+        "tooltip": new_tip
+    });
+    menu["disabled"] = json!(disabled);
+    top_children.push(menu);
     let mut icons = vec![
-        ("new", "winc:add", new_tip),
         ("history", "winc:history", history_tip),
         ("settings", "winc:settings", settings_tip),
     ];
@@ -575,6 +798,32 @@ fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
     labels.iter().map(|s| (*s).to_owned()).collect()
 }
 
+fn template_labels(locale: UiLocale) -> Vec<String> {
+    let auto = match locale {
+        UiLocale::En => "Auto (match model name)",
+        UiLocale::Zh => "自动（按模型名匹配）",
+    };
+    let mut labels = vec![auto.to_owned()];
+    labels.extend(TEMPLATE_VALUES.iter().skip(1).map(|s| (*s).to_owned()));
+    labels
+}
+
+fn context_size_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Compact", "Balanced", "Large"],
+        UiLocale::Zh => &["精简", "均衡", "大"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn multiline_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Auto", "Always", "Never"],
+        UiLocale::Zh => &["自动", "始终", "从不"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
 fn field_group(label: &str, control: Value, hint: Option<&str>) -> Value {
     let mut children = vec![muted_text(label), control];
     if let Some(hint) = hint {
@@ -721,6 +970,48 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         text_input("set_base_url", &draft.base_url, "http://localhost:11434"),
         None,
     ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Embedding model (embeddingModel)",
+            UiLocale::Zh => "嵌入模型（embeddingModel）",
+        },
+        text_input(
+            "set_embedding_model",
+            &draft.embedding_model,
+            "text-embedding-3-small / nomic-embed-text",
+        ),
+        Some(match locale {
+            UiLocale::En => "Empty disables @codebase semantic search and semantic FIM context.",
+            UiLocale::Zh => "留空关闭 @codebase 语义检索与 FIM 语义上下文。",
+        }),
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Embedding base URL (embeddingBaseUrl)",
+            UiLocale::Zh => "嵌入端点 Base URL（embeddingBaseUrl）",
+        },
+        text_input(
+            "set_embedding_base_url",
+            &draft.embedding_base_url,
+            "https://api.example.com/v1",
+        ),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Config file (configFile)",
+            UiLocale::Zh => "配置文件（configFile）",
+        },
+        text_input(
+            "set_config_file",
+            &draft.config_file,
+            ".winc-complete/config.json",
+        ),
+        Some(match locale {
+            UiLocale::En => "Optional Continue-style models/roles JSON config.",
+            UiLocale::Zh => "可选的 Continue 风格 models/roles JSON 配置。",
+        }),
+    ));
 
     let test_label = match locale {
         UiLocale::En => "Test connection",
@@ -801,6 +1092,138 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             muted_text(key_status),
             button("api_key_help", key_label, false, true, true, key_label)
         ]
+    }));
+
+    children.push(bold_text(match locale {
+        UiLocale::En => "Completion & context",
+        UiLocale::Zh => "补全与上下文",
+    }));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "FIM template",
+            UiLocale::Zh => "FIM 模板",
+        },
+        select_control(
+            "set_template",
+            template_labels(locale),
+            value_index(TEMPLATE_VALUES, &draft.template),
+            false,
+            match locale {
+                UiLocale::En => "Prompt template for custom FIM endpoints",
+                UiLocale::Zh => "自定义 FIM 端点的提示模板",
+            },
+        ),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Context size",
+            UiLocale::Zh => "上下文大小",
+        },
+        select_control(
+            "set_context_size",
+            context_size_labels(locale),
+            value_index(CONTEXT_SIZE_VALUES, &draft.context_size),
+            false,
+            match locale {
+                UiLocale::En => "Inline completion context budget",
+                UiLocale::Zh => "行内补全上下文预算",
+            },
+        ),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Multiline completions",
+            UiLocale::Zh => "多行补全",
+        },
+        select_control(
+            "set_multiline",
+            multiline_labels(locale),
+            value_index(MULTILINE_VALUES, &draft.multiline),
+            false,
+            match locale {
+                UiLocale::En => "Whether inline completions may span lines",
+                UiLocale::Zh => "行内补全是否允许跨行",
+            },
+        ),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Debounce (ms)",
+            UiLocale::Zh => "防抖（毫秒）",
+        },
+        text_input("set_debounce_ms", &draft.debounce_ms, "250"),
+        Some(match locale {
+            UiLocale::En => "50–3000 ms between a keystroke and an auto completion request.",
+            UiLocale::Zh => "按键后到自动补全请求的延迟（50–3000 毫秒）。",
+        }),
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Completion candidates (1–4)",
+            UiLocale::Zh => "补全候选数（1–4）",
+        },
+        text_input("set_candidates", &draft.candidates, "1"),
+        Some(match locale {
+            UiLocale::En => "Cycle multiple candidates with Alt+] / Alt+[.",
+            UiLocale::Zh => "可用 Alt+] / Alt+[ 在多个候选间切换。",
+        }),
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Disabled languages",
+            UiLocale::Zh => "禁用语言",
+        },
+        text_input(
+            "set_disabled_languages",
+            &draft.disabled_languages,
+            "markdown,plaintext",
+        ),
+        Some(match locale {
+            UiLocale::En => {
+                "Comma-separated language ids with automatic inline completion disabled."
+            }
+            UiLocale::Zh => "以逗号分隔的语言 id，这些语言禁用自动行内补全。",
+        }),
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Context window override (tokens)",
+            UiLocale::Zh => "上下文窗口覆盖（Token）",
+        },
+        text_input("set_context_window", &draft.context_window, "0"),
+        Some(match locale {
+            UiLocale::En => "0 uses the model-name heuristic; also trims old history to fit.",
+            UiLocale::Zh => "0 表示按模型名启发式判断；同时用于裁剪过旧历史以适配预算。",
+        }),
+    ));
+    children.push(json!({
+        "type": "checkbox",
+        "id": "set_terminal_context",
+        "label": match locale {
+            UiLocale::En => "Terminal context (include recent command output in FIM)",
+            UiLocale::Zh => "终端上下文（把最近命令输出加入 FIM）",
+        },
+        "value": draft.terminal_context,
+        "tooltip": match locale {
+            UiLocale::En => "Append recent approved run_command output to inline completion context",
+            UiLocale::Zh => "把最近一次已批准 run_command 的输出附加到行内补全上下文",
+        }
+    }));
+    children.push(json!({
+        "type": "checkbox",
+        "id": "set_clipboard_context",
+        "label": match locale {
+            UiLocale::En => "Clipboard context (include clipboard text in FIM)",
+            UiLocale::Zh => "剪贴板上下文（把剪贴板文本加入 FIM）",
+        },
+        "value": draft.clipboard_context,
+        "tooltip": match locale {
+            UiLocale::En => "Disabled by default because the clipboard may contain sensitive text",
+            UiLocale::Zh => "默认关闭，因为剪贴板可能含敏感内容",
+        }
     }));
 
     children.push(bold_text(match locale {
@@ -1813,6 +2236,66 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     })
 }
 
+/// `@` mention suggestion palette shown above the composer while typing a mention token.
+pub fn mention_panel_node(
+    session: &ChatSession,
+    workspace_root: Option<&std::path::Path>,
+    locale: UiLocale,
+) -> Value {
+    let empty = json!({
+        "type": "box",
+        "id": "mention_panel",
+        "children": []
+    });
+    if session.streaming {
+        return empty;
+    }
+    let cursor = session.draft.chars().count();
+    let Some((_, _, suggestions)) =
+        crate::chat::mentions::mention_suggestions(workspace_root, &session.draft, cursor)
+    else {
+        return empty;
+    };
+    if suggestions.is_empty() {
+        return empty;
+    }
+    let mut children = Vec::new();
+    for (index, suggestion) in suggestions.iter().take(8).enumerate() {
+        let detail = suggestion.detail.trim();
+        let detail = if detail.is_empty() {
+            match locale {
+                UiLocale::En => "Insert mention",
+                UiLocale::Zh => "插入引用",
+            }
+        } else {
+            detail
+        };
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 6,
+            "children": [
+                button(
+                    &format!("mention:{index}"),
+                    &suggestion.label,
+                    false,
+                    true,
+                    true,
+                    detail
+                ),
+                muted_text(detail)
+            ]
+        }));
+    }
+    json!({
+        "type": "box",
+        "id": "mention_panel",
+        "style": "card",
+        "gap": 2,
+        "children": children
+    })
+}
+
 fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
@@ -1946,6 +2429,28 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             children.push(muted_text(&text));
         }
     }
+    if let Some(usage) = opts.acp_menu.and_then(|menu| menu.usage.as_ref()) {
+        if usage.size > 0 {
+            let percent = ((usage.used as u128 * 100 + (usage.size as u128) / 2)
+                / usage.size as u128)
+                .min(100);
+            let base = match locale {
+                UiLocale::En => format!(
+                    "ACP usage: {} / {} tokens ({}%)",
+                    usage.used, usage.size, percent
+                ),
+                UiLocale::Zh => format!(
+                    "ACP 用量：{} / {} Token（{}%）",
+                    usage.used, usage.size, percent
+                ),
+            };
+            let line = match &usage.cost {
+                Some(cost) if !cost.trim().is_empty() => format!("{base} · {cost}"),
+                _ => base,
+            };
+            children.push(muted_text(&line));
+        }
+    }
 
     children.push(json!({
         "type": "box",
@@ -1962,6 +2467,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     }));
 
     children.push(slash_panel_node(session, locale));
+    children.push(mention_panel_node(session, opts.workspace_root, locale));
 
     let mut command_list = "/explain /fix /test /doc /refactor /compact /clear /help".to_owned();
     if !session.custom_commands.is_empty() {
@@ -2211,7 +2717,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             .split_once('/')
             .map(|(_, m)| m)
             .unwrap_or(opts.model_label);
-        let status = cost::context_status(current_model, used_tokens);
+        let status = cost::context_usage(current_model, opts.context_window_override, used_tokens);
         children.push(muted_text(&cost::format_context_hint(
             &status,
             locale == UiLocale::Zh,
@@ -2302,6 +2808,9 @@ mod tests {
             connection_test: None,
             todo_items: &[],
             pricing_overrides: &EMPTY_PRICING,
+            acp_menu: None,
+            workspace_root: None,
+            context_window_override: 0,
         }
     }
 
@@ -2601,5 +3110,83 @@ mod tests {
         assert!(text.contains("\"disabled\":false"), "{text}");
         assert!(text.contains("ACP commands"), "{text}");
         set_acp_view(None);
+    }
+
+    #[test]
+    fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
+        let menu = AcpMenuView {
+            enabled: true,
+            agent_mode: true,
+            session_id: Some("s1".into()),
+            sessions: vec![
+                AcpSessionView {
+                    id: "s1".into(),
+                    title: Some("Session One".into()),
+                    updated: Some("2026-12-31T10:00:00Z".into()),
+                    cwd: "/w".into(),
+                },
+                AcpSessionView {
+                    id: "s2".into(),
+                    title: None,
+                    updated: None,
+                    cwd: "/w".into(),
+                },
+            ],
+            auth_methods: vec![AcpAuthMethodView {
+                id: "oauth".into(),
+                name: "OAuth".into(),
+                description: "Sign in".into(),
+            }],
+            can_load: true,
+            can_resume: false,
+            can_list: true,
+            can_close: true,
+            can_delete: true,
+            usage: Some(AcpUsageView {
+                used: 1000,
+                size: 4000,
+                cost: Some("0.25 USD".into()),
+            }),
+        };
+        let items = new_menu_items(Some(&menu), UiLocale::En);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels[0], "New chat");
+        assert!(labels.contains(&"New ACP conversation"));
+        assert!(labels.contains(&"Refresh ACP sessions"));
+        assert!(labels.contains(&"Session One"));
+        assert!(labels.contains(&"s2"));
+        assert!(labels.contains(&"Close current ACP session"));
+        assert!(labels.contains(&"Delete current ACP session"));
+        assert!(labels.contains(&"Sign in to ACP agent…"));
+        let load = items
+            .iter()
+            .find(|item| item.label == "Session One")
+            .unwrap();
+        assert_eq!(
+            load.action,
+            NewMenuAction::LoadAcpSession {
+                id: "s1".into(),
+                cwd: "/w".into(),
+                load: true
+            }
+        );
+
+        let s = sample_session();
+        let mut opts = base_opts("ACP · Claude", UiLocale::En);
+        opts.acp_menu = Some(&menu);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"new_menu\""), "{text}");
+        assert!(text.contains("\"kind\":\"menu\""), "{text}");
+        assert!(text.contains("\"icon\":\"winc:add\""), "{text}");
+        assert!(text.contains("ACP sessions"), "{text}");
+        assert!(
+            text.contains("ACP usage: 1000 / 4000 tokens (25%) · 0.25 USD"),
+            "{text}"
+        );
+
+        // Without the ACP backend only the plain New chat entry remains.
+        let plain = new_menu_items(None, UiLocale::Zh);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].label, "新建聊天");
     }
 }

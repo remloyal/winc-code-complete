@@ -411,6 +411,46 @@ impl Engine {
         }
     }
 
+    fn acp_set_notice(&mut self, en: &str, zh: &str) {
+        let message = self.acp_text(en, zh);
+        self.chat.session.notice = Some(message);
+    }
+
+    /// Reports why an ACP control request cannot run and repaints the panel when open.
+    fn acp_unavailable(&mut self, en: &str, zh: &str) -> bool {
+        self.acp_set_notice(en, zh);
+        if self.chat.open {
+            self.render_chat_full();
+        }
+        false
+    }
+
+    /// Discards streaming turn, thought, error and usage state of the ACP session.
+    fn acp_clear_turn_state(&mut self) {
+        self.chat.acp_permission = None;
+        self.chat.session.streaming = false;
+        self.chat.session.stream_buf.clear();
+        self.chat.session.last_error = None;
+        self.chat.agent_turn_active = false;
+        self.chat.agent_steps = 0;
+        self.chat.pending_tool_calls.clear();
+        self.chat.pending_approval = None;
+        self.chat.pending_apply_target = None;
+        self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.thought.clear();
+            rt.usage = None;
+        }
+    }
+
+    /// Builds the ACP `mcpServers` entries from the workspace MCP config.
+    fn acp_workspace_mcp_servers(&self) -> Vec<Value> {
+        self.workspace_root
+            .as_deref()
+            .map(crate::mcp::workspace_mcp_servers)
+            .unwrap_or_default()
+    }
+
     /// Mirrors the active ACP session state into the page snapshot used by the renderer.
     fn sync_acp_view(&self) {
         let view = if self.config.agent_backend == crate::config::AgentBackend::Acp
@@ -545,18 +585,26 @@ impl Engine {
     /// Calls `session/list` when the agent advertises the capability.
     #[allow(dead_code)]
     pub fn acp_list_sessions(&mut self, cwd: String, cursor: Option<String>) -> bool {
-        let Some(rt) = self.chat.acp.as_ref() else {
-            return false;
+        let Some((supported, conn)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.capabilities.list, rt.conn.clone()))
+        else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
-        if !rt.capabilities.list {
-            return false;
+        if !supported {
+            return self.acp_unavailable(
+                "The ACP agent does not support listing sessions.",
+                "ACP agent 不支持列出会话。",
+            );
         }
-        let conn = rt.conn.clone();
         let worker_tx = self.worker_tx.clone();
+        let append = cursor.as_deref().is_some_and(|cursor| !cursor.is_empty());
         thread::spawn(move || {
             let result = crate::acp::session_list(&conn, &cwd, cursor.as_deref());
             let _ = worker_tx.send(WorkerEvent::Acp {
-                event: AcpEvent::ListDone { result },
+                event: AcpEvent::ListDone { result, append },
             });
         });
         true
@@ -576,15 +624,45 @@ impl Engine {
 
     #[allow(dead_code)]
     fn acp_reopen_session(&mut self, session_id: String, cwd: String, load: bool) -> bool {
-        let Some(rt) = self.chat.acp.as_ref() else {
-            return false;
+        let Some((supported, conn)) = self.chat.acp.as_ref().map(|rt| {
+            (
+                if load {
+                    rt.capabilities.load
+                } else {
+                    rt.capabilities.resume
+                },
+                rt.conn.clone(),
+            )
+        }) else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
-        if (load && !rt.capabilities.load) || (!load && !rt.capabilities.resume) {
-            return false;
+        if !supported {
+            return if load {
+                self.acp_unavailable(
+                    "The ACP agent does not support loading sessions.",
+                    "ACP agent 不支持加载会话。",
+                )
+            } else {
+                self.acp_unavailable(
+                    "The ACP agent does not support resuming sessions.",
+                    "ACP agent 不支持恢复会话。",
+                )
+            };
         }
-        let conn = rt.conn.clone();
+        let mcp_servers = self.acp_workspace_mcp_servers();
         if let Some(rt) = self.chat.acp.as_mut() {
+            rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
+                session_id: rt.session_id.clone(),
+                modes: rt.modes.clone(),
+                config_options: rt.config_options.clone(),
+                commands: rt.commands.clone(),
+                usage: rt.usage.clone(),
+                thought: rt.thought.clone(),
+            });
             rt.session_id = Some(session_id.clone());
+            rt.modes = None;
+            rt.config_options.clear();
+            rt.usage = None;
             rt.thought.clear();
         }
         self.sync_acp_view();
@@ -602,9 +680,9 @@ impl Engine {
         };
         thread::spawn(move || {
             let result = if load {
-                crate::acp::session_load(&conn, &session_id, &cwd)
+                crate::acp::session_load(&conn, &session_id, &cwd, &mcp_servers)
             } else {
-                crate::acp::session_resume(&conn, &session_id, &cwd)
+                crate::acp::session_resume(&conn, &session_id, &cwd, &mcp_servers)
             };
             let _ = worker_tx.send(WorkerEvent::Acp {
                 event: AcpEvent::ControlDone { kind, result },
@@ -617,13 +695,20 @@ impl Engine {
     /// Calls `session/close` when the agent advertises the capability.
     #[allow(dead_code)]
     pub fn acp_close_session(&mut self, session_id: String) -> bool {
-        let Some(rt) = self.chat.acp.as_ref() else {
-            return false;
+        let Some((supported, conn)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.capabilities.close, rt.conn.clone()))
+        else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
-        if !rt.capabilities.close {
-            return false;
+        if !supported {
+            return self.acp_unavailable(
+                "The ACP agent does not support closing sessions.",
+                "ACP agent 不支持关闭会话。",
+            );
         }
-        let conn = rt.conn.clone();
         let worker_tx = self.worker_tx.clone();
         let kind = crate::acp::ControlKind::Close(session_id.clone());
         thread::spawn(move || {
@@ -638,13 +723,20 @@ impl Engine {
     /// Calls `session/delete` when the agent advertises the capability.
     #[allow(dead_code)]
     pub fn acp_delete_session(&mut self, session_id: String) -> bool {
-        let Some(rt) = self.chat.acp.as_ref() else {
-            return false;
+        let Some((supported, conn)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.capabilities.delete, rt.conn.clone()))
+        else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
-        if !rt.capabilities.delete {
-            return false;
+        if !supported {
+            return self.acp_unavailable(
+                "The ACP agent does not support deleting sessions.",
+                "ACP agent 不支持删除会话。",
+            );
         }
-        let conn = rt.conn.clone();
         let worker_tx = self.worker_tx.clone();
         let kind = crate::acp::ControlKind::Delete(session_id.clone());
         thread::spawn(move || {
@@ -659,10 +751,9 @@ impl Engine {
     /// Calls `authenticate` for one of the sign-in methods of `initialize`.
     #[allow(dead_code)]
     pub fn acp_authenticate(&mut self, method_id: String) -> bool {
-        let Some(rt) = self.chat.acp.as_ref() else {
-            return false;
+        let Some(conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
-        let conn = rt.conn.clone();
         let worker_tx = self.worker_tx.clone();
         let kind = crate::acp::ControlKind::Authenticate(method_id.clone());
         thread::spawn(move || {
@@ -696,6 +787,7 @@ impl Engine {
             .unwrap_or_else(|| ".".to_owned());
 
         if self.chat.acp.is_none() {
+            let mcp_servers = self.acp_workspace_mcp_servers();
             let launch = match launch_for_command(&command) {
                 Ok(launch) => launch,
                 Err(err) => {
@@ -732,12 +824,16 @@ impl Engine {
                 config_options: Vec::new(),
                 commands: Vec::new(),
                 thought: String::new(),
+                usage: None,
                 sessions: Vec::new(),
+                sessions_next: None,
+                reopen_backup: None,
             });
             page::set_acp_view(None);
             let worker_tx = self.worker_tx.clone();
             let thread_conn = conn.clone();
             let thread_cwd = cwd.clone();
+            let thread_mcp = mcp_servers;
             std::thread::spawn(move || {
                 let started = (|| -> Result<String, AcpError> {
                     let init = thread_conn.request(
@@ -759,7 +855,7 @@ impl Engine {
                     let auth_methods = crate::acp::auth_methods(&init["authMethods"]);
                     let session = thread_conn.request(
                         "session/new",
-                        json!({ "cwd": thread_cwd, "mcpServers": [] }),
+                        crate::acp::session_new_params(&thread_cwd, &thread_mcp),
                     )?;
                     let session_id = session
                         .get("sessionId")
@@ -854,6 +950,7 @@ impl Engine {
                         rt.auth_methods = auth_methods;
                         rt.modes = modes;
                         rt.config_options = config_options;
+                        rt.usage = None;
                     }
                     self.sync_acp_view();
                     if self.chat.session.streaming {
@@ -864,7 +961,7 @@ impl Engine {
             }
             AcpEvent::PromptDone { seq, result } => self.acp_prompt_done(seq, result),
             AcpEvent::ControlDone { kind, result } => self.acp_control_done(kind, result),
-            AcpEvent::ListDone { result } => self.acp_list_done(result),
+            AcpEvent::ListDone { result, append } => self.acp_list_done(result, append),
             AcpEvent::Incoming { incoming } => match incoming {
                 Incoming::Notification { method, params } => {
                     self.acp_notification(&method, &params);
@@ -983,49 +1080,44 @@ impl Engine {
                 Err(err) => self.acp_control_failed("authenticate", &err),
             },
             ControlKind::List { .. } => {}
-            ControlKind::Load { session_id, .. } | ControlKind::Resume { session_id, .. } => {
-                match result {
-                    Ok(value) => {
-                        let modes = crate::acp::session_modes(&value["modes"]);
-                        let configs = crate::acp::config_options(&value["configOptions"]);
-                        if let Some(rt) = self.chat.acp.as_mut() {
-                            if let Some(id) = value["sessionId"].as_str() {
-                                if !id.trim().is_empty() {
-                                    rt.session_id = Some(id.to_owned());
-                                }
-                            }
-                            if rt.session_id.is_none() {
-                                rt.session_id = Some(session_id);
-                            }
-                            if let Some(modes) = modes {
-                                rt.modes = Some(modes);
-                            }
-                            if !configs.is_empty() {
-                                rt.config_options = configs;
-                            }
-                            rt.thought.clear();
-                        }
-                    }
-                    Err(err) => self.acp_control_failed("load/resume", &err),
-                }
+            ControlKind::Load { session_id, .. } => {
+                self.acp_reopen_done(session_id, result, true);
+            }
+            ControlKind::Resume { session_id, .. } => {
+                self.acp_reopen_done(session_id, result, false);
             }
             ControlKind::Close(session_id) => match result {
                 Ok(_) => {
-                    if let Some(rt) = self.chat.acp.as_mut() {
-                        if rt.session_id.as_deref() == Some(session_id.as_str()) {
-                            rt.session_id = None;
-                            rt.modes = None;
-                            rt.config_options.clear();
-                            rt.thought.clear();
-                        }
+                    let current =
+                        self.chat.acp.as_ref().is_some_and(|rt| {
+                            rt.session_id.as_deref() == Some(session_id.as_str())
+                        });
+                    if current {
+                        self.acp_clear_current_session();
+                        self.chat.session.notice = Some(match self.locale {
+                            UiLocale::En => "Closed the active ACP session.".to_owned(),
+                            UiLocale::Zh => "已关闭当前 ACP 会话。".to_owned(),
+                        });
+                    } else {
+                        self.acp_set_notice("ACP session closed.", "已关闭 ACP 会话。");
                     }
                 }
                 Err(err) => self.acp_control_failed("close", &err),
             },
             ControlKind::Delete(session_id) => match result {
                 Ok(_) => {
-                    if let Some(rt) = self.chat.acp.as_mut() {
+                    let current = self.chat.acp.as_mut().is_some_and(|rt| {
                         rt.sessions.retain(|item| item.id != session_id);
+                        rt.session_id.as_deref() == Some(session_id.as_str())
+                    });
+                    if current {
+                        self.acp_clear_current_session();
+                        self.chat.session.notice = Some(match self.locale {
+                            UiLocale::En => "Deleted the active ACP session.".to_owned(),
+                            UiLocale::Zh => "已删除当前 ACP 会话。".to_owned(),
+                        });
+                    } else {
+                        self.acp_set_notice("ACP session deleted.", "已删除 ACP 会话。");
                     }
                 }
                 Err(err) => self.acp_control_failed("delete", &err),
@@ -1037,9 +1129,73 @@ impl Engine {
         }
     }
 
+    /// Applies a `session/load`/`session/resume` result, rolling back on failure.
+    fn acp_reopen_done(&mut self, session_id: String, result: Result<Value, AcpError>, load: bool) {
+        match result {
+            Ok(value) => {
+                let resolved = value["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(session_id);
+                let modes = crate::acp::session_modes(&value["modes"]);
+                let configs = crate::acp::config_options(&value["configOptions"]);
+                self.acp_clear_turn_state();
+                self.chat.session.clear_current();
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.session_id = Some(resolved);
+                    if let Some(modes) = modes {
+                        rt.modes = Some(modes);
+                    }
+                    if !configs.is_empty() {
+                        rt.config_options = configs;
+                    }
+                    rt.usage = None;
+                    rt.thought.clear();
+                    rt.reopen_backup = None;
+                }
+                if load {
+                    self.acp_set_notice("ACP session loaded.", "已加载 ACP 会话。");
+                } else {
+                    self.acp_set_notice("ACP session resumed.", "已恢复 ACP 会话。");
+                }
+            }
+            Err(err) => {
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    if let Some(backup) = rt.reopen_backup.take() {
+                        rt.session_id = backup.session_id;
+                        rt.modes = backup.modes;
+                        rt.config_options = backup.config_options;
+                        rt.commands = backup.commands;
+                        rt.usage = backup.usage;
+                        rt.thought = backup.thought;
+                    }
+                }
+                self.acp_control_failed(if load { "load" } else { "resume" }, &err);
+            }
+        }
+    }
+
+    /// Clears the active session state after its `session/close`/`session/delete` succeeds.
+    fn acp_clear_current_session(&mut self) {
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.session_id = None;
+            rt.modes = None;
+            rt.config_options.clear();
+            rt.commands.clear();
+            rt.thought.clear();
+            rt.usage = None;
+            rt.reopen_backup = None;
+        }
+        self.chat.todo_items.clear();
+        self.acp_clear_turn_state();
+    }
+
     fn acp_list_done(
         &mut self,
         result: Result<(Vec<crate::acp::ListedSession>, Option<String>), AcpError>,
+        append: bool,
     ) {
         match result {
             Ok((sessions, next)) => {
@@ -1049,8 +1205,26 @@ impl Engine {
                     next
                 );
                 if let Some(rt) = self.chat.acp.as_mut() {
-                    rt.sessions = sessions;
+                    if append {
+                        for session in sessions {
+                            if let Some(existing) =
+                                rt.sessions.iter_mut().find(|item| item.id == session.id)
+                            {
+                                *existing = session;
+                            } else {
+                                rt.sessions.push(session);
+                            }
+                        }
+                    } else {
+                        rt.sessions = sessions;
+                    }
+                    rt.sessions_next = next;
                 }
+                let total = self.chat.acp.as_ref().map_or(0, |rt| rt.sessions.len());
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!("Loaded {total} ACP session(s)."),
+                    UiLocale::Zh => format!("已加载 {total} 个 ACP 会话。"),
+                });
             }
             Err(err) => self.acp_control_failed("session/list", &err),
         }
@@ -1175,6 +1349,15 @@ impl Engine {
                             });
                         }
                     }
+                }
+                self.sync_acp_view();
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::Usage(usage) => {
+                if let Some(rt) = self.chat.acp.as_mut() {
+                    rt.usage = Some(usage);
                 }
                 self.sync_acp_view();
                 if self.chat.open {

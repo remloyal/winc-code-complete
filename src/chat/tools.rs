@@ -1,6 +1,7 @@
 //! Built-in agent tools: OpenAI/Ollama function schemas plus workspace-bounded file
 //! helpers (read/list/grep/glob/edit/create) and shell command formatting.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -127,11 +128,11 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "apply_patch",
-                "description": "Apply a single-file *** Begin Patch ... *** End Patch block (*** Update File: or *** Add File:) to the workspace. Requires user approval.",
+                "description": "Apply a *** Begin Patch ... *** End Patch block to the workspace. The block may contain multiple file sections: *** Update File: path (optionally followed by *** Move to: newpath), *** Add File: path, and *** Delete File: path. Requires user approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "patch": { "type": "string", "description": "Patch text starting with *** Begin Patch and ending with *** End Patch, containing one *** Update File: path or *** Add File: path section." }
+                        "patch": { "type": "string", "description": "Patch text starting with *** Begin Patch and ending with *** End Patch, containing one or more *** Update File:, *** Add File:, or *** Delete File: sections (at most 20 files)." }
                     },
                     "required": ["patch"]
                 }
@@ -344,7 +345,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          Rules:\n\
          - Use paths relative to the workspace root.\n\
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
-         - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
+         - Use edit_file with a unique old_string, apply_patch for multi-hunk or multi-file patches (Update File, Add File, Delete File, and Move to inside Update File), or create_file for new files.\n\
          - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
          - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
          - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\
@@ -365,10 +366,7 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         "edit_file" => format!("edit {}", clip_preview(&str_arg(args, "path"), 120)),
         "create_file" => format!("create {}", clip_preview(&str_arg(args, "path"), 120)),
         "run_command" => format!("$ {}", clip_preview(&str_arg(args, "command"), 160)),
-        "apply_patch" => match parse_patch_path(&str_arg(args, "patch")) {
-            Some(path) => format!("patch {path}"),
-            None => "apply patch".to_owned(),
-        },
+        "apply_patch" => patch_summary(&str_arg(args, "patch")),
         "get_diagnostics" => {
             format!("diagnostics {}", path_label(args))
         }
@@ -517,15 +515,13 @@ pub fn todo_summary(items: &[crate::chat::TodoItem]) -> String {
     format!("Todo list updated: {done}/{} completed.", items.len())
 }
 
-/// Extracts the target path from a `*** Begin Patch` block, for approval summaries.
+pub const MAX_PATCH_FILES: usize = 20;
+pub const MAX_PATCH_BYTES: usize = 512 * 1024;
+
+/// Extracts the first file path from a `*** Begin Patch` block, for approval summaries.
 pub fn parse_patch_path(patch: &str) -> Option<String> {
     for line in patch.lines() {
-        let trimmed = line.trim();
-        if let Some(path) = trimmed
-            .strip_prefix("*** Update File:")
-            .or_else(|| trimmed.strip_prefix("*** Add File:"))
-        {
-            let path = path.trim();
+        if let Some((_, path)) = parse_patch_file_header(line.trim()) {
             if !path.is_empty() {
                 return Some(path.to_owned());
             }
@@ -542,12 +538,52 @@ pub struct PatchHunk {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchAction {
-    Update { path: String, hunks: Vec<PatchHunk> },
-    Add { path: String, content: String },
+    Update {
+        path: String,
+        hunks: Vec<PatchHunk>,
+    },
+    Add {
+        path: String,
+        content: String,
+    },
+    Delete {
+        path: String,
+    },
+    Move {
+        path: String,
+        to: String,
+        hunks: Vec<PatchHunk>,
+    },
 }
 
-/// Parses a single-file `*** Begin Patch` block (Aider/Continue patch format).
-pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchSectionKind {
+    Update,
+    Add,
+    Delete,
+}
+
+fn parse_patch_file_header(trimmed: &str) -> Option<(PatchSectionKind, &str)> {
+    let (kind, rest) = if let Some(rest) = trimmed.strip_prefix("*** Update File:") {
+        (PatchSectionKind::Update, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("*** Add File:") {
+        (PatchSectionKind::Add, rest)
+    } else {
+        let rest = trimmed.strip_prefix("*** Delete File:")?;
+        (PatchSectionKind::Delete, rest)
+    };
+    Some((kind, rest.trim()))
+}
+
+/// Parses one or more file sections from a `*** Begin Patch` block, keeping section order.
+/// The key of each entry is the section's source path.
+pub fn parse_apply_patch_files(patch: &str) -> Result<Vec<(String, PatchAction)>, String> {
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err(format!(
+            "patch is too large (max {} KB)",
+            MAX_PATCH_BYTES / 1024
+        ));
+    }
     let lines: Vec<&str> = patch.lines().collect();
     let begin = lines
         .iter()
@@ -561,61 +597,126 @@ pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
         return Err("empty patch".to_owned());
     }
     let body = &lines[begin + 1..end];
-    let mut header: Option<(String, &str)> = None;
-    for line in body {
-        let trimmed = line.trim();
-        if let Some(path) = trimmed
-            .strip_prefix("*** Update File:")
-            .or_else(|| trimmed.strip_prefix("*** Add File:"))
-        {
-            if header.is_some() {
-                return Err("only one file per patch is supported".to_owned());
-            }
-            let path = path.trim();
-            if path.is_empty() {
-                return Err("patch file path is required".to_owned());
-            }
-            header = Some((path.to_owned(), trimmed));
-        }
-    }
-    let (path, kind) =
-        header.ok_or_else(|| "missing *** Update File: or *** Add File:".to_owned())?;
-    let start = body
-        .iter()
-        .position(|l| {
-            l.trim().starts_with("*** Update File:") || l.trim().starts_with("*** Add File:")
-        })
-        .unwrap_or(0);
-    let content_lines = &body[start + 1..];
-
-    if kind.starts_with("*** Add File:") {
-        let mut added = Vec::new();
-        for line in content_lines {
-            let trimmed = line.trim_end_matches('\r');
-            if let Some(rest) = trimmed.strip_prefix('+') {
-                added.push(rest.to_owned());
-            } else if trimmed.trim().is_empty() || trimmed.starts_with("***") {
-                continue;
-            } else {
-                return Err("*** Add File: lines must start with '+'".to_owned());
-            }
-        }
-        if added.is_empty() {
-            return Err("*** Add File: has no content".to_owned());
-        }
-        let mut content = added.join("\n");
-        content.push('\n');
-        return Ok((path.clone(), PatchAction::Add { path, content }));
+    if body.iter().all(|l| l.trim().is_empty()) {
+        return Err("empty patch".to_owned());
     }
 
-    let mut hunks: Vec<PatchHunk> = Vec::new();
-    let mut current = PatchHunk {
-        old: Vec::new(),
-        new: Vec::new(),
-    };
-    for line in content_lines {
+    let mut sections: Vec<(PatchSectionKind, String, usize, usize)> = Vec::new();
+    let mut open: Option<(PatchSectionKind, String, usize)> = None;
+    for (idx, line) in body.iter().enumerate() {
+        if let Some((kind, path)) = parse_patch_file_header(line.trim()) {
+            if let Some((prev_kind, prev_path, prev_start)) = open.take() {
+                sections.push((prev_kind, prev_path, prev_start, idx));
+            }
+            open = Some((kind, path.to_owned(), idx + 1));
+        }
+    }
+    if let Some((kind, path, start)) = open {
+        sections.push((kind, path, start, body.len()));
+    }
+    if sections.is_empty() {
+        return Err("missing *** Update File:, *** Add File:, or *** Delete File:".to_owned());
+    }
+    if sections.len() > MAX_PATCH_FILES {
+        return Err(format!("patch has too many files (max {MAX_PATCH_FILES})"));
+    }
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for (_, path, _, _) in &sections {
+        if path.is_empty() {
+            return Err("patch file path is required".to_owned());
+        }
+        if !seen_paths.insert(path.clone()) {
+            return Err(format!("duplicate file path in patch: {path}"));
+        }
+    }
+
+    let mut out = Vec::with_capacity(sections.len());
+    for (kind, path, start, end) in sections {
+        let content = &body[start..end];
+        let action = match kind {
+            PatchSectionKind::Update => parse_update_section(&path, content)?,
+            PatchSectionKind::Add => parse_add_section(&path, content)?,
+            PatchSectionKind::Delete => parse_delete_section(&path, content)?,
+        };
+        if let PatchAction::Move { to, .. } = &action {
+            if to == &path {
+                return Err("*** Move to: must differ from the source path".to_owned());
+            }
+            if !seen_paths.insert(to.clone()) {
+                return Err(format!("duplicate file path in patch: {to}"));
+            }
+        }
+        out.push((path, action));
+    }
+    Ok(out)
+}
+
+fn parse_add_section(path: &str, lines: &[&str]) -> Result<PatchAction, String> {
+    let mut added = Vec::new();
+    for line in lines {
         let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().starts_with("*** Move to:") {
+            return Err("*** Move to: is only supported after *** Update File:".to_owned());
+        }
+        if let Some(rest) = trimmed.strip_prefix('+') {
+            added.push(rest.to_owned());
+        } else if trimmed.trim().is_empty() || trimmed.starts_with("***") {
+            continue;
+        } else {
+            return Err("*** Add File: lines must start with '+'".to_owned());
+        }
+    }
+    if added.is_empty() {
+        return Err("*** Add File: has no content".to_owned());
+    }
+    let mut content = added.join("\n");
+    content.push('\n');
+    Ok(PatchAction::Add {
+        path: path.to_owned(),
+        content,
+    })
+}
+
+fn parse_delete_section(path: &str, lines: &[&str]) -> Result<PatchAction, String> {
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("*** Move to:") {
+            return Err("*** Move to: is only supported after *** Update File:".to_owned());
+        }
+        return Err("*** Delete File: does not accept content lines".to_owned());
+    }
+    Ok(PatchAction::Delete {
+        path: path.to_owned(),
+    })
+}
+
+fn parse_update_section(path: &str, lines: &[&str]) -> Result<PatchAction, String> {
+    let mut to: Option<String> = None;
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    let mut current = PatchHunk::default();
+    let mut has_content = false;
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.trim().strip_prefix("*** Move to:") {
+            if to.is_some() {
+                return Err("duplicate *** Move to: line".to_owned());
+            }
+            if has_content {
+                return Err("*** Move to: must appear before patch hunks".to_owned());
+            }
+            let dest = rest.trim();
+            if dest.is_empty() {
+                return Err("patch move target path is required".to_owned());
+            }
+            to = Some(dest.to_owned());
+            continue;
+        }
         if trimmed.starts_with("@@") {
+            has_content = true;
             if !current.old.is_empty() || !current.new.is_empty() {
                 hunks.push(std::mem::take(&mut current));
             }
@@ -624,6 +725,7 @@ pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
         if trimmed.starts_with("***") {
             continue;
         }
+        has_content = true;
         if let Some(rest) = trimmed.strip_prefix('-') {
             current.old.push(rest.to_owned());
         } else if let Some(rest) = trimmed.strip_prefix('+') {
@@ -641,10 +743,53 @@ pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
     if !current.old.is_empty() || !current.new.is_empty() {
         hunks.push(current);
     }
+    if let Some(to) = to {
+        return Ok(PatchAction::Move {
+            path: path.to_owned(),
+            to,
+            hunks,
+        });
+    }
     if hunks.is_empty() {
         return Err("patch has no hunks".to_owned());
     }
-    Ok((path.clone(), PatchAction::Update { path, hunks }))
+    Ok(PatchAction::Update {
+        path: path.to_owned(),
+        hunks,
+    })
+}
+
+/// Parses a single-file `*** Begin Patch` block (Aider/Continue patch format).
+pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
+    let mut files = parse_apply_patch_files(patch)?;
+    if files.len() > 1 {
+        return Err("only one file per patch is supported".to_owned());
+    }
+    files.pop().ok_or_else(|| "empty patch".to_owned())
+}
+
+/// Short approval summary for an `apply_patch` call.
+pub fn patch_summary(patch: &str) -> String {
+    match parse_apply_patch_files(patch) {
+        Ok(files) if files.len() == 1 => format!("patch {}", files[0].0),
+        Ok(files) => {
+            let shown: Vec<&str> = files
+                .iter()
+                .take(2)
+                .map(|(path, _)| path.as_str())
+                .collect();
+            let more = if files.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            };
+            format!("{} files: {}{}", files.len(), shown.join(", "), more)
+        }
+        Err(_) => match parse_patch_path(patch) {
+            Some(path) => format!("patch {path}"),
+            None => "apply patch".to_owned(),
+        },
+    }
 }
 
 /// Applies parsed `PatchAction::Update` hunks to `current`, requiring each old block to be unique.
@@ -1465,6 +1610,246 @@ mod tests {
             }
         );
         assert!(parse_apply_patch("no markers").is_err());
+    }
+
+    #[test]
+    fn parses_multi_file_patches_in_order() {
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Add File: src/new.rs\n",
+            "+pub fn added() {}\n",
+            "*** Update File: src/main.rs\n",
+            "@@\n",
+            " fn main() {\n",
+            "-    println!(\"hi\");\n",
+            "+    println!(\"hello\");\n",
+            " }\n",
+            "*** Delete File: old.txt\n",
+            "*** Update File: src/lib.rs\n",
+            "*** Move to: src/core.rs\n",
+            "@@\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(parse_patch_path(patch).as_deref(), Some("src/new.rs"));
+        let files = parse_apply_patch_files(patch).unwrap();
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["src/new.rs", "src/main.rs", "old.txt", "src/lib.rs"]
+        );
+        assert_eq!(
+            files[0].1,
+            PatchAction::Add {
+                path: "src/new.rs".into(),
+                content: "pub fn added() {}\n".into()
+            }
+        );
+        let PatchAction::Update { path, hunks } = &files[1].1 else {
+            panic!("expected update");
+        };
+        assert_eq!(path, "src/main.rs");
+        assert_eq!(
+            apply_patch_hunks("fn main() {\n    println!(\"hi\");\n}\n", hunks).unwrap(),
+            "fn main() {\n    println!(\"hello\");\n}\n"
+        );
+        assert_eq!(
+            files[2].1,
+            PatchAction::Delete {
+                path: "old.txt".into()
+            }
+        );
+        assert_eq!(
+            files[3].1,
+            PatchAction::Move {
+                path: "src/lib.rs".into(),
+                to: "src/core.rs".into(),
+                hunks: vec![PatchHunk {
+                    old: vec!["let x = 1;".into()],
+                    new: vec!["let x = 2;".into()],
+                }],
+            }
+        );
+        assert_eq!(
+            parse_apply_patch(patch).unwrap_err(),
+            "only one file per patch is supported"
+        );
+    }
+
+    #[test]
+    fn parses_renames_and_single_file_compatibility() {
+        let rename = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/old.rs\n",
+            "*** Move to: src/new.rs\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(parse_patch_path(rename).as_deref(), Some("src/old.rs"));
+        let (path, action) = parse_apply_patch(rename).unwrap();
+        assert_eq!(path, "src/old.rs");
+        assert_eq!(
+            action,
+            PatchAction::Move {
+                path: "src/old.rs".into(),
+                to: "src/new.rs".into(),
+                hunks: vec![],
+            }
+        );
+        let delete = concat!(
+            "*** Begin Patch\n",
+            "*** Delete File: obsolete.txt\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(parse_patch_path(delete).as_deref(), Some("obsolete.txt"));
+        assert_eq!(
+            parse_apply_patch(delete).unwrap(),
+            (
+                "obsolete.txt".into(),
+                PatchAction::Delete {
+                    path: "obsolete.txt".into()
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_multi_file_patches() {
+        let duplicate = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "@@\n",
+            "-a\n",
+            "+b\n",
+            "*** Update File: a.rs\n",
+            "@@\n",
+            "-c\n",
+            "+d\n",
+            "*** End Patch\n"
+        );
+        assert!(parse_apply_patch_files(duplicate)
+            .unwrap_err()
+            .contains("duplicate file path"));
+
+        let empty_path = concat!(
+            "*** Begin Patch\n",
+            "*** Update File:\n",
+            "@@\n",
+            "-a\n",
+            "+b\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(
+            parse_apply_patch_files(empty_path).unwrap_err(),
+            "patch file path is required"
+        );
+
+        let missing_end = concat!("*** Begin Patch\n", "*** Add File: a.txt\n", "+a\n");
+        assert!(parse_apply_patch_files(missing_end)
+            .unwrap_err()
+            .contains("*** End Patch"));
+
+        let delete_with_content = concat!(
+            "*** Begin Patch\n",
+            "*** Delete File: a.txt\n",
+            "+sneaky\n",
+            "*** End Patch\n"
+        );
+        assert!(parse_apply_patch_files(delete_with_content)
+            .unwrap_err()
+            .contains("does not accept content lines"));
+
+        let empty = "*** Begin Patch\n*** End Patch\n";
+        assert_eq!(parse_apply_patch_files(empty).unwrap_err(), "empty patch");
+
+        let mut many = String::from("*** Begin Patch\n");
+        for i in 0..=MAX_PATCH_FILES {
+            many.push_str(&format!("*** Add File: f{i}.txt\n+x\n"));
+        }
+        many.push_str("*** End Patch\n");
+        assert!(parse_apply_patch_files(&many)
+            .unwrap_err()
+            .contains("too many files"));
+
+        let mut huge = String::from("*** Begin Patch\n*** Add File: a.txt\n+");
+        huge.push_str(&"x".repeat(MAX_PATCH_BYTES));
+        huge.push_str("\n*** End Patch\n");
+        assert!(parse_apply_patch_files(&huge)
+            .unwrap_err()
+            .contains("too large"));
+
+        let move_same = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "*** Move to: a.rs\n",
+            "*** End Patch\n"
+        );
+        assert!(parse_apply_patch_files(move_same)
+            .unwrap_err()
+            .contains("must differ"));
+
+        let no_hunks = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(
+            parse_apply_patch_files(no_hunks).unwrap_err(),
+            "patch has no hunks"
+        );
+
+        let add_empty = concat!(
+            "*** Begin Patch\n",
+            "*** Add File: a.txt\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(
+            parse_apply_patch_files(add_empty).unwrap_err(),
+            "*** Add File: has no content"
+        );
+    }
+
+    #[test]
+    fn summarizes_single_and_multi_file_patches() {
+        let single = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/main.rs\n",
+            "@@\n",
+            "-a\n",
+            "+b\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(patch_summary(single), "patch src/main.rs");
+        assert_eq!(
+            summarize_args("apply_patch", &json!({ "patch": single })),
+            "patch src/main.rs"
+        );
+        let multi = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: a.rs\n",
+            "@@\n",
+            "-a\n",
+            "+b\n",
+            "*** Delete File: b.rs\n",
+            "*** Add File: c.rs\n",
+            "+c\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(patch_summary(multi), "3 files: a.rs, b.rs, ...");
+        assert_eq!(
+            summarize_args("apply_patch", &json!({ "patch": multi })),
+            "3 files: a.rs, b.rs, ..."
+        );
+        let two = concat!(
+            "*** Begin Patch\n",
+            "*** Add File: a.rs\n",
+            "+a\n",
+            "*** Delete File: b.rs\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(patch_summary(two), "2 files: a.rs, b.rs");
+        assert_eq!(patch_summary("not a patch"), "apply patch");
+        assert_eq!(summarize_args("apply_patch", &json!({})), "apply patch");
     }
 
     #[test]

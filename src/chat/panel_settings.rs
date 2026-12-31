@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AgentBackend, ApprovalPolicy, PluginConfig, Provider};
+use crate::config::{
+    AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig, Provider,
+};
 
 pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
 pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
@@ -37,6 +39,30 @@ pub struct SavedPanelSettings {
     pub acp_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debounce_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_languages: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard_context: Option<bool>,
 }
 
 impl SavedPanelSettings {
@@ -51,6 +77,18 @@ impl SavedPanelSettings {
             && self.agent_backend.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
+            && self.context_size.is_none()
+            && self.template.is_none()
+            && self.multiline.is_none()
+            && self.debounce_ms.is_none()
+            && self.candidates.is_none()
+            && self.context_window.is_none()
+            && self.disabled_languages.is_none()
+            && self.config_file.is_none()
+            && self.embedding_model.is_none()
+            && self.embedding_base_url.is_none()
+            && self.terminal_context.is_none()
+            && self.clipboard_context.is_none()
     }
 
     pub fn load() -> Option<Self> {
@@ -109,7 +147,79 @@ impl SavedPanelSettings {
         if let Some(value) = &self.acp_command {
             config.acp_command = value.trim().to_owned();
         }
+        if let Some(value) = &self.context_size {
+            config.context_size = ContextSize::parse(value);
+        }
+        if let Some(value) = &self.template {
+            config.template = normalize_template(value);
+        }
+        if let Some(value) = &self.multiline {
+            config.multiline = MultilineMode::parse(value);
+        }
+        if let Some(value) = self.debounce_ms {
+            config.debounce_ms = value.clamp(50, 3000);
+        }
+        if let Some(value) = self.candidates {
+            config.candidate_count = value.clamp(1, 4);
+        }
+        if let Some(value) = self.context_window {
+            config.context_window = value;
+        }
+        if let Some(value) = &self.disabled_languages {
+            config.disabled_languages = parse_languages(value);
+        }
+        if let Some(value) = &self.config_file {
+            config.config_file = value.trim().to_owned();
+        }
+        if let Some(value) = &self.embedding_model {
+            config.embedding_model = value.trim().to_owned();
+        }
+        if let Some(value) = &self.embedding_base_url {
+            config.embedding_base_url = normalize_url(value);
+        }
+        if let Some(value) = self.terminal_context {
+            config.terminal_context = value;
+        }
+        if let Some(value) = self.clipboard_context {
+            config.clipboard_context = value;
+        }
     }
+}
+
+fn normalize_template(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "auto".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
+fn parse_languages(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn join_languages(languages: &[String]) -> String {
+    languages.join(", ")
+}
+
+fn parse_candidates(raw: &str) -> Option<usize> {
+    raw.trim().parse::<usize>().ok().map(|n| n.clamp(1, 4))
+}
+
+fn parse_debounce(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().map(|n| n.clamp(50, 3000))
+}
+
+fn parse_context_window(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
 }
 
 /// Removes the stored in-page overrides file.
@@ -148,6 +258,24 @@ pub struct SettingsDraft {
     pub agent_backend: String,
     pub acp_agent: String,
     pub acp_command: String,
+    pub context_size: String,
+    pub template: String,
+    pub multiline: String,
+    pub debounce_ms: String,
+    pub candidates: String,
+    pub context_window: String,
+    pub disabled_languages: String,
+    pub config_file: String,
+    pub embedding_model: String,
+    pub embedding_base_url: String,
+    pub terminal_context: bool,
+    pub clipboard_context: bool,
+}
+
+impl Default for SettingsDraft {
+    fn default() -> Self {
+        Self::from_config(&PluginConfig::default())
+    }
 }
 
 impl SettingsDraft {
@@ -163,6 +291,18 @@ impl SettingsDraft {
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
             acp_agent: config.acp_agent.clone(),
             acp_command: config.acp_command.clone(),
+            context_size: config.context_size.as_str().to_owned(),
+            template: config.template.clone(),
+            multiline: config.multiline.as_str().to_owned(),
+            debounce_ms: config.debounce_ms.to_string(),
+            candidates: config.candidate_count.to_string(),
+            context_window: config.context_window.to_string(),
+            disabled_languages: join_languages(&config.disabled_languages),
+            config_file: config.config_file.clone(),
+            embedding_model: config.embedding_model.clone(),
+            embedding_base_url: config.embedding_base_url.clone(),
+            terminal_context: config.terminal_context,
+            clipboard_context: config.clipboard_context,
         }
     }
 
@@ -178,6 +318,24 @@ impl SettingsDraft {
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
         config.acp_agent = self.acp_agent.trim().to_ascii_lowercase();
         config.acp_command = self.acp_command.trim().to_owned();
+        config.context_size = ContextSize::parse(&self.context_size);
+        config.template = normalize_template(&self.template);
+        config.multiline = MultilineMode::parse(&self.multiline);
+        if let Some(value) = parse_debounce(&self.debounce_ms) {
+            config.debounce_ms = value;
+        }
+        if let Some(value) = parse_candidates(&self.candidates) {
+            config.candidate_count = value;
+        }
+        if let Some(value) = parse_context_window(&self.context_window) {
+            config.context_window = value;
+        }
+        config.disabled_languages = parse_languages(&self.disabled_languages);
+        config.config_file = self.config_file.trim().to_owned();
+        config.embedding_model = self.embedding_model.trim().to_owned();
+        config.embedding_base_url = normalize_url(&self.embedding_base_url);
+        config.terminal_context = self.terminal_context;
+        config.clipboard_context = self.clipboard_context;
     }
 
     /// Returns overrides for fields that differ from the Winc settings `base`.
@@ -186,6 +344,11 @@ impl SettingsDraft {
             let value = value.trim();
             (value != base.trim()).then(|| value.to_owned())
         };
+        let context_size = ContextSize::parse(&self.context_size);
+        let template = normalize_template(&self.template);
+        let multiline = MultilineMode::parse(&self.multiline);
+        let disabled_languages = parse_languages(&self.disabled_languages);
+        let embedding_base_url = normalize_url(&self.embedding_base_url);
         SavedPanelSettings {
             provider: (self.provider != base.provider.as_str()).then(|| self.provider.clone()),
             model: diff_str(&self.model, &base.model_override),
@@ -202,6 +365,26 @@ impl SettingsDraft {
                 .then(|| self.agent_backend.clone()),
             acp_agent: (self.acp_agent != base.acp_agent).then(|| self.acp_agent.clone()),
             acp_command: diff_str(&self.acp_command, &base.acp_command),
+            context_size: (context_size != base.context_size)
+                .then(|| context_size.as_str().to_owned()),
+            template: (template != normalize_template(&base.template)).then_some(template),
+            multiline: (multiline != base.multiline).then(|| multiline.as_str().to_owned()),
+            debounce_ms: parse_debounce(&self.debounce_ms)
+                .filter(|value| *value != base.debounce_ms),
+            candidates: parse_candidates(&self.candidates)
+                .filter(|value| *value != base.candidate_count),
+            context_window: parse_context_window(&self.context_window)
+                .filter(|value| *value != base.context_window),
+            disabled_languages: (disabled_languages != base.disabled_languages)
+                .then(|| join_languages(&disabled_languages)),
+            config_file: diff_str(&self.config_file, &base.config_file),
+            embedding_model: diff_str(&self.embedding_model, &base.embedding_model),
+            embedding_base_url: (embedding_base_url != normalize_url(&base.embedding_base_url))
+                .then_some(embedding_base_url),
+            terminal_context: (self.terminal_context != base.terminal_context)
+                .then_some(self.terminal_context),
+            clipboard_context: (self.clipboard_context != base.clipboard_context)
+                .then_some(self.clipboard_context),
         }
     }
 }
@@ -284,6 +467,196 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("edits"), "{text}");
         assert!(!text.contains("chat_model"), "{text}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn diff_saves_extended_fields_and_applies_consistently() {
+        let base = PluginConfig::default();
+        let mut draft = SettingsDraft::from_config(&base);
+        assert!(draft.to_overrides(&base).is_empty());
+
+        draft.context_size = "large".into();
+        draft.template = " Qwen-Coder ".into();
+        draft.multiline = "always".into();
+        draft.debounce_ms = "10".into();
+        draft.candidates = "9".into();
+        draft.context_window = "32768".into();
+        draft.disabled_languages = " JSON, Markdown ".into();
+        draft.config_file = " models.json ".into();
+        draft.embedding_model = " nomic-embed-text ".into();
+        draft.embedding_base_url = " http://localhost:11434/v1/ ".into();
+        draft.terminal_context = false;
+        draft.clipboard_context = true;
+
+        let overrides = draft.to_overrides(&base);
+        assert!(!overrides.is_empty());
+        assert_eq!(overrides.context_size.as_deref(), Some("large"));
+        assert_eq!(overrides.template.as_deref(), Some("qwen-coder"));
+        assert_eq!(overrides.multiline.as_deref(), Some("always"));
+        assert_eq!(overrides.debounce_ms, Some(50));
+        assert_eq!(overrides.candidates, Some(4));
+        assert_eq!(overrides.context_window, Some(32_768));
+        assert_eq!(
+            overrides.disabled_languages.as_deref(),
+            Some("json, markdown")
+        );
+        assert_eq!(overrides.config_file.as_deref(), Some("models.json"));
+        assert_eq!(
+            overrides.embedding_model.as_deref(),
+            Some("nomic-embed-text")
+        );
+        assert_eq!(
+            overrides.embedding_base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(overrides.terminal_context, Some(false));
+        assert_eq!(overrides.clipboard_context, Some(true));
+        // Existing fields stay untouched when unchanged.
+        assert!(overrides.provider.is_none());
+        assert!(overrides.chat_model.is_none());
+
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.context_size, ContextSize::Large);
+        assert_eq!(merged.template, "qwen-coder");
+        assert_eq!(merged.multiline, MultilineMode::Always);
+        assert_eq!(merged.debounce_ms, 50);
+        assert_eq!(merged.candidate_count, 4);
+        assert_eq!(merged.context_window, 32_768);
+        assert_eq!(merged.disabled_languages, vec!["json", "markdown"]);
+        assert_eq!(merged.config_file, "models.json");
+        assert_eq!(merged.embedding_model, "nomic-embed-text");
+        assert_eq!(merged.embedding_base_url, "http://localhost:11434/v1");
+        assert!(!merged.terminal_context);
+        assert!(merged.clipboard_context);
+
+        // Applying the saved draft directly onto config yields the same values.
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied, merged);
+        // A roundtripped draft still reports no further differences.
+        assert!(SettingsDraft::from_config(&applied)
+            .to_overrides(&applied)
+            .is_empty());
+    }
+
+    #[test]
+    fn applied_config_keeps_untouched_extended_fields() {
+        let base = PluginConfig::from_settings(&serde_json::json!({
+            "template": "codestral",
+            "contextSize": "compact",
+            "multiline": "never",
+            "debounceMs": 500,
+            "candidates": 2,
+            "contextWindow": 16384,
+            "disabledLanguages": "markdown, json",
+            "configFile": "base.json",
+            "embeddingModel": "embed-a",
+            "embeddingBaseUrl": "http://base/",
+            "terminalContext": false,
+            "clipboardContext": true
+        }));
+        let mut draft = SettingsDraft::from_config(&base);
+        assert!(draft.to_overrides(&base).is_empty());
+        draft.candidates = "3".into();
+        draft.clipboard_context = false;
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(overrides.candidates, Some(3));
+        assert_eq!(overrides.clipboard_context, Some(false));
+        assert!(overrides.context_size.is_none());
+        assert!(overrides.template.is_none());
+        assert!(overrides.multiline.is_none());
+        assert!(overrides.debounce_ms.is_none());
+        assert!(overrides.context_window.is_none());
+        assert!(overrides.disabled_languages.is_none());
+        assert!(overrides.config_file.is_none());
+        assert!(overrides.embedding_model.is_none());
+        assert!(overrides.embedding_base_url.is_none());
+        assert!(overrides.terminal_context.is_none());
+
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(merged, applied);
+        assert_eq!(merged.candidate_count, 3);
+        assert!(!merged.clipboard_context);
+        assert_eq!(merged.template, "codestral");
+        assert_eq!(merged.debounce_ms, 500);
+        assert_eq!(merged.context_window, 16_384);
+    }
+
+    #[test]
+    fn clamps_enums_and_ranges_when_saving_and_applying() {
+        let base = PluginConfig::from_settings(&serde_json::json!({ "candidates": 2 }));
+        let mut draft = SettingsDraft::from_config(&base);
+        draft.context_size = "nonsense".into();
+        draft.multiline = "sometimes".into();
+        draft.debounce_ms = "99999".into();
+        draft.candidates = "0".into();
+        draft.context_window = "not-a-number".into();
+        let overrides = draft.to_overrides(&base);
+        assert!(overrides.context_size.is_none());
+        assert!(overrides.multiline.is_none());
+        assert_eq!(overrides.debounce_ms, Some(3000));
+        assert_eq!(overrides.candidates, Some(1));
+        assert!(overrides.context_window.is_none());
+
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied.context_size, ContextSize::Balanced);
+        assert_eq!(applied.multiline, MultilineMode::Auto);
+        assert_eq!(applied.debounce_ms, 3000);
+        assert_eq!(applied.candidate_count, 1);
+        assert_eq!(applied.context_window, 0);
+
+        // Raw SavedPanelSettings values are clamped too.
+        let raw = SavedPanelSettings {
+            context_size: Some("LARGE".into()),
+            multiline: Some("Never".into()),
+            debounce_ms: Some(1),
+            candidates: Some(99),
+            context_window: Some(65_536),
+            ..Default::default()
+        };
+        let mut config = base;
+        raw.apply_to(&mut config);
+        assert_eq!(config.context_size, ContextSize::Large);
+        assert_eq!(config.multiline, MultilineMode::Never);
+        assert_eq!(config.debounce_ms, 50);
+        assert_eq!(config.candidate_count, 4);
+        assert_eq!(config.context_window, 65_536);
+    }
+
+    #[test]
+    fn extended_override_file_roundtrips() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_panel_ext_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let saved = SavedPanelSettings {
+            context_size: Some("compact".into()),
+            template: Some("deepseek".into()),
+            multiline: Some("always".into()),
+            debounce_ms: Some(750),
+            candidates: Some(3),
+            context_window: Some(131_072),
+            disabled_languages: Some("markdown".into()),
+            config_file: Some("cfg.json".into()),
+            embedding_model: Some("embed".into()),
+            embedding_base_url: Some("http://localhost:1234/v1".into()),
+            terminal_context: Some(true),
+            clipboard_context: Some(true),
+            ..Default::default()
+        };
+        saved.save_to(&path).unwrap();
+        assert_eq!(SavedPanelSettings::load_from(&path), Some(saved.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("context_window"), "{text}");
+        assert!(text.contains("clipboard_context"), "{text}");
+        assert!(!text.contains("provider"), "{text}");
         let _ = fs::remove_file(&path);
     }
 }

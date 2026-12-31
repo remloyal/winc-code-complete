@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "winc-complete"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "futures-util",
  "globset",

@@ -30,7 +30,21 @@ use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
 
-use super::{AgentLspKind, Engine, PendingRpcEntry, PendingRpcRequest};
+use super::{AgentLspKind, Engine, PendingRpcEntry, PendingRpcRequest, StagedPatchWrite};
+
+enum DirectPatchAction {
+    Delete {
+        path: std::path::PathBuf,
+        display: String,
+    },
+    Move {
+        from: std::path::PathBuf,
+        from_display: String,
+        to: std::path::PathBuf,
+        to_display: String,
+        content: Option<String>,
+    },
+}
 
 impl Engine {
     pub fn chat_worker_event(
@@ -217,6 +231,18 @@ impl Engine {
                                     "node": page::slash_panel_node(&self.chat.session, self.locale)
                                 }),
                             );
+                            self.rpc.notify(
+                                "winc/update",
+                                json!({
+                                    "page": page::PAGE_ID,
+                                    "id": "mention_panel",
+                                    "node": page::mention_panel_node(
+                                        &self.chat.session,
+                                        self.workspace_root.as_deref(),
+                                        self.locale
+                                    )
+                                }),
+                            );
                         }
                     } else if id == Some(page::HISTORY_SEARCH_ID) {
                         self.chat.session.history_query = value;
@@ -364,6 +390,20 @@ impl Engine {
                     self.spawn_connection_test(seq, cfg, key);
                 }
             }
+            PendingRpcRequest::ChatModelsGetSecret { seq, cfg } => {
+                if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+                    return;
+                }
+                let key = msg
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let secret = ChatModelConfig::resolve(&cfg).api_key_secret;
+                let key = secret.map(|_| key);
+                self.spawn_list_models(seq, cfg, key);
+            }
             PendingRpcRequest::ChatGetEditor { purpose } => {
                 self.handle_chat_editor_result(purpose, msg);
             }
@@ -378,6 +418,20 @@ impl Engine {
                         UiLocale::En => format!("Chat model set to {model}."),
                         UiLocale::Zh => format!("对话模型已设为 {model}。"),
                     });
+                    self.render_chat_full();
+                }
+            }
+            PendingRpcRequest::ChatPickAuthMethod { methods } => {
+                if let Some((method_id, name)) = msg
+                    .pointer("/result/index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| methods.get(index as usize))
+                {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => format!("Signing in with {name}…"),
+                        UiLocale::Zh => format!("正在通过 {name} 登录认证…"),
+                    });
+                    self.acp_authenticate(method_id.clone());
                     self.render_chat_full();
                 }
             }
@@ -483,6 +537,12 @@ impl Engine {
                 (before, after),
                 msg,
             ),
+            PendingRpcRequest::AgentPatchWrite {
+                call_id,
+                files,
+                index,
+                results,
+            } => self.on_agent_patch_write_response(&call_id, files, index, results, msg),
             PendingRpcRequest::AgentRun { call_id, command } => {
                 self.on_agent_run_response(&call_id, &command, msg)
             }
@@ -663,6 +723,37 @@ impl Engine {
         }
     }
 
+    fn apply_mention_suggestion(&mut self, index: usize) {
+        if self.chat.session.streaming {
+            return;
+        }
+        let draft = self.chat.session.draft.clone();
+        let cursor = draft.chars().count();
+        let Some((start, end, suggestions)) =
+            mentions::mention_suggestions(self.workspace_root.as_deref(), &draft, cursor)
+        else {
+            return;
+        };
+        let Some(suggestion) = suggestions.get(index) else {
+            return;
+        };
+        let chars: Vec<char> = draft.chars().collect();
+        let start = start.min(chars.len());
+        let end = end.min(chars.len()).max(start);
+        let mut text = String::with_capacity(draft.len() + 16);
+        text.extend(chars[..start].iter());
+        text.push_str(&suggestion.insert);
+        if !suggestion.insert.ends_with(':') && !suggestion.insert.ends_with(' ') {
+            text.push(' ');
+        }
+        text.extend(chars[end..].iter());
+        self.chat.session.show_help = false;
+        self.chat.session.draft = text.clone();
+        self.set_chat_input(&text);
+        self.render_chat_full();
+        self.focus_chat_input();
+    }
+
     fn handle_chat_action(&mut self, id: &str) {
         // `send`/`stop`/`tool_allow`/`tool_allow_all`/`tool_deny` are already guarded against
         // duplicates by their own state (streaming flag / pending approval), so rapid repeated
@@ -769,7 +860,7 @@ impl Engine {
             }
             "pick_model" => {
                 if !busy {
-                    self.pick_chat_model();
+                    self.start_pick_model();
                 }
             }
             "todo_clear" => {
@@ -913,6 +1004,10 @@ impl Engine {
                     self.set_chat_input(&text);
                     self.render_chat_full();
                     self.focus_chat_input();
+                } else if let Some(idx_str) = id.strip_prefix("mention:") {
+                    if let Ok(index) = idx_str.parse::<usize>() {
+                        self.apply_mention_suggestion(index);
+                    }
                 } else if id == "help_close" {
                     self.chat.session.show_help = false;
                     self.render_chat_full();
@@ -1003,6 +1098,17 @@ impl Engine {
             "set_base_url" => self.chat.settings_draft.base_url = value.to_owned(),
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
+            "set_embedding_model" => self.chat.settings_draft.embedding_model = value.to_owned(),
+            "set_embedding_base_url" => {
+                self.chat.settings_draft.embedding_base_url = value.to_owned()
+            }
+            "set_config_file" => self.chat.settings_draft.config_file = value.to_owned(),
+            "set_debounce_ms" => self.chat.settings_draft.debounce_ms = value.to_owned(),
+            "set_candidates" => self.chat.settings_draft.candidates = value.to_owned(),
+            "set_context_window" => self.chat.settings_draft.context_window = value.to_owned(),
+            "set_disabled_languages" => {
+                self.chat.settings_draft.disabled_languages = value.to_owned()
+            }
             _ => return,
         }
         self.chat.connection_test = None;
@@ -1020,6 +1126,12 @@ impl Engine {
         if id == "bar_policy" {
             if let Some(policy) = index.and_then(|i| APPROVAL_VALUES.get(i).copied()) {
                 self.apply_approval_policy_override(policy);
+            }
+            return;
+        }
+        if id == "new_menu" {
+            if let Some(index) = index {
+                self.handle_new_menu(index);
             }
             return;
         }
@@ -1050,10 +1162,301 @@ impl Engine {
             "set_auto_context" => {
                 self.chat.settings_draft.auto_context = value.as_bool().unwrap_or(false);
             }
+            "set_terminal_context" => {
+                self.chat.settings_draft.terminal_context = value.as_bool().unwrap_or(false);
+            }
+            "set_clipboard_context" => {
+                self.chat.settings_draft.clipboard_context = value.as_bool().unwrap_or(false);
+            }
+            "set_context_size" => {
+                if let Some(v) = index.and_then(|i| page::CONTEXT_SIZE_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.context_size = v.to_owned();
+                }
+            }
+            "set_template" => {
+                if let Some(v) = index.and_then(|i| page::TEMPLATE_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.template = v.to_owned();
+                }
+            }
+            "set_multiline" => {
+                if let Some(v) = index.and_then(|i| page::MULTILINE_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.multiline = v.to_owned();
+                }
+            }
             _ => return,
         }
         self.chat.connection_test = None;
         self.render_chat_full();
+    }
+
+    fn acp_menu_view(&self) -> page::AcpMenuView {
+        let enabled = self.config.agent_backend == crate::config::AgentBackend::Acp;
+        let mut view = page::AcpMenuView {
+            enabled,
+            agent_mode: self.chat.agent_mode,
+            ..Default::default()
+        };
+        if let Some(rt) = &self.chat.acp {
+            view.session_id = rt.session_id.clone();
+            view.sessions = rt
+                .sessions
+                .iter()
+                .map(|session| page::AcpSessionView {
+                    id: session.id.clone(),
+                    title: session.title.clone(),
+                    updated: session.updated.clone(),
+                    cwd: session.cwd.clone(),
+                })
+                .collect();
+            view.auth_methods = rt
+                .auth_methods
+                .iter()
+                .map(|method| page::AcpAuthMethodView {
+                    id: method.id.clone(),
+                    name: method.name.clone(),
+                    description: method.description.clone(),
+                })
+                .collect();
+            view.can_load = rt.capabilities.load;
+            view.can_resume = rt.capabilities.resume;
+            view.can_list = rt.capabilities.list;
+            view.can_close = rt.capabilities.close;
+            view.can_delete = rt.capabilities.delete;
+            view.usage = rt.usage.as_ref().map(|usage| {
+                let cost = usage.cost.map(|amount| {
+                    let amount = format!("{amount:.4}");
+                    let amount = amount.trim_end_matches('0').trim_end_matches('.');
+                    format!("{} {}", amount, usage.currency.as_deref().unwrap_or("USD"))
+                });
+                page::AcpUsageView {
+                    used: usage.used,
+                    size: usage.size,
+                    cost,
+                }
+            });
+        }
+        view
+    }
+
+    fn handle_new_menu(&mut self, index: usize) {
+        let view = self.acp_menu_view();
+        let items = page::new_menu_items(Some(&view), self.locale);
+        let Some(item) = items.get(index) else {
+            return;
+        };
+        let busy = self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some();
+        match item.action.clone() {
+            page::NewMenuAction::NewChat => {
+                if busy {
+                    return;
+                }
+                self.chat_reset_acp();
+                self.chat.session.new_conversation();
+                self.chat.agent_always_allow.clear();
+                self.chat.history_mode = false;
+                self.chat.settings_mode = false;
+                self.set_chat_input("");
+                self.render_chat_full();
+                self.focus_chat_input();
+            }
+            page::NewMenuAction::NewAcpChat => {
+                if busy {
+                    return;
+                }
+                self.chat_reset_acp();
+                self.chat.agent_mode = true;
+                self.chat.session.new_conversation();
+                self.chat.agent_always_allow.clear();
+                self.chat.history_mode = false;
+                self.chat.settings_mode = false;
+                self.set_chat_input("");
+                self.render_chat_full();
+                self.focus_chat_input();
+            }
+            page::NewMenuAction::RefreshAcpSessions => {
+                self.refresh_acp_sessions();
+            }
+            page::NewMenuAction::LoadAcpSession { id, cwd, load } => {
+                if busy {
+                    return;
+                }
+                self.chat.agent_always_allow.clear();
+                self.chat.history_mode = false;
+                self.chat.settings_mode = false;
+                self.chat.agent_mode = true;
+                self.chat.session.new_conversation();
+                let cwd = if cwd.trim().is_empty() {
+                    self.workspace_root
+                        .as_ref()
+                        .map(|root| root.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".".to_owned())
+                } else {
+                    cwd
+                };
+                let called = if load {
+                    self.acp_load_session(id.clone(), cwd)
+                } else {
+                    self.acp_resume_session(id.clone(), cwd)
+                };
+                if !called {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => {
+                            "This ACP agent does not support session/load or session/resume."
+                                .to_owned()
+                        }
+                        UiLocale::Zh => {
+                            "当前 ACP agent 不支持 session/load 或 session/resume。".to_owned()
+                        }
+                    });
+                }
+                self.render_chat_full();
+            }
+            page::NewMenuAction::CloseAcpSession => {
+                let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
+                else {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "No active ACP session to close.".to_owned(),
+                        UiLocale::Zh => "当前没有可关闭的 ACP 会话。".to_owned(),
+                    });
+                    self.render_chat_full();
+                    return;
+                };
+                if !self.acp_close_session(session_id) {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "This ACP agent does not support session/close.".to_owned(),
+                        UiLocale::Zh => "当前 ACP agent 不支持 session/close。".to_owned(),
+                    });
+                }
+                self.render_chat_full();
+            }
+            page::NewMenuAction::DeleteAcpSession => {
+                let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
+                else {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "No active ACP session to delete.".to_owned(),
+                        UiLocale::Zh => "当前没有可删除的 ACP 会话。".to_owned(),
+                    });
+                    self.render_chat_full();
+                    return;
+                };
+                if !self.acp_delete_session(session_id) {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => {
+                            "This ACP agent does not support session/delete.".to_owned()
+                        }
+                        UiLocale::Zh => "当前 ACP agent 不支持 session/delete。".to_owned(),
+                    });
+                }
+                self.render_chat_full();
+            }
+            page::NewMenuAction::Authenticate(_) => {
+                self.start_acp_auth();
+            }
+        }
+    }
+
+    fn refresh_acp_sessions(&mut self) {
+        let cwd = self
+            .workspace_root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| ".".to_owned());
+        let Some(rt) = self.chat.acp.as_ref() else {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Start an ACP session by sending a message, then refresh sessions.".to_owned()
+                }
+                UiLocale::Zh => "请先发送一条消息启动 ACP 会话，再刷新会话列表。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        };
+        if !rt.capabilities.list {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "This ACP agent does not support session/list.".to_owned(),
+                UiLocale::Zh => "当前 ACP agent 不支持 session/list。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => "Refreshing ACP sessions…".to_owned(),
+            UiLocale::Zh => "正在刷新 ACP 会话列表…".to_owned(),
+        });
+        self.acp_list_sessions(cwd, None);
+        self.render_chat_full();
+    }
+
+    fn start_acp_auth(&mut self) {
+        let Some(rt) = self.chat.acp.as_ref() else {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Start an ACP session by sending a message before signing in.".to_owned()
+                }
+                UiLocale::Zh => "请先发送一条消息启动 ACP 会话，再登录认证。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        };
+        let methods: Vec<(String, String)> = rt
+            .auth_methods
+            .iter()
+            .map(|method| (method.id.clone(), method.name.clone()))
+            .collect();
+        if methods.is_empty() {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "This ACP agent does not advertise sign-in methods.".to_owned(),
+                UiLocale::Zh => "当前 ACP agent 没有提供登录认证方式。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        if methods.len() == 1 {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!("Signing in with {}…", methods[0].1),
+                UiLocale::Zh => format!("正在通过 {} 登录认证…", methods[0].1),
+            });
+            self.acp_authenticate(methods[0].0.clone());
+            self.render_chat_full();
+            return;
+        }
+        let items: Vec<Value> = methods
+            .iter()
+            .map(|(id, name)| json!({ "label": name, "detail": format!("ACP auth: {id}") }))
+            .collect();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatPickAuthMethod {
+                    methods: methods.clone(),
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/showPick",
+            json!({
+                "title": match self.locale {
+                    UiLocale::En => "Sign in to ACP agent",
+                    UiLocale::Zh => "ACP 登录认证",
+                },
+                "items": items,
+                "placeholder": match self.locale {
+                    UiLocale::En => "Choose a sign-in method…",
+                    UiLocale::Zh => "选择登录认证方式…",
+                },
+                "selected": 0
+            }),
+        );
     }
 
     fn apply_approval_policy_override(&mut self, policy: &str) {
@@ -1288,7 +1691,86 @@ impl Engine {
         }
     }
 
-    fn pick_chat_model(&mut self) {
+    fn start_pick_model(&mut self) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
+        let seq = self.chat.connection_test_seq;
+        let mut effective = self.config.clone();
+        self.chat.settings_draft.apply_to(&mut effective);
+        let cfg = ChatModelConfig::resolve(&effective);
+        if cfg.base_url.trim().is_empty() {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Base URL is empty; choose from the built-in model list.".to_owned()
+                }
+                UiLocale::Zh => "Base URL 为空，将从内置模型列表中选择。".to_owned(),
+            });
+            self.pick_chat_model_static();
+            return;
+        }
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => "Loading models…".to_owned(),
+            UiLocale::Zh => "正在加载模型列表…".to_owned(),
+        });
+        self.render_chat_full();
+        match cfg.api_key_secret.clone() {
+            Some(key_name) => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::ChatModelsGetSecret {
+                            seq,
+                            cfg: effective,
+                        },
+                    },
+                );
+                self.rpc.get_secret(id, &key_name);
+            }
+            None => self.spawn_list_models(seq, effective, None),
+        }
+    }
+
+    fn spawn_list_models(&mut self, seq: u64, cfg: PluginConfig, key: Option<String>) {
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = crate::chat::llm::list_models(&cfg, key.as_deref()).await;
+            let _ = tx.send(WorkerEvent::ChatModels { seq, result });
+        });
+    }
+
+    pub(super) fn chat_models_event(&mut self, seq: u64, result: Result<Vec<String>, String>) {
+        if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+            return;
+        }
+        match result {
+            Ok(models) if !models.is_empty() => {
+                self.chat.session.notice = None;
+                self.show_model_picker(models);
+            }
+            other => {
+                let detail = match other {
+                    Ok(_) => "empty model list".to_owned(),
+                    Err(err) => err,
+                };
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => {
+                        format!("Could not fetch models ({detail}); showing built-in list.")
+                    }
+                    UiLocale::Zh => {
+                        format!("无法获取模型列表（{detail}），显示内置列表。")
+                    }
+                });
+                self.render_chat_full();
+                self.pick_chat_model_static();
+            }
+        }
+    }
+
+    fn pick_chat_model_static(&mut self) {
         let mut models: Vec<String> = Vec::new();
         let current = self.chat.settings_draft.chat_model.trim().to_owned();
         if !current.is_empty() {
@@ -1309,6 +1791,11 @@ impl Engine {
                 models.push(model.to_owned());
             }
         }
+        self.show_model_picker(models);
+    }
+
+    fn show_model_picker(&mut self, models: Vec<String>) {
+        let current = self.chat.settings_draft.chat_model.trim().to_owned();
         let selected = models
             .iter()
             .position(|model| model == &current)
@@ -1919,6 +2406,7 @@ impl Engine {
                 .as_deref()
                 .unwrap_or_else(|| std::path::Path::new("")),
         );
+        let acp_menu = self.acp_menu_view();
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -1937,6 +2425,9 @@ impl Engine {
             connection_test,
             todo_items: &self.chat.todo_items,
             pricing_overrides: &pricing_overrides,
+            acp_menu: Some(&acp_menu),
+            workspace_root: self.workspace_root.as_deref(),
+            context_window_override: self.config.context_window,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.rpc.notify(
@@ -2783,12 +3274,21 @@ impl Engine {
         } else {
             (20usize, None)
         };
-        let messages = self.chat.session.build_model_messages(
+        let mut messages = self.chat.session.build_model_messages(
             &system,
             max_messages,
             &self.chat.turn_context,
             &self.chat.turn_expanded,
         );
+        // Keep the request inside the model window (with room for the response). System
+        // messages and the newest turn are preserved; older turns are dropped whole.
+        let window =
+            crate::chat::cost::context_window_for_model(&cfg.model, self.config.context_window);
+        if window > 0 {
+            let reserve = (window / 5).max(1024);
+            let budget = window.saturating_sub(reserve).max(512) as usize;
+            crate::chat::session::trim_messages_to_budget(&mut messages, budget);
+        }
         match cfg.api_key_secret.clone() {
             Some(key_name) => {
                 let id = self.alloc_id();
@@ -3279,6 +3779,124 @@ impl Engine {
         self.stage_write(call, &resolved, &display, before, new_text);
     }
 
+    fn prepare_patch_actions(
+        &self,
+        root: &std::path::Path,
+        root_canon: &std::path::Path,
+        patch: &str,
+    ) -> Result<(Vec<StagedPatchWrite>, Vec<DirectPatchAction>), String> {
+        let parsed = tools::parse_apply_patch_files(patch)?;
+        let mut staged = Vec::new();
+        let mut direct = Vec::new();
+        let check_privacy = |resolved: &std::path::Path| -> Result<(), String> {
+            let rel = resolved.strip_prefix(root_canon).unwrap_or(resolved);
+            let check_path = root.join(rel);
+            let name = check_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if self.sensitive.is_sensitive(Some(&check_path), name) {
+                return Err("blocked by privacy policy.".to_owned());
+            }
+            Ok(())
+        };
+        for (input_path, action) in parsed {
+            match action {
+                tools::PatchAction::Update { hunks, .. } => {
+                    let resolved = tools::resolve_path(root, &input_path)?;
+                    check_privacy(&resolved)?;
+                    if !resolved.exists() {
+                        return Err(
+                            "file does not exist (use *** Add File: to create it).".to_owned()
+                        );
+                    }
+                    let current = tools::read_file_text(root, &resolved, &self.docs)?;
+                    let after = tools::apply_patch_hunks(&current, &hunks)?;
+                    staged.push(StagedPatchWrite {
+                        abs_path: resolved.to_string_lossy().replace('\\', "/"),
+                        display_path: tools::display_rel(root, &resolved),
+                        before: Some(current),
+                        after,
+                    });
+                }
+                tools::PatchAction::Add { content, .. } => {
+                    let resolved = tools::resolve_path(root, &input_path)?;
+                    check_privacy(&resolved)?;
+                    if resolved.exists() {
+                        return Err(
+                            "file already exists (use *** Update File: to modify it).".to_owned()
+                        );
+                    }
+                    staged.push(StagedPatchWrite {
+                        abs_path: resolved.to_string_lossy().replace('\\', "/"),
+                        display_path: tools::display_rel(root, &resolved),
+                        before: None,
+                        after: content,
+                    });
+                }
+                tools::PatchAction::Delete { .. } => {
+                    let resolved = tools::resolve_path(root, &input_path)?;
+                    check_privacy(&resolved)?;
+                    if !resolved.exists() {
+                        return Err(format!(
+                            "{} does not exist",
+                            tools::display_rel(root, &resolved)
+                        ));
+                    }
+                    if resolved.is_dir() {
+                        return Err(
+                            "*** Delete File: only removes files, not directories".to_owned()
+                        );
+                    }
+                    direct.push(DirectPatchAction::Delete {
+                        path: resolved.clone(),
+                        display: tools::display_rel(root, &resolved),
+                    });
+                }
+                tools::PatchAction::Move { path, to, hunks } => {
+                    let from = tools::resolve_path(root, &path)?;
+                    check_privacy(&from)?;
+                    if !from.exists() {
+                        return Err(format!(
+                            "{} does not exist",
+                            tools::display_rel(root, &from)
+                        ));
+                    }
+                    if from.is_dir() {
+                        return Err("*** Move to: only moves files, not directories".to_owned());
+                    }
+                    let dest = tools::resolve_path(root, &to)?;
+                    check_privacy(&dest)?;
+                    let from_display = tools::display_rel(root, &from);
+                    let to_display = tools::display_rel(root, &dest);
+                    if dest == from {
+                        return Err("source and destination are identical".to_owned());
+                    }
+                    if dest.exists() {
+                        return Err(format!("{to_display} already exists"));
+                    }
+                    if dest.is_dir() {
+                        return Err(format!("{to_display} is a directory"));
+                    }
+                    let content = if hunks.is_empty() {
+                        None
+                    } else {
+                        let current = tools::read_file_text(root, &from, &self.docs)?;
+                        Some(tools::apply_patch_hunks(&current, &hunks)?)
+                    };
+                    direct.push(DirectPatchAction::Move {
+                        from,
+                        from_display,
+                        to: dest,
+                        to_display,
+                        content,
+                    });
+                }
+            }
+        }
+        Ok((staged, direct))
+    }
+
     fn execute_patch_tool(&mut self, call: ToolCall, args: Value) {
         self.sensitive.refresh();
         let Some(root) = self.workspace_root.clone() else {
@@ -3292,7 +3910,7 @@ impl Engine {
             return;
         };
         let patch = args.get("patch").and_then(Value::as_str).unwrap_or("");
-        let (input_path, action) = match tools::parse_apply_patch(patch) {
+        let (staged, direct) = match self.prepare_patch_actions(&root, &root_canon, patch) {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
@@ -3300,66 +3918,160 @@ impl Engine {
                 return;
             }
         };
-        let resolved = match tools::resolve_path(&root, &input_path) {
-            Ok(path) => path,
-            Err(err) => {
-                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
-                self.process_next_tool_call();
-                return;
+        let mut messages = Vec::new();
+        for action in direct {
+            match action {
+                DirectPatchAction::Delete { path, display } => match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        let abs = path.to_string_lossy().replace('\\', "/");
+                        self.chat.edited_paths.retain(|entry| entry.abs != abs);
+                        messages.push(format!("Deleted {display}"));
+                    }
+                    Err(err) => {
+                        messages.push(format!("Error: failed to delete {display}: {err}"));
+                    }
+                },
+                DirectPatchAction::Move {
+                    from,
+                    from_display,
+                    to,
+                    to_display,
+                    content,
+                } => {
+                    if let Some(parent) = to.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let moved = std::fs::rename(&from, &to).or_else(|_| {
+                        std::fs::copy(&from, &to)
+                            .and_then(|_| std::fs::remove_file(&from))
+                            .map(|_| ())
+                    });
+                    match moved {
+                        Ok(()) => {
+                            let mut line = format!("Moved {from_display} -> {to_display}");
+                            if let Some(text) = content {
+                                match std::fs::write(&to, &text) {
+                                    Ok(()) => {
+                                        let abs = to.to_string_lossy().replace('\\', "/");
+                                        self.chat.edited_paths.retain(|entry| entry.abs != abs);
+                                        line.push_str(" (with edits)");
+                                    }
+                                    Err(err) => {
+                                        line = format!(
+                                            "Error: moved {from_display} -> {to_display} but failed to write edits: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                            messages.push(line);
+                        }
+                        Err(err) => messages.push(format!(
+                            "Error: failed to move {from_display} -> {to_display}: {err}"
+                        )),
+                    }
+                }
             }
-        };
-        let display = tools::display_rel(&root, &resolved);
-        let rel = resolved.strip_prefix(&root_canon).unwrap_or(&resolved);
-        let check_path = root.join(rel);
-        let name = check_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if self.sensitive.is_sensitive(Some(&check_path), name) {
-            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
+        }
+        if staged.is_empty() {
+            let text = if messages.is_empty() {
+                "Patched 0 files".to_owned()
+            } else {
+                messages.join("\n")
+            };
+            self.append_agent_tool_result(&call.id, &text);
             self.process_next_tool_call();
+        } else {
+            self.send_patch_write(call.id.clone(), staged, 0, messages);
+        }
+    }
+
+    fn send_patch_write(
+        &mut self,
+        call_id: String,
+        files: Vec<StagedPatchWrite>,
+        index: usize,
+        results: Vec<String>,
+    ) {
+        let Some(file) = files.get(index) else {
+            if self.chat.agent_turn_active {
+                self.append_agent_tool_result(&call_id, &results.join("\n"));
+                self.process_next_tool_call();
+            } else {
+                self.render_chat_full();
+            }
+            return;
+        };
+        let abs_path = file.abs_path.clone();
+        let after = file.after.clone();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentPatchWrite {
+                    call_id,
+                    files,
+                    index,
+                    results,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/writeFile",
+            json!({ "path": abs_path, "text": after }),
+        );
+    }
+
+    fn on_agent_patch_write_response(
+        &mut self,
+        call_id: &str,
+        files: Vec<StagedPatchWrite>,
+        index: usize,
+        mut results: Vec<String>,
+        msg: &Value,
+    ) {
+        let Some(file) = files.get(index).cloned() else {
+            return;
+        };
+        let result = if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("write failed");
+            format!("Error: failed to write {}: {detail}", file.display_path)
+        } else {
+            if let Some(existing) = self
+                .chat
+                .edited_paths
+                .iter_mut()
+                .find(|e| e.abs == file.abs_path)
+            {
+                existing.before = file.before.clone();
+                existing.after = file.after.clone();
+                existing.refresh_hunks();
+            } else {
+                self.chat.edited_paths.push(EditedFile::new(
+                    file.abs_path.clone(),
+                    file.display_path.clone(),
+                    file.before.clone(),
+                    file.after.clone(),
+                ));
+            }
+            self.refresh_edited_line_marks(&file.abs_path);
+            format!("Patched {}", file.display_path)
+        };
+        results.push(result);
+        if index + 1 < files.len() && self.chat.agent_turn_active {
+            self.send_patch_write(call_id.to_owned(), files, index + 1, results);
             return;
         }
-        let (before, after) = match action {
-            tools::PatchAction::Update { hunks, .. } => {
-                if !resolved.exists() {
-                    self.append_agent_tool_result(
-                        &call.id,
-                        "Error: file does not exist (use *** Add File: to create it).",
-                    );
-                    self.process_next_tool_call();
-                    return;
-                }
-                let current = match tools::read_file_text(&root, &resolved, &self.docs) {
-                    Ok(text) => text,
-                    Err(err) => {
-                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
-                        self.process_next_tool_call();
-                        return;
-                    }
-                };
-                match tools::apply_patch_hunks(&current, &hunks) {
-                    Ok(text) => (Some(current), text),
-                    Err(err) => {
-                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
-                        self.process_next_tool_call();
-                        return;
-                    }
-                }
-            }
-            tools::PatchAction::Add { content, .. } => {
-                if resolved.exists() {
-                    self.append_agent_tool_result(
-                        &call.id,
-                        "Error: file already exists (use *** Update File: to modify it).",
-                    );
-                    self.process_next_tool_call();
-                    return;
-                }
-                (None, content)
-            }
-        };
-        self.stage_write(call, &resolved, &display, before, after);
+        if !self.chat.agent_turn_active {
+            self.render_chat_full();
+            return;
+        }
+        self.append_agent_tool_result(call_id, &results.join("\n"));
+        self.process_next_tool_call();
     }
 
     fn stage_write(

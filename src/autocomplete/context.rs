@@ -8,6 +8,8 @@ use crate::config::MultilineMode;
 use crate::host::documents::DocumentState;
 use crate::rpc::Position;
 
+use super::postprocess::normalize_lf;
+
 const PREFIX_ALIGN_LINES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,53 @@ pub fn extract_fim_context(
         suffix,
         single_line,
     })
+}
+
+/// Normalizes line endings, strips control characters (keeping tabs/newlines), and
+/// limits clipboard text to `max_chars` Unicode characters.
+pub fn sanitize_clipboard(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let normalized = normalize_lf(text);
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in normalized.chars() {
+        if ch != '\n' && ch != '\t' && ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Builds the optional extra-context header from recent terminal output and clipboard.
+/// Blocks are separated by a blank line; empty inputs are omitted.
+pub fn extra_context_header(
+    terminal: Option<&str>,
+    clipboard: Option<&str>,
+    max_clipboard_chars: usize,
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(terminal) = terminal {
+        let terminal = normalize_lf(terminal);
+        let terminal = terminal.trim_end_matches('\n');
+        if !terminal.trim().is_empty() {
+            blocks.push(format!("// Recent terminal output:\n{terminal}"));
+        }
+    }
+    if let Some(clipboard) = clipboard {
+        let clip = sanitize_clipboard(clipboard, max_clipboard_chars);
+        let clip = clip.trim_end_matches('\n');
+        if !clip.trim().is_empty() {
+            blocks.push(format!("// Clipboard:\n{clip}"));
+        }
+    }
+    blocks.join("\n\n")
 }
 
 fn extract_top_imports(rope: &Rope, before_line: usize, max_chars: usize) -> String {
@@ -278,5 +327,49 @@ mod tests {
         .unwrap();
         assert!(ctx.prefix.starts_with("import os\nimport sys\n"));
         assert!(ctx.prefix.ends_with("value_199 = 199\n"));
+    }
+
+    #[test]
+    fn extra_context_header_combines_and_separates_blocks() {
+        assert_eq!(extra_context_header(None, None, 100), "");
+        assert_eq!(extra_context_header(Some("  \n"), None, 100), "");
+        assert_eq!(extra_context_header(None, Some(" \r\n"), 100), "");
+        assert_eq!(
+            extra_context_header(Some("ok\nfail"), None, 100),
+            "// Recent terminal output:\nok\nfail"
+        );
+        assert_eq!(
+            extra_context_header(None, Some("let x = 1;"), 100),
+            "// Clipboard:\nlet x = 1;"
+        );
+        assert_eq!(
+            extra_context_header(Some("out"), Some("clip"), 100),
+            "// Recent terminal output:\nout\n\n// Clipboard:\nclip"
+        );
+    }
+
+    #[test]
+    fn extra_context_header_normalizes_and_truncates_clipboard() {
+        assert_eq!(
+            extra_context_header(None, Some("a\r\nb"), 100),
+            "// Clipboard:\na\nb"
+        );
+        assert_eq!(
+            extra_context_header(None, Some("abcd"), 2),
+            "// Clipboard:\nab"
+        );
+        assert_eq!(extra_context_header(None, Some("abcdef"), 0), "");
+        assert_eq!(
+            extra_context_header(Some("term\r\nline"), Some("clip"), 10),
+            "// Recent terminal output:\nterm\nline\n\n// Clipboard:\nclip"
+        );
+    }
+
+    #[test]
+    fn sanitize_clipboard_strips_controls_and_limits_chars() {
+        assert_eq!(sanitize_clipboard("a\r\nb\x07c\td", 100), "a\nbc\td");
+        assert_eq!(sanitize_clipboard("你好世界", 2), "你好");
+        assert_eq!(sanitize_clipboard("abc", 0), "");
+        assert_eq!(sanitize_clipboard("a\rb", 100), "a\nb");
     }
 }

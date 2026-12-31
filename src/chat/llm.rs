@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use crate::autocomplete::generate::{FimError, TokenUsage};
 use crate::chat::session::{ChatMessage, ToolCall};
 use crate::config::{
-    load_role, Provider, ALLOWED_SECRET_KEYS, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_DEFAULT_MODEL,
-    CODESTRAL_DEFAULT_BASE, OLLAMA_DEFAULT_BASE,
+    load_role, PluginConfig, Provider, ALLOWED_SECRET_KEYS, ANTHROPIC_DEFAULT_BASE,
+    ANTHROPIC_DEFAULT_MODEL, CODESTRAL_DEFAULT_BASE, OLLAMA_DEFAULT_BASE,
 };
 
 /// Result of one chat completion turn: assistant prose and/or requested tool calls.
@@ -166,6 +166,144 @@ pub fn resolve_chat_endpoint(provider: Provider, base_url: &str) -> String {
         }
         Provider::Anthropic => crate::chat::anthropic::resolve_messages_endpoint(t),
     }
+}
+
+/// Resolves the model-listing endpoint from the chat endpoint/base URL.
+fn resolve_models_endpoint(provider: Provider, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match provider {
+        Provider::Ollama => {
+            let root = base
+                .strip_suffix("/api/chat")
+                .or_else(|| base.strip_suffix("/chat/completions"))
+                .unwrap_or(base);
+            if root.ends_with("/api/tags") {
+                root.to_owned()
+            } else {
+                format!("{root}/api/tags")
+            }
+        }
+        Provider::Anthropic => {
+            if base.ends_with("/models") {
+                base.to_owned()
+            } else {
+                let messages = resolve_chat_endpoint(Provider::Anthropic, base);
+                let root = messages
+                    .strip_suffix("/messages")
+                    .unwrap_or(messages.as_str());
+                format!("{root}/models")
+            }
+        }
+        _ => {
+            let chat = resolve_chat_endpoint(provider, base);
+            let root = chat
+                .strip_suffix("/chat/completions")
+                .unwrap_or(chat.as_str());
+            if root.ends_with("/models") {
+                root.to_owned()
+            } else {
+                format!("{root}/models")
+            }
+        }
+    }
+}
+
+fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<String>, String> {
+    let items = if provider == Provider::Ollama {
+        value.get("models").and_then(Value::as_array)
+    } else {
+        value.get("data").and_then(Value::as_array)
+    };
+    let items = items.ok_or_else(|| "response did not contain a model list".to_owned())?;
+    let mut models = Vec::new();
+    for item in items {
+        let name = if provider == Provider::Ollama {
+            item.get("name").and_then(Value::as_str)
+        } else {
+            item.get("id").and_then(Value::as_str)
+        };
+        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if !models.iter().any(|existing: &String| existing == name) {
+            models.push(name.to_owned());
+        }
+    }
+    Ok(models)
+}
+
+/// Lists models offered by the configured chat provider.
+pub async fn list_models(cfg: &PluginConfig, key: Option<&str>) -> Result<Vec<String>, String> {
+    let chat = ChatModelConfig::resolve(cfg);
+    let provider = chat.provider;
+    let base = chat.base_url.trim();
+    if base.is_empty() {
+        return Err("base URL is empty".to_owned());
+    }
+    if provider == Provider::Custom && !base.contains("://") {
+        return Err("invalid base URL (include http:// or https://)".to_owned());
+    }
+    let endpoint = resolve_models_endpoint(provider, base);
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("winc-complete/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("could not create HTTP client: {e}"))?;
+    let mut builder = http.get(&endpoint);
+    match provider {
+        Provider::Anthropic => {
+            if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+                builder = builder.header("x-api-key", key);
+            }
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        Provider::Ollama => {}
+        _ => {
+            if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+                builder = builder.bearer_auth(key);
+            }
+        }
+    }
+    let response = builder.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "request timed out after 10s".to_owned()
+        } else if e.is_connect() {
+            format!("connection failed: {e}")
+        } else {
+            e.to_string()
+        }
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let msg = extract_error_message(&text);
+        let msg = if msg.trim().is_empty() {
+            status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_owned()
+        } else {
+            msg
+        };
+        return Err(match code {
+            401 | 403 => format!("HTTP {code}: {msg} (check API key)"),
+            404 => format!("HTTP 404: {msg} (check base URL)"),
+            429 => format!("HTTP 429: {msg} (rate limit or quota)"),
+            _ => format!("HTTP {code}: {msg}"),
+        });
+    }
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        let snippet: String = text.chars().take(120).collect();
+        format!("invalid JSON response: {snippet}")
+    })?;
+    let models = parse_model_list(&value, provider)?;
+    if models.is_empty() {
+        return Err("provider returned no models".to_owned());
+    }
+    Ok(models)
 }
 
 #[derive(Clone)]
@@ -857,6 +995,227 @@ mod tests {
     use super::*;
     use crate::config::PluginConfig;
     use serde_json::json;
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn spawn_models_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+            request
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn resolves_model_listing_endpoints() {
+        assert_eq!(
+            resolve_models_endpoint(Provider::DeepSeek, DEEPSEEK_CHAT_BASE),
+            "https://api.deepseek.com/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Codestral, CODESTRAL_DEFAULT_BASE),
+            "https://api.mistral.ai/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Custom, "http://localhost:8000/v1/"),
+            "http://localhost:8000/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Custom, "http://localhost:8000/v1/models"),
+            "http://localhost:8000/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Anthropic, "https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Anthropic, "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Anthropic, "http://host/gateway/v1/"),
+            "http://host/gateway/v1/models"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Ollama, "http://localhost:11434"),
+            "http://localhost:11434/api/tags"
+        );
+        assert_eq!(
+            resolve_models_endpoint(Provider::Ollama, "http://localhost:11434/api/chat"),
+            "http://localhost:11434/api/tags"
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_openai_compatible_models_with_bearer_key() {
+        let (base, server) = spawn_models_server(
+            "200 OK",
+            r#"{"data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-b"},{"id":""}]}"#,
+        )
+        .await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": format!("{base}/v1")
+        }));
+        let models = list_models(&cfg, Some("sk-secret")).await.unwrap();
+        assert_eq!(models, vec!["model-b".to_owned(), "model-a".to_owned()]);
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /v1/models "),
+            "unexpected request: {request}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: bearer") && lower.contains("sk-secret"),
+            "missing bearer key: {request}"
+        );
+
+        // No key means no Authorization header.
+        let (base, server) = spawn_models_server("200 OK", r#"{"data":[{"id":"m"}]}"#).await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": base
+        }));
+        assert_eq!(list_models(&cfg, None).await.unwrap(), vec!["m".to_owned()]);
+        let request = server.await.unwrap();
+        assert!(
+            !request.to_ascii_lowercase().contains("authorization:"),
+            "unexpected auth header: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_anthropic_models_with_anthropic_headers() {
+        let (base, server) = spawn_models_server(
+            "200 OK",
+            r#"{"data":[{"id":"claude-a"},{"id":"claude-b"}]}"#,
+        )
+        .await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "anthropic",
+            "baseUrl": base
+        }));
+        let models = list_models(&cfg, Some("sk-ant")).await.unwrap();
+        assert_eq!(models, vec!["claude-a".to_owned(), "claude-b".to_owned()]);
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /v1/models "),
+            "unexpected request: {request}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("x-api-key: sk-ant"), "{request}");
+        assert!(lower.contains("anthropic-version: 2023-06-01"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn lists_ollama_models_without_auth() {
+        let (base, server) = spawn_models_server(
+            "200 OK",
+            r#"{"models":[{"name":"qwen2.5-coder:7b"},{"name":"llama3"},{"name":"qwen2.5-coder:7b"}]}"#,
+        )
+        .await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "ollama",
+            "baseUrl": base
+        }));
+        let models = list_models(&cfg, Some("ignored")).await.unwrap();
+        assert_eq!(
+            models,
+            vec!["qwen2.5-coder:7b".to_owned(), "llama3".to_owned()]
+        );
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /api/tags "),
+            "unexpected request: {request}"
+        );
+        assert!(
+            !request.to_ascii_lowercase().contains("authorization:"),
+            "unexpected auth header: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_reports_readable_errors_without_key() {
+        let (base, server) = spawn_models_server(
+            "401 Unauthorized",
+            r#"{"error":{"message":"invalid api key"}}"#,
+        )
+        .await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": format!("{base}/v1")
+        }));
+        let err = list_models(&cfg, Some("sk-super-secret"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 401"), "{err}");
+        assert!(err.contains("invalid api key"), "{err}");
+        assert!(!err.contains("sk-super-secret"), "{err}");
+        let _ = server.await;
+
+        let (base, server) = spawn_models_server("200 OK", r#"{"data":[]}"#).await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": base
+        }));
+        let err = list_models(&cfg, None).await.unwrap_err();
+        assert!(err.contains("no models"), "{err}");
+        let _ = server.await;
+
+        let (base, server) = spawn_models_server("200 OK", "not json").await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": base
+        }));
+        let err = list_models(&cfg, None).await.unwrap_err();
+        assert!(err.contains("invalid JSON"), "{err}");
+        let _ = server.await;
+
+        let (base, server) = spawn_models_server("200 OK", r#"{"foo":1}"#).await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": base
+        }));
+        let err = list_models(&cfg, None).await.unwrap_err();
+        assert!(err.contains("model list"), "{err}");
+        let _ = server.await;
+    }
 
     #[test]
     fn resolves_chat_endpoints() {

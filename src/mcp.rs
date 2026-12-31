@@ -2115,6 +2115,53 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
     Ok(out)
 }
 
+/// Converts the workspace MCP config (`.winc-complete/mcp.json`, falling back to `.mcp.json`)
+/// into ACP `mcpServers` entries for `session/new`, `session/load` and `session/resume`.
+/// Missing or malformed config files yield an empty list.
+pub fn workspace_mcp_servers(workspace_root: &Path) -> Vec<Value> {
+    let Ok(configs) = load_configs(workspace_root) else {
+        return Vec::new();
+    };
+    configs
+        .into_iter()
+        .map(|config| {
+            if let Some(url) = config.url {
+                let transport = if config.transport == McpTransport::Sse {
+                    "sse"
+                } else {
+                    "http"
+                };
+                let mut entry = json!({
+                    "name": config.name,
+                    "type": transport,
+                    "url": url,
+                });
+                if !config.headers.is_empty() {
+                    entry["headers"] = json!(string_map(&config.headers));
+                }
+                entry
+            } else {
+                let mut entry = json!({
+                    "name": config.name,
+                    "command": config.command,
+                    "args": config.args,
+                });
+                if !config.env.is_empty() {
+                    entry["env"] = json!(string_map(&config.env));
+                }
+                entry
+            }
+        })
+        .collect()
+}
+
+fn string_map(pairs: &[(String, String)]) -> serde_json::Map<String, Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+        .collect()
+}
+
 fn value_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -2781,6 +2828,60 @@ mod tests {
         assert_eq!(typed.url.as_deref(), Some("http://localhost:9000/mcp"));
         assert!(!configs.iter().any(|config| config.name == "bad url"));
         assert!(parse_config_file(&root.join("missing.json")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_acp_mcp_servers_from_workspace_config() {
+        let root = std::env::temp_dir().join(format!(
+            "winc_complete_mcp_acp_export_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        fs::write(
+            root.join(".winc-complete/mcp.json"),
+            r#"{
+              "mcpServers": {
+                "local": { "command": "node", "args": ["server.js"], "env": { "TOKEN": "abc" } },
+                "plain": { "command": "npx" },
+                "http": { "type": "http", "url": "https://example.com/mcp", "headers": { "X-Key": "k" } },
+                "sse": { "type": "sse", "url": "https://example.com/sse" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let servers = workspace_mcp_servers(&root);
+        assert_eq!(servers.len(), 4);
+        let by_name = |name: &str| servers.iter().find(|item| item["name"] == name).unwrap();
+        let local = by_name("local");
+        assert_eq!(local["command"], "node");
+        assert_eq!(local["args"], json!(["server.js"]));
+        assert_eq!(local["env"], json!({ "TOKEN": "abc" }));
+        assert!(local.get("type").is_none());
+        let plain = by_name("plain");
+        assert_eq!(plain["args"], json!([]));
+        assert!(plain.get("env").is_none());
+        let http = by_name("http");
+        assert_eq!(http["type"], "http");
+        assert_eq!(http["url"], "https://example.com/mcp");
+        assert_eq!(http["headers"], json!({ "X-Key": "k" }));
+        let sse = by_name("sse");
+        assert_eq!(sse["type"], "sse");
+        assert_eq!(sse["url"], "https://example.com/sse");
+        assert!(sse.get("headers").is_none());
+
+        fs::remove_dir_all(root.join(".winc-complete")).unwrap();
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{ "mcpServers": { "fallback": { "command": "echo" } } }"#,
+        )
+        .unwrap();
+        assert_eq!(workspace_mcp_servers(&root).len(), 1);
+        assert_eq!(workspace_mcp_servers(&root)[0]["name"], "fallback");
+
+        fs::write(root.join(".mcp.json"), "{ not json").unwrap();
+        assert!(workspace_mcp_servers(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

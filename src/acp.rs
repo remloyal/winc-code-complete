@@ -639,8 +639,44 @@ pub fn listed_sessions(result: &Value) -> (Vec<ListedSession>, Option<String>) {
     (sessions, next)
 }
 
+/// Token usage and optional cost reported by a `usage_update` notification.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AcpUsage {
+    pub used: u64,
+    pub size: u64,
+    /// Cost amount when the agent reports one.
+    pub cost: Option<f64>,
+    /// Currency of `cost` when reported (for example `USD`).
+    pub currency: Option<String>,
+}
+
+fn usage_report(update: &Value) -> AcpUsage {
+    let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+    let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let (cost, currency) = match update.get("cost") {
+        Some(Value::Object(map)) => {
+            let amount = map.get("amount").and_then(Value::as_f64);
+            let currency = map
+                .get("currency")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|currency| !currency.is_empty())
+                .map(str::to_owned);
+            (amount, currency)
+        }
+        Some(value) => (value.as_f64(), None),
+        None => (None, None),
+    };
+    AcpUsage {
+        used,
+        size,
+        cost,
+        currency,
+    }
+}
+
 /// What a `session/update` notification says (the subset rendered by the chat panel).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     Message(String),
     Thought(String),
@@ -649,6 +685,7 @@ pub enum Update {
     Commands(Vec<(String, String)>),
     ConfigOptions(Vec<ConfigOption>),
     Mode(String),
+    Usage(AcpUsage),
     Ignored,
 }
 
@@ -768,7 +805,7 @@ pub fn update(update: &Value) -> Update {
             .as_str()
             .filter(|id| !id.trim().is_empty())
             .map_or(Update::Ignored, |id| Update::Mode(id.to_owned())),
-        Some("usage_update") => Update::Ignored,
+        Some("usage_update") => Update::Usage(usage_report(update)),
         Some("available_commands_update") => Update::Commands(
             update
                 .get("availableCommands")
@@ -808,9 +845,19 @@ pub fn session_list_params(cwd: &str, cursor: Option<&str>) -> Value {
     params
 }
 
-/// Params of `session/load` / `session/resume`: `{ sessionId, cwd, mcpServers: [] }`.
-pub fn session_reopen_params(session_id: &str, cwd: &str) -> Value {
-    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
+/// Params of `session/new`: `{ cwd, mcpServers }`.
+pub fn session_new_params(cwd: &str, mcp_servers: &[Value]) -> Value {
+    json!({ "cwd": cwd, "mcpServers": mcp_servers })
+}
+
+/// Params of `session/load`: `{ sessionId, cwd, mcpServers }`.
+pub fn session_load_params(session_id: &str, cwd: &str, mcp_servers: &[Value]) -> Value {
+    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
+}
+
+/// Params of `session/resume`: `{ sessionId, cwd, mcpServers }`.
+pub fn session_resume_params(session_id: &str, cwd: &str, mcp_servers: &[Value]) -> Value {
+    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
 }
 
 /// Params of `session/set_mode`: `{ sessionId, modeId }`.
@@ -860,14 +907,30 @@ pub fn session_list(
 
 /// Calls `session/load`.
 #[allow(dead_code)]
-pub fn session_load(conn: &Connection, session_id: &str, cwd: &str) -> Result<Value, AcpError> {
-    conn.request("session/load", session_reopen_params(session_id, cwd))
+pub fn session_load(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/load",
+        session_load_params(session_id, cwd, mcp_servers),
+    )
 }
 
 /// Calls `session/resume`.
 #[allow(dead_code)]
-pub fn session_resume(conn: &Connection, session_id: &str, cwd: &str) -> Result<Value, AcpError> {
-    conn.request("session/resume", session_reopen_params(session_id, cwd))
+pub fn session_resume(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/resume",
+        session_resume_params(session_id, cwd, mcp_servers),
+    )
 }
 
 /// Calls `session/set_mode`.
@@ -1133,6 +1196,7 @@ pub enum AcpEvent {
     #[allow(dead_code)]
     ListDone {
         result: Result<(Vec<ListedSession>, Option<String>), AcpError>,
+        append: bool,
     },
 }
 
@@ -1427,6 +1491,16 @@ pub fn run_mock_agent() {
                             "configOptions": config_payload(&model_current, &verbosity_current)
                         }),
                     );
+                }
+                if prompt.contains("ACP_USAGE") {
+                    let usage = json!({
+                        "sessionUpdate": "usage_update",
+                        "used": 12000,
+                        "size": 200000,
+                        "cost": { "amount": 0.25, "currency": "USD" }
+                    });
+                    log(&format!("usage_update: {usage}"));
+                    update(&mut out, &session, usage);
                 }
                 if prompt.contains("ACP_CURRENT_MODE") {
                     mode_current = "code".to_owned();
@@ -1908,7 +1982,40 @@ mod tests {
         );
         assert_eq!(
             update(&json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 })),
-            Update::Ignored
+            Update::Usage(AcpUsage {
+                used: 1,
+                size: 2,
+                cost: None,
+                currency: None,
+            })
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "usage_update",
+                "used": 12000,
+                "size": 200000,
+                "cost": { "amount": 0.25, "currency": "USD" }
+            })),
+            Update::Usage(AcpUsage {
+                used: 12000,
+                size: 200000,
+                cost: Some(0.25),
+                currency: Some("USD".into()),
+            })
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "usage_update",
+                "used": 5,
+                "size": 10,
+                "cost": 1.5
+            })),
+            Update::Usage(AcpUsage {
+                used: 5,
+                size: 10,
+                cost: Some(1.5),
+                currency: None,
+            })
         );
 
         assert_eq!(session_list_params("/w", None), json!({ "cwd": "/w" }));
@@ -1916,9 +2023,30 @@ mod tests {
             session_list_params("/w", Some("next")),
             json!({ "cwd": "/w", "cursor": "next" })
         );
+        let mcp = vec![json!({
+            "name": "fs",
+            "command": "npx",
+            "args": ["-y", "server-fs"]
+        })];
         assert_eq!(
-            session_reopen_params("s1", "/w"),
+            session_new_params("/w", &[]),
+            json!({ "cwd": "/w", "mcpServers": [] })
+        );
+        assert_eq!(
+            session_new_params("/w", &mcp),
+            json!({ "cwd": "/w", "mcpServers": mcp })
+        );
+        assert_eq!(
+            session_load_params("s1", "/w", &[]),
             json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": [] })
+        );
+        assert_eq!(
+            session_load_params("s1", "/w", &mcp),
+            json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": mcp })
+        );
+        assert_eq!(
+            session_resume_params("s1", "/w", &mcp),
+            json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": mcp })
         );
         assert_eq!(
             session_set_mode_params("s1", "code"),

@@ -95,6 +95,15 @@ struct PendingRpcEntry {
     request: PendingRpcRequest,
 }
 
+/// One file staged by a multi-file `apply_patch` call.
+#[derive(Debug, Clone)]
+pub(super) struct StagedPatchWrite {
+    pub abs_path: String,
+    pub display_path: String,
+    pub before: Option<String>,
+    pub after: String,
+}
+
 #[derive(Debug)]
 enum PendingRpcRequest {
     GetSecret {
@@ -128,6 +137,11 @@ enum PendingRpcRequest {
         seq: u64,
         cfg: crate::chat::llm::ChatModelConfig,
     },
+    /// Secret lookup for fetching the dynamic model list (settings draft config).
+    ChatModelsGetSecret {
+        seq: u64,
+        cfg: crate::config::PluginConfig,
+    },
     ChatGetEditor {
         purpose: crate::chat::ChatEditorPurpose,
     },
@@ -139,6 +153,10 @@ enum PendingRpcRequest {
     },
     ChatPickModel {
         models: Vec<String>,
+    },
+    /// `winc/showPick` reply for choosing an ACP authentication method.
+    ChatPickAuthMethod {
+        methods: Vec<(String, String)>,
     },
     EditorCommand {
         call_id: String,
@@ -176,6 +194,13 @@ enum PendingRpcRequest {
         tool: String,
         before: Option<String>,
         after: String,
+    },
+    /// Multi-file `apply_patch`: sequential `winc/writeFile` calls with one combined tool result.
+    AgentPatchWrite {
+        call_id: String,
+        files: Vec<StagedPatchWrite>,
+        index: usize,
+        results: Vec<String>,
     },
     AgentRun {
         call_id: String,
@@ -531,6 +556,9 @@ impl Engine {
             }
             WorkerEvent::ChatTest { seq, result } => {
                 self.chat_connection_test_event(seq, result);
+            }
+            WorkerEvent::ChatModels { seq, result } => {
+                self.chat_models_event(seq, result);
             }
             WorkerEvent::AgentFetch { call_id, result } => {
                 self.chat_agent_fetch_event(call_id, result);
@@ -1475,11 +1503,13 @@ impl Engine {
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
+                | PendingRpcRequest::ChatModelsGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::ChatPickModel { .. }
+                | PendingRpcRequest::ChatPickAuthMethod { .. }
                 | PendingRpcRequest::EditorCommand { .. }
                 | PendingRpcRequest::EditorKeys { .. }
                 | PendingRpcRequest::NextEditGetSecret { .. }
@@ -1488,6 +1518,7 @@ impl Engine {
                 | PendingRpcRequest::ChatExportKeep { .. }
                 | PendingRpcRequest::ChatResolveSymbols
                 | PendingRpcRequest::AgentWrite { .. }
+                | PendingRpcRequest::AgentPatchWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
                 | PendingRpcRequest::AgentHunkWrite { .. }
@@ -1596,11 +1627,13 @@ impl Engine {
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
+            | PendingRpcRequest::ChatModelsGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::ChatPickModel { .. }
+            | PendingRpcRequest::ChatPickAuthMethod { .. }
             | PendingRpcRequest::EditorCommand { .. }
             | PendingRpcRequest::EditorKeys { .. }
             | PendingRpcRequest::NextEditGetSecret { .. }
@@ -1609,6 +1642,7 @@ impl Engine {
             | PendingRpcRequest::ChatExportKeep { .. }
             | PendingRpcRequest::ChatResolveSymbols
             | PendingRpcRequest::AgentWrite { .. }
+            | PendingRpcRequest::AgentPatchWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. }
             | PendingRpcRequest::AgentHunkWrite { .. }
@@ -2077,14 +2111,32 @@ impl Engine {
         } else {
             String::new()
         };
-        if self.config.terminal_context {
-            if let Some(terminal) = self.terminal_history.latest_text(1500) {
-                if !context_header.is_empty() {
-                    context_header.push_str("\n\n");
-                }
-                context_header.push_str("// Recent terminal output:\n");
-                context_header.push_str(&terminal);
+        let terminal = if self.config.terminal_context {
+            self.terminal_history.latest_text(1500)
+        } else {
+            None
+        };
+        let clipboard = if self.config.clipboard_context {
+            let text = if let Ok(override_text) = std::env::var("WINC_COMPLETE_CLIPBOARD_TEXT") {
+                Some(override_text)
+            } else {
+                crate::chat::context_extras::read_clipboard_text().ok()
+            };
+            text.map(|text| crate::autocomplete::context::sanitize_clipboard(&text, 2000))
+                .filter(|text| !text.trim().is_empty())
+        } else {
+            None
+        };
+        let extra = crate::autocomplete::context::extra_context_header(
+            terminal.as_deref(),
+            clipboard.as_deref(),
+            2000,
+        );
+        if !extra.is_empty() {
+            if !context_header.is_empty() {
+                context_header.push_str("\n\n");
             }
+            context_header.push_str(&extra);
         }
         let file_path = doc
             .path

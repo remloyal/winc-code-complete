@@ -49,6 +49,11 @@ pub enum WorkerEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    /// Dynamic model list fetched for the chat model picker.
+    ChatModels {
+        seq: u64,
+        result: Result<Vec<String>, String>,
+    },
     AgentFetch {
         call_id: String,
         result: Result<String, String>,

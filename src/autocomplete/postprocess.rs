@@ -5,7 +5,10 @@ use crate::rpc::Position;
 
 const FIM_TOKENS: &[&str] = &[
     "<|endoftext|>",
+    "<|begin_of_text|>",
+    "<|fim_begin|>",
     "<|fim_end|>",
+    "<|fim_hole|>",
     "<|fim_prefix|>",
     "<|fim_suffix|>",
     "<|fim_middle|>",
@@ -27,6 +30,9 @@ const FIM_TOKENS: &[&str] = &[
     "<[fim-prefix]>",
     "<[fim-suffix]>",
     "<[fim-middle]>",
+    "<[fim_prefix]>",
+    "<[fim_suffix]>",
+    "<[fim_middle]>",
     "<[end▁of▁sentence]>",
     "<[PAD▁TOKEN]>",
     "<[SEP▁TOKEN]>",
@@ -34,6 +40,9 @@ const FIM_TOKENS: &[&str] = &[
     "<fim_prefix>",
     "<fim_suffix>",
     "<fim_middle>",
+    "<fim-prefix>",
+    "<fim-suffix>",
+    "<fim-middle>",
     "<file_sep>",
     "<｜fim▁begin｜>",
     "<｜fim▁hole｜>",
@@ -41,7 +50,10 @@ const FIM_TOKENS: &[&str] = &[
     "<｜end▁of▁sentence｜>",
     "[PREFIX]",
     "[SUFFIX]",
+    "</fim_middle>",
     "</COMPLETION>",
+    "<COMPLETION>",
+    "{{FILL_HERE}}",
 ];
 
 pub fn normalize_lf(text: &str) -> String {
@@ -97,11 +109,13 @@ pub fn clean_completion(
     }
 
     // Truncate at any leaked FIM sentinel/template token.
+    let mut cut = text.len();
     for token in FIM_TOKENS {
         if let Some(idx) = text.find(token) {
-            text.truncate(idx);
+            cut = cut.min(idx);
         }
     }
+    text.truncate(cut);
 
     text = strip_code_fences(&text);
 
@@ -123,19 +137,7 @@ pub fn clean_completion(
     text = trim_suffix_overlap(&text, suffix);
 
     if text.contains('\n') {
-        while text.ends_with("\n\n") {
-            text.pop();
-        }
-        if closer_on_line && text.trim_start_matches([' ', '\t']).starts_with('\n') {
-            if !text.rsplit('\n').next().unwrap_or("").trim().is_empty() {
-                text.push('\n');
-            }
-        } else if !closer_on_line
-            && text.ends_with('\n')
-            && text.trim_end_matches('\n').contains('\n')
-        {
-            text = text.trim_end_matches('\n').to_owned();
-        }
+        text = trim_trailing_blank_lines(&text, closer_on_line);
     }
 
     text = clamp_ghost_limits(&text, max_bytes, max_lines);
@@ -248,22 +250,54 @@ fn last_line_incomplete(line: &str) -> bool {
 }
 
 fn strip_code_fences(text: &str) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
-    if lines.len() < 2 {
+    if !text.contains("```") {
         return text.to_owned();
     }
-    let mut start = 0usize;
-    let mut end = lines.len();
-    if lines[0].trim_start().starts_with("```") {
-        start += 1;
+    text.split('\n')
+        .filter(|line| !is_code_fence_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A markdown fence line is ``` or ```lang with no code on it; inline backticks stay intact.
+fn is_code_fence_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return false;
+    };
+    if rest.contains('`') {
+        return false;
     }
-    if end > start && lines[end - 1].trim() == "```" {
-        end -= 1;
+    let tag = rest.trim();
+    tag.is_empty()
+        || tag.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#' | '.' | ' ' | '\t')
+        })
+}
+
+fn trim_trailing_blank_lines(text: &str, keep_newline: bool) -> String {
+    let had_trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.len() > 1 && lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
     }
-    lines[start..end].join("\n")
+    let mut out = lines.join("\n");
+    if keep_newline {
+        let leading_blank = out.trim_start_matches([' ', '\t']).starts_with('\n');
+        let last_non_empty = !out.rsplit('\n').next().unwrap_or("").trim().is_empty();
+        if (had_trailing_newline || leading_blank) && last_non_empty {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn truncate_line_repetitions(text: &str) -> String {
+    let text = truncate_same_line_runs(text);
+    truncate_repeated_blocks(&text)
+}
+
+fn truncate_same_line_runs(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.len() < 4 {
         return text.to_owned();
@@ -291,6 +325,42 @@ fn truncate_line_repetitions(text: &str) -> String {
     }
 
     out.join("\n")
+}
+
+fn truncate_repeated_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let trimmed: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let non_empty: Vec<usize> = (0..end).filter(|&i| !trimmed[i].is_empty()).collect();
+    let max_block = (non_empty.len() / 4).min(12);
+
+    for block_len in 1..=max_block {
+        let pattern_start = non_empty.len() - block_len;
+        let pattern: Vec<&str> = non_empty[pattern_start..]
+            .iter()
+            .map(|&i| trimmed[i])
+            .collect();
+        let mut start = pattern_start;
+        while start >= block_len {
+            let candidate = start - block_len;
+            let matches = (0..block_len).all(|i| trimmed[non_empty[candidate + i]] == pattern[i]);
+            if matches {
+                start = candidate;
+            } else {
+                break;
+            }
+        }
+        let copies = (non_empty.len() - start) / block_len;
+        if copies > 3 {
+            let keep_end = start + 3 * block_len - 1;
+            let last_line = non_empty[keep_end];
+            return lines[..=last_line].join("\n");
+        }
+    }
+    text.to_owned()
 }
 
 fn suffix_leading_closer(suffix: &str) -> Option<char> {
@@ -550,5 +620,104 @@ mod tests {
         assert_eq!(out, "if x:\n    pass\n");
         let out = clean_completion("a\nb\nb\nb\nb\n", "", false, 16384, 64).unwrap();
         assert_eq!(out, "a\nb\nb\nb");
+    }
+
+    #[test]
+    fn truncates_fim_sentinels_even_at_start() {
+        let tokens = [
+            "<|fim_prefix|>",
+            "<|fim_suffix|>",
+            "<|fim_middle|>",
+            "<|endoftext|>",
+            "<｜fim▁begin｜>",
+            "<｜fim▁hole｜>",
+            "<｜fim▁end｜>",
+            "[SUFFIX]",
+            "[PREFIX]",
+            "<PRE>",
+            "<SUF>",
+            "<MID>",
+            "<[fim-prefix]>",
+            "<|fim_end|>",
+            "</fim_middle>",
+            "{{FILL_HERE}}",
+            "</COMPLETION>",
+        ];
+        for token in tokens {
+            let raw = format!("let x = 1;{token}let y = 2;");
+            assert_eq!(
+                clean_completion(&raw, "", false, 16384, 64).as_deref(),
+                Some("let x = 1;")
+            );
+            let raw = format!("{token}let y = 2;");
+            assert!(clean_completion(&raw, "", false, 16384, 64).is_none());
+        }
+    }
+
+    #[test]
+    fn strips_fence_lines_without_touching_inline_backticks() {
+        let out = clean_completion("let s = `hello`;", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "let s = `hello`;");
+        let out = clean_completion(
+            "```rust\nfn f() {\n    println!(\"hi\");\n}\n```",
+            "",
+            false,
+            16384,
+            64,
+        )
+        .unwrap();
+        assert_eq!(out, "fn f() {\n    println!(\"hi\");\n}");
+        let out =
+            clean_completion("```\nlet a = 1;\n```\nlet b = 2;", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "let a = 1;\nlet b = 2;");
+        assert!(clean_completion("```python", "", false, 16384, 64).is_none());
+    }
+
+    #[test]
+    fn normalizes_crlf_and_trims_trailing_blank_lines() {
+        let out = clean_completion("line1\r\nline2\r\n\r\n", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "line1\nline2");
+        let out = clean_completion("return 1\r\nmore()", "", true, 16384, 64).unwrap();
+        assert_eq!(out, "return 1");
+        let out = clean_completion("foo()\n   \n\t\n", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "foo()");
+        let out = clean_completion("foo()\n\n    bar()\n\n", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "foo()\n\n    bar()");
+        let out = clean_completion("if x:\n    pass\n   \n", "}\n", false, 16384, 64).unwrap();
+        assert_eq!(out, "if x:\n    pass\n");
+    }
+
+    #[test]
+    fn truncates_repeated_line_blocks_but_keeps_normal_code() {
+        let out = clean_completion("a\nb\na\nb\na\nb\na\nb", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "a\nb\na\nb\na\nb");
+        let paragraph = "x()\n\ny()\n\nx()\n\ny()\n\nx()\n\ny()\n\nx()\n\ny()";
+        let out = clean_completion(paragraph, "", false, 16384, 64).unwrap();
+        assert_eq!(out, "x()\n\ny()\n\nx()\n\ny()\n\nx()\n\ny()");
+        let code = "if a {\n    x += 1;\n}\nif b {\n    x += 1;\n}";
+        assert_eq!(
+            clean_completion(code, "", false, 16384, 64).as_deref(),
+            Some(code)
+        );
+    }
+
+    #[test]
+    fn filters_run_before_incomplete_tail_balancing() {
+        let out = clean_final_completion(
+            "```python\ndef f():\n    return a +\n```",
+            "",
+            false,
+            16384,
+            64,
+        )
+        .unwrap();
+        assert_eq!(out, "def f():");
+        let out =
+            clean_final_completion("```json\n{\"a\": 1}<|fim_end|>\n```", "", false, 16384, 64)
+                .unwrap();
+        assert_eq!(out, "{\"a\": 1}");
+        let out =
+            clean_final_completion("let s = \"foo(bar\";\nlet y =", "", false, 16384, 64).unwrap();
+        assert_eq!(out, "let s = \"foo(bar\";");
     }
 }

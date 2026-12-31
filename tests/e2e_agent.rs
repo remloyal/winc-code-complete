@@ -2068,3 +2068,147 @@ async fn e2e_agent_search_codebase_lexical_fallback() {
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_agent_multi_file_apply_patch() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_agent_multipatch_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    old();\n}\n").unwrap();
+    fs::write(root.join("obsolete.txt"), "remove me\n").unwrap();
+    fs::write(root.join("rename.txt"), "keep me\n").unwrap();
+
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: src/main.rs\n",
+        "@@\n",
+        " fn main() {\n",
+        "-    old();\n",
+        "+    new();\n",
+        " }\n",
+        "*** Add File: notes.txt\n",
+        "+first line\n",
+        "+second line\n",
+        "*** Delete File: obsolete.txt\n",
+        "*** Update File: rename.txt\n",
+        "*** Move to: moved.txt\n",
+        "*** End Patch"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_1",
+                    "apply_patch",
+                    &json!({ "patch": patch }).to_string(),
+                ),
+                _ => sse_text("Multi patch done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Apply multi patch" }
+    }))
+    .await;
+
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Allow tool call:")
+                && msg.to_string().contains("tool_allow")
+        })
+        .await;
+    let approval_text = approval.to_string();
+    assert!(
+        approval_text.contains("4 files: src/main.rs, notes.txt"),
+        "{approval_text}"
+    );
+    assert!(approval_text.contains("*** Begin Patch"), "{approval_text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Multi patch done.")
+    })
+    .await;
+
+    let writes: Vec<String> = host
+        .requests
+        .iter()
+        .filter(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/writeFile"))
+        .filter_map(|msg| msg["params"]["path"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        writes.iter().any(|path| path.ends_with("/src/main.rs")),
+        "{writes:?}"
+    );
+    assert!(
+        writes.iter().any(|path| path.ends_with("/notes.txt")),
+        "{writes:?}"
+    );
+    assert!(
+        host.requests
+            .iter()
+            .find(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/writeFile")
+                    && msg["params"]["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("/notes.txt"))
+            })
+            .is_some_and(|msg| {
+                msg["params"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("first line"))
+            }),
+        "notes.txt staged content"
+    );
+    assert!(!root.join("obsolete.txt").exists());
+    assert!(!root.join("rename.txt").exists());
+    assert!(root.join("moved.txt").exists());
+    {
+        let bodies = bodies.lock().await;
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("Patched src/main.rs"), "{second}");
+        assert!(second.contains("Patched notes.txt"), "{second}");
+        assert!(second.contains("Deleted obsolete.txt"), "{second}");
+        assert!(second.contains("Moved rename.txt -> moved.txt"), "{second}");
+    }
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -221,9 +221,19 @@ pub fn context_window_for(model: &str) -> u64 {
     }
 }
 
-/// Computes context usage; percent is rounded and clamped to 0..=100.
-pub fn context_status(model: &str, used_tokens: u64) -> ContextStatus {
-    let window_tokens = context_window_for(model);
+/// Context window for a model: explicit `override_tokens` when positive, otherwise
+/// inferred from the model name.
+pub fn context_window_for_model(model: &str, override_tokens: u64) -> u64 {
+    if override_tokens > 0 {
+        override_tokens
+    } else {
+        context_window_for(model)
+    }
+}
+
+/// Computes context usage for a model with an optional explicit window override.
+pub fn context_usage(model: &str, override_tokens: u64, used_tokens: u64) -> ContextStatus {
+    let window_tokens = context_window_for_model(model, override_tokens);
     let percent = if window_tokens == 0 {
         0
     } else {
@@ -237,6 +247,12 @@ pub fn context_status(model: &str, used_tokens: u64) -> ContextStatus {
         percent,
         remaining_tokens: window_tokens.saturating_sub(used_tokens),
     }
+}
+
+/// Computes context usage; percent is rounded and clamped to 0..=100.
+#[allow(dead_code)]
+pub fn context_status(model: &str, used_tokens: u64) -> ContextStatus {
+    context_usage(model, 0, used_tokens)
 }
 
 /// Rough token estimate for text: ~4 ASCII chars per token and ~1.5 non-ASCII
@@ -453,6 +469,28 @@ mod tests {
         let zero = context_status("claude-sonnet-4", 0);
         assert_eq!(zero.percent, 0);
         assert_eq!(zero.remaining_tokens, 200_000);
+    }
+
+    #[test]
+    fn context_override_and_usage_helper() {
+        assert_eq!(context_window_for_model("claude-sonnet-4", 0), 200_000);
+        assert_eq!(context_window_for_model("claude-sonnet-4", 32_768), 32_768);
+        assert_eq!(context_window_for_model("mystery", 4096), 4096);
+
+        let status = context_usage("gpt-4o", 32_000, 16_000);
+        assert_eq!(status.window_tokens, 32_000);
+        assert_eq!(status.used_tokens, 16_000);
+        assert_eq!(status.percent, 50);
+        assert_eq!(status.remaining_tokens, 16_000);
+
+        let capped = context_usage("gpt-4o", 10_000, 25_000);
+        assert_eq!(capped.percent, 100);
+        assert_eq!(capped.remaining_tokens, 0);
+
+        // No override falls back to the model heuristic.
+        let heuristic = context_usage("claude-sonnet-4", 0, 50_000);
+        assert_eq!(heuristic.window_tokens, 200_000);
+        assert_eq!(heuristic.percent, 25);
     }
 
     #[test]

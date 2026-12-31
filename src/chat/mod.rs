@@ -35,6 +35,18 @@ pub struct PendingApproval {
     pub summary: String,
 }
 
+/// Session fields saved before a `session/load`/`session/resume` request so a failure can
+/// restore the previous session state.
+#[derive(Debug, Clone, Default)]
+pub struct AcpSessionBackup {
+    pub session_id: Option<String>,
+    pub modes: Option<crate::acp::SessionModes>,
+    pub config_options: Vec<crate::acp::ConfigOption>,
+    pub commands: Vec<(String, String)>,
+    pub usage: Option<crate::acp::AcpUsage>,
+    pub thought: String,
+}
+
 /// A running external ACP agent process bound to the current conversation.
 pub struct AcpRuntime {
     pub conn: Arc<crate::acp::Connection>,
@@ -51,8 +63,15 @@ pub struct AcpRuntime {
     pub commands: Vec<(String, String)>,
     /// Current streaming thought text from `agent_thought_chunk`.
     pub thought: String,
+    /// Latest token usage reported by `usage_update`.
+    pub usage: Option<crate::acp::AcpUsage>,
     /// Sessions reported by `session/list`.
     pub sessions: Vec<crate::acp::ListedSession>,
+    /// Cursor for the next `session/list` page, when the agent reports one.
+    #[allow(dead_code)]
+    pub sessions_next: Option<String>,
+    /// Previous session state while a load/resume request is in flight.
+    pub reopen_backup: Option<AcpSessionBackup>,
 }
 
 /// A pending `session/request_permission` request from the ACP agent.

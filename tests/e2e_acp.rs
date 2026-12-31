@@ -135,6 +135,13 @@ fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
     }
 }
 
+fn menu_index(msg: &Value, label: &str) -> Option<usize> {
+    find_node(&msg["params"]["nodes"], "new_menu")?["options"]
+        .as_array()?
+        .iter()
+        .position(|option| option["label"].as_str() == Some(label))
+}
+
 async fn wait_log(path: &PathBuf, needles: &[&str]) -> String {
     timeout(Duration::from_secs(10), async {
         loop {
@@ -628,6 +635,48 @@ async fn acp_mock_protocol_covers_session_control_methods() {
         "mock-model-2"
     );
 
+    let prompt_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "mock-session-1",
+                "prompt": [{ "type": "text", "text": "ACP_USAGE" }]
+            }
+        })
+    );
+    stdin.write_all(prompt_line.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    let mut usage = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdout.read_line(&mut line).await.unwrap_or(0) == 0 {
+            panic!("mock agent closed stdout before replying to prompt");
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("method").and_then(Value::as_str) == Some("session/update") {
+            let update = &message["params"]["update"];
+            if update["sessionUpdate"] == "usage_update" {
+                usage = Some(update.clone());
+            }
+            continue;
+        }
+        if message.get("id").and_then(Value::as_u64) == Some(11) {
+            assert_eq!(message["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    let usage = usage.expect("usage_update notification");
+    assert_eq!(usage["used"], 12000);
+    assert_eq!(usage["size"], 200000);
+    assert_eq!(usage["cost"]["amount"], 0.25);
+    assert_eq!(usage["cost"]["currency"], "USD");
+
     for (id, method, params) in [
         (8, "session/close", json!({ "sessionId": "mock-session-1" })),
         (
@@ -645,8 +694,16 @@ async fn acp_mock_protocol_covers_session_control_methods() {
     let log_text = fs::read_to_string(&log).unwrap_or_default();
     assert!(log_text.contains("set_mode:"), "{log_text}");
     assert!(log_text.contains("\"configId\":\"model\""), "{log_text}");
+    assert!(log_text.contains("session/list:"), "{log_text}");
+    assert!(log_text.contains("session/load:"), "{log_text}");
+    assert!(log_text.contains("session/resume:"), "{log_text}");
     assert!(log_text.contains("session/close:"), "{log_text}");
+    assert!(log_text.contains("session/delete:"), "{log_text}");
     assert!(log_text.contains("authenticate:"), "{log_text}");
+    assert!(
+        log_text.contains("usage_update:") && log_text.contains("\"used\":12000"),
+        "{log_text}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -833,6 +890,281 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         ],
     )
     .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_acp_mcp_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join(".winc-complete/mcp.json"),
+        r#"{
+          "mcpServers": {
+            "local": { "command": "npx", "args": ["-y", "mcp-fs"], "env": { "TOKEN": "secret-token" } },
+            "remote": { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer secret" } },
+            "legacy": { "type": "sse", "url": "https://example.com/sse" }
+          }
+        }"#,
+    )
+    .unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && msg.to_string().contains("ACP · ")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "hello ACP_USAGE"
+        }
+    }))
+    .await;
+    let menu = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Hello from ACP.")
+                && msg.to_string().contains("Done.")
+                && msg
+                    .to_string()
+                    .contains("ACP usage: 12000 / 200000 tokens (6%)")
+                && msg.to_string().contains("0.25 USD")
+                && menu_index(msg, "Refresh ACP sessions").is_some()
+        })
+        .await;
+
+    let log = wait_log(
+        &mock_log,
+        &["session/new:", "prompt: hello ACP_USAGE", "usage_update:"],
+    )
+    .await;
+    let session_new = log
+        .lines()
+        .find(|line| line.starts_with("session/new: "))
+        .expect("session/new log");
+    let params: Value =
+        serde_json::from_str(session_new.trim_start_matches("session/new: ")).unwrap();
+    let servers = params["mcpServers"].as_array().expect("mcpServers array");
+    assert_eq!(servers.len(), 3, "{params}");
+    let by_name = |name: &str| {
+        servers
+            .iter()
+            .find(|server| server["name"] == name)
+            .unwrap_or_else(|| panic!("missing mcp server {name}: {params}"))
+    };
+    let local = by_name("local");
+    assert_eq!(local["command"], "npx");
+    assert_eq!(local["args"], json!(["-y", "mcp-fs"]));
+    assert_eq!(local["env"]["TOKEN"], "secret-token");
+    let remote = by_name("remote");
+    assert_eq!(remote["type"], "http");
+    assert_eq!(remote["url"], "https://example.com/mcp");
+    assert_eq!(remote["headers"]["Authorization"], "Bearer secret");
+    let legacy = by_name("legacy");
+    assert_eq!(legacy["type"], "sse");
+    assert_eq!(legacy["url"], "https://example.com/sse");
+    assert!(log.contains("\"used\":12000"), "{log}");
+    assert!(log.contains("\"currency\":\"USD\""), "{log}");
+
+    let index = menu_index(&menu, "Refresh ACP sessions").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let listed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Loaded 1 ACP session(s).")
+                && menu_index(msg, "Mock session").is_some()
+        })
+        .await;
+
+    let index = menu_index(&listed, "Mock session").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let loaded = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ACP session loaded.")
+                && menu_index(msg, "Close current ACP session").is_some()
+        })
+        .await;
+    assert!(
+        !loaded.to_string().contains("ACP usage:"),
+        "usage should reset after session/load: {loaded}"
+    );
+    let log = wait_log(&mock_log, &["session/load:"]).await;
+    let load_line = log
+        .lines()
+        .find(|line| line.starts_with("session/load: "))
+        .expect("session/load log");
+    let load_params: Value =
+        serde_json::from_str(load_line.trim_start_matches("session/load: ")).unwrap();
+    assert_eq!(
+        load_params["mcpServers"].as_array().map(Vec::len),
+        Some(3),
+        "{load_params}"
+    );
+
+    let index = menu_index(&loaded, "Close current ACP session").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let closed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Closed the active ACP session.")
+        })
+        .await;
+    assert!(menu_index(&closed, "Close current ACP session").is_none());
+
+    let index = menu_index(&closed, "Mock session").expect("session entry after close");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let loaded = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ACP session loaded.")
+                && menu_index(msg, "Delete current ACP session").is_some()
+        })
+        .await;
+
+    let index = menu_index(&loaded, "Delete current ACP session").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let deleted = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Deleted the active ACP session.")
+        })
+        .await;
+    assert!(menu_index(&deleted, "Mock session").is_none());
+
+    let index = menu_index(&deleted, "Sign in to ACP agent…").expect("auth menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("ACP authentication completed: mock-auth")
+    })
+    .await;
+
+    let log = fs::read_to_string(&mock_log).unwrap_or_default();
+    for needle in [
+        "session/list:",
+        "session/load:",
+        "session/close:",
+        "session/delete:",
+        "authenticate:",
+    ] {
+        assert!(log.contains(needle), "missing {needle}: {log}");
+    }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

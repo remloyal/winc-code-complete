@@ -19,6 +19,10 @@ struct Plugin {
 }
 
 async fn spawn_plugin() -> Plugin {
+    spawn_plugin_with_clipboard(None).await
+}
+
+async fn spawn_plugin_with_clipboard(clipboard: Option<&str>) -> Plugin {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -34,15 +38,18 @@ async fn spawn_plugin() -> Plugin {
     let _ = std::fs::remove_file(&panel);
     let _ = std::fs::remove_file(&history);
     let _ = std::fs::remove_file(&embeddings);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_winc-complete"));
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("WINC_COMPLETE_PANEL_SETTINGS", &panel)
         .env("WINC_COMPLETE_CHAT_HISTORY", &history)
-        .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings)
-        .spawn()
-        .expect("spawn plugin");
+        .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings);
+    if let Some(text) = clipboard {
+        command.env("WINC_COMPLETE_CLIPBOARD_TEXT", text);
+    }
+    let mut child = command.spawn().expect("spawn plugin");
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     Plugin {
@@ -1090,6 +1097,115 @@ async fn e2e_embeddings_semantic_fim_context() {
         assert!(prompt.contains("Semantic codebase matches:"), "{prompt}");
         assert!(prompt.contains("src/auth.rs"), "{prompt}");
         assert!(prompt.contains("validate_jwt"), "{prompt}");
+    }
+    let _ = plugin.shutdown().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_clipboard_context_in_fim_when_enabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fim_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fim_srv = fim_bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            fim_srv.lock().await.push(body);
+            let sse = "data: {\"choices\":[{\"text\":\"done()\"}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_clipboard_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn main() {\n    \n}\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+
+    let mut plugin = spawn_plugin_with_clipboard(Some("clipboard_secret_marker")).await;
+    let mut requests = Vec::new();
+    let mut params = initialize_params(json!({
+        "provider": "custom",
+        "baseUrl": format!("http://{addr}/v1"),
+        "model": "qwen2.5-coder:7b",
+        "template": "qwen-coder",
+        "contextSize": "compact",
+        "multiline": "auto",
+        "debounceMs": 50,
+        "clipboardContext": true,
+        "disabledLanguages": "markdown,plaintext",
+        "customApiKey": ""
+    }));
+    params["workspace"] = json!({ "path": root.to_string_lossy() });
+    plugin
+        .send(&json!({ "jsonrpc": "2.0", "method": "winc/initialize", "params": params }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "name": "main.rs",
+                "path": root.join("src/main.rs").to_string_lossy(),
+                "language": "rust",
+                "readOnly": false,
+                "modified": false,
+                "text": source
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "selections": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 3 }
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "trigger" }
+        }))
+        .await;
+    plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"] == "done()"
+            },
+            &mut requests,
+        )
+        .await;
+    {
+        let bodies = fim_bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one FIM request");
+        let prompt = bodies[0]["prompt"].as_str().unwrap_or("");
+        assert!(prompt.contains("// Clipboard:"), "{prompt}");
+        assert!(prompt.contains("clipboard_secret_marker"), "{prompt}");
     }
     let _ = plugin.shutdown().await;
     server.abort();

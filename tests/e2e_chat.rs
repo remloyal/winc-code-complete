@@ -3345,3 +3345,455 @@ async fn e2e_chat_prompt_file_mention() {
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_chat_mention_suggestions_and_full_page_settings() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_chat_mentions_settings_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".winc-complete/prompts")).unwrap();
+    std::fs::write(
+        root.join(".winc-complete/prompts/review.md"),
+        "Review carefully.",
+    )
+    .unwrap();
+
+    let mut host = HostClient::spawn("mentions_settings").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "please @prompt:re" }
+    }))
+    .await;
+    let panel = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "mention_panel"
+                && msg.to_string().contains("review.md")
+        })
+        .await;
+    let panel_text = panel.to_string();
+    assert!(panel_text.contains("mention:0"), "{panel_text}");
+    assert!(panel_text.contains("review"), "{panel_text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mention:0" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("please @prompt:review")
+    })
+    .await;
+    assert!(
+        host.set_inputs
+            .iter()
+            .any(|value| value == "please @prompt:review "),
+        "{:?}",
+        host.set_inputs
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    let settings = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("settings_form")
+        })
+        .await;
+    let settings_text = settings.to_string();
+    for id in [
+        "set_embedding_model",
+        "set_embedding_base_url",
+        "set_config_file",
+        "set_template",
+        "set_context_size",
+        "set_multiline",
+        "set_debounce_ms",
+        "set_candidates",
+        "set_disabled_languages",
+        "set_context_window",
+        "set_terminal_context",
+        "set_clipboard_context",
+    ] {
+        assert!(settings_text.contains(id), "missing {id}: {settings_text}");
+    }
+
+    for (id, value) in [
+        ("set_template", json!(2)),
+        ("set_context_size", json!(2)),
+        ("set_multiline", json!(1)),
+        ("set_terminal_context", json!(false)),
+        ("set_clipboard_context", json!(true)),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/change",
+            "params": { "page": "chat", "tab": 42, "id": id, "property": "value", "value": value }
+        }))
+        .await;
+        host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
+            .await;
+    }
+    for (id, value) in [
+        ("set_debounce_ms", "120"),
+        ("set_candidates", "3"),
+        ("set_context_window", "32000"),
+        ("set_disabled_languages", "markdown, plaintext, toml"),
+        ("set_embedding_model", "text-embed"),
+        ("set_embedding_base_url", "http://127.0.0.1:9/v1"),
+        ("set_config_file", ".winc-complete/config.json"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "save_settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Saved page settings.")
+    })
+    .await;
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    assert_eq!(saved["template"], "deepseek", "{saved}");
+    assert_eq!(saved["context_size"], "large", "{saved}");
+    assert_eq!(saved["multiline"], "always", "{saved}");
+    assert_eq!(saved["terminal_context"], false, "{saved}");
+    assert_eq!(saved["clipboard_context"], true, "{saved}");
+    assert_eq!(saved["debounce_ms"], 120, "{saved}");
+    assert_eq!(saved["candidates"], 3, "{saved}");
+    assert_eq!(saved["context_window"], 32_000, "{saved}");
+    assert_eq!(
+        saved["disabled_languages"], "markdown, plaintext, toml",
+        "{saved}"
+    );
+    assert_eq!(saved["embedding_model"], "text-embed", "{saved}");
+    assert_eq!(
+        saved["embedding_base_url"], "http://127.0.0.1:9/v1",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["config_file"], ".winc-complete/config.json",
+        "{saved}"
+    );
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_chat_dynamic_model_list_picker() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let requests_srv = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let request = String::from_utf8_lossy(&buf[..n]);
+            requests_srv
+                .lock()
+                .await
+                .push(request.lines().next().unwrap_or("").trim().to_owned());
+            let body = r#"{"data":[{"id":"group/model-a"},{"id":"group/model-b"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("dynamic_models").await;
+    host.pick_index = Some(1);
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\models" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "pick_model" }
+    }))
+    .await;
+    let pick = host.wait_for_request("winc/showPick").await;
+    let pick_text = pick.to_string();
+    assert!(pick_text.contains("group/model-a"), "{pick_text}");
+    assert!(pick_text.contains("group/model-b"), "{pick_text}");
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("\"id\":\"set_chat_model\"")
+            && msg.to_string().contains("\"value\":\"group/model-b\"")
+    })
+    .await;
+    let seen = requests.lock().await;
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].starts_with("GET /v1/models"), "{seen:?}");
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_chat_acp_header_menu_sessions_and_auth() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_chat_acp_menu_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn("acp_menu").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let first = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    let first_text = first.to_string();
+    assert!(first_text.contains("\"id\":\"new_menu\""), "{first_text}");
+    assert!(first_text.contains("New ACP conversation"), "{first_text}");
+
+    // The second menu entry creates a new conversation in Agent mode.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 1 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Hello from ACP.")
+    })
+    .await;
+
+    // Refresh ACP sessions (index 2 with no listed sessions yet).
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 2 }
+    }))
+    .await;
+    let listed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Loaded 1 ACP session(s).")
+                && msg.to_string().contains("Mock session")
+        })
+        .await;
+    let listed_text = listed.to_string();
+    assert!(
+        listed_text.contains("Close current ACP session"),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains("Delete current ACP session"),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains("Sign in to ACP agent"),
+        "{listed_text}"
+    );
+
+    // With one listed session the menu is: new chat, new ACP, refresh, session, close,
+    // delete, sign in. Index 6 signs in (single mock auth method is used directly).
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 6 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("ACP authentication completed: mock-auth")
+    })
+    .await;
+
+    // Close the active session via the menu (index 4).
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 4 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Closed the active ACP session.")
+    })
+    .await;
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

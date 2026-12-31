@@ -129,6 +129,14 @@ impl MultilineMode {
             _ => Self::Auto,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
 }
 
 /// Which agent tools may run without an approval card.
@@ -234,6 +242,10 @@ pub struct PluginConfig {
     pub terminal_context: bool,
     /// Number of inline completion candidates to request when supported (1-4).
     pub candidate_count: usize,
+    /// Explicit chat context window in tokens (0 = infer from the model name).
+    pub context_window: u64,
+    /// Include clipboard content in chat context.
+    pub clipboard_context: bool,
 }
 
 impl Default for PluginConfig {
@@ -259,6 +271,8 @@ impl Default for PluginConfig {
             embedding_base_url: String::new(),
             terminal_context: true,
             candidate_count: 1,
+            context_window: 0,
+            clipboard_context: false,
         }
     }
 }
@@ -340,6 +354,17 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("candidates").and_then(Value::as_u64) {
             cfg.candidate_count = (v as usize).clamp(1, 4);
+        }
+        if let Some(v) = obj.get("contextWindow") {
+            let tokens = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            if let Some(tokens) = tokens {
+                cfg.context_window = tokens;
+            }
+        }
+        if let Some(v) = obj.get("clipboardContext").and_then(Value::as_bool) {
+            cfg.clipboard_context = v;
         }
 
         cfg
@@ -711,5 +736,27 @@ mod tests {
         );
         assert!(PluginConfig::default().auto_context);
         assert!(!PluginConfig::from_settings(&json!({ "autoContext": false })).auto_context);
+    }
+
+    #[test]
+    fn parses_context_window_and_clipboard_context() {
+        let defaults = PluginConfig::default();
+        assert_eq!(defaults.context_window, 0);
+        assert!(!defaults.clipboard_context);
+        assert_eq!(MultilineMode::Auto.as_str(), "auto");
+        assert_eq!(MultilineMode::Always.as_str(), "always");
+        assert_eq!(MultilineMode::Never.as_str(), "never");
+
+        let cfg = PluginConfig::from_settings(&json!({
+            "contextWindow": 32000,
+            "clipboardContext": true
+        }));
+        assert_eq!(cfg.context_window, 32_000);
+        assert!(cfg.clipboard_context);
+
+        let cfg = PluginConfig::from_settings(&json!({ "contextWindow": " 4096 " }));
+        assert_eq!(cfg.context_window, 4_096);
+        let cfg = PluginConfig::from_settings(&json!({ "contextWindow": "bogus" }));
+        assert_eq!(cfg.context_window, 0);
     }
 }

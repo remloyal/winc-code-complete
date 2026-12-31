@@ -911,6 +911,100 @@ impl ChatSession {
     }
 }
 
+/// Rough token estimate: 4 chars per token rounded up, at least 1 for non-empty text.
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    text.chars().count().div_ceil(4).max(1)
+}
+
+/// Trims the oldest non-system history groups until the estimated token count fits
+/// `max_tokens`. All system messages (including compaction summaries) and the last user
+/// message with everything after it are always kept; assistant tool-call messages stay
+/// grouped with their tool results, and orphan tool messages before the protected suffix
+/// are skipped.
+pub fn trim_messages_to_budget(messages: &mut Vec<ChatMessage>, max_tokens: usize) {
+    if messages.is_empty() {
+        return;
+    }
+    let mut remaining: usize = messages
+        .iter()
+        .map(|msg| estimate_tokens(&msg.content))
+        .sum();
+    if remaining <= max_tokens {
+        return;
+    }
+
+    // Protect the last user message and following messages; otherwise the last assistant.
+    let protected_start = messages
+        .iter()
+        .rposition(|msg| msg.role == "user")
+        .or_else(|| messages.iter().rposition(|msg| msg.role == "assistant"))
+        .unwrap_or(messages.len());
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut orphan_tools: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < protected_start {
+        let msg = &messages[i];
+        if msg.role == "system" {
+            i += 1;
+            continue;
+        }
+        if msg.role == "tool" {
+            orphan_tools.push(i);
+            i += 1;
+            continue;
+        }
+        if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+            let ids: Vec<&str> = msg.tool_calls.iter().map(|call| call.id.as_str()).collect();
+            let mut group = vec![i];
+            let mut j = i + 1;
+            while j < protected_start && messages[j].role == "tool" {
+                let attached = messages[j]
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| ids.contains(&id));
+                if attached {
+                    group.push(j);
+                } else {
+                    orphan_tools.push(j);
+                }
+                j += 1;
+            }
+            groups.push(group);
+            i = j;
+            continue;
+        }
+        groups.push(vec![i]);
+        i += 1;
+    }
+
+    let mut dropped = vec![false; messages.len()];
+    for &idx in &orphan_tools {
+        dropped[idx] = true;
+        remaining = remaining.saturating_sub(estimate_tokens(&messages[idx].content));
+    }
+    for group in &groups {
+        if remaining <= max_tokens {
+            break;
+        }
+        for &idx in group {
+            dropped[idx] = true;
+            remaining = remaining.saturating_sub(estimate_tokens(&messages[idx].content));
+        }
+    }
+    if dropped.iter().any(|value| *value) {
+        let mut idx = 0;
+        messages.retain(|_| {
+            let keep = !dropped[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
 /// Drops tool calls without a matching tool result and orphan tool results, so an
 /// interrupted agent turn (Stop / error mid-loop) never breaks the next model request.
 fn sanitize_tool_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -1496,5 +1590,132 @@ mod tests {
         lock_name.push(".lock");
         assert!(!PathBuf::from(lock_name).exists());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn estimates_tokens_by_chars() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("a"), 1);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens(&"a".repeat(1000)), 250);
+        assert_eq!(estimate_tokens("你好世界"), 1);
+        assert_eq!(estimate_tokens("你好世界啊"), 2);
+        assert_eq!(estimate_tokens("   "), 1);
+    }
+
+    #[test]
+    fn trims_old_messages_but_keeps_system_and_last_turn() {
+        let mut messages = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user", "u1"),
+            ChatMessage::new("assistant", "a1"),
+            ChatMessage::new("user", "u2"),
+            ChatMessage::new("assistant", "a2"),
+        ];
+        // Under budget: untouched.
+        let original = messages.clone();
+        trim_messages_to_budget(&mut messages, 10);
+        assert_eq!(messages, original);
+
+        // Drops the oldest single message first.
+        trim_messages_to_budget(&mut messages, 4);
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["sys", "a1", "u2", "a2"]);
+
+        // Tiny budget still keeps system messages and the last user/assistant exchange.
+        trim_messages_to_budget(&mut messages, 0);
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["sys", "u2", "a2"]);
+
+        // Multiple system messages (including compaction summaries) are always kept.
+        let mut with_summary = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new(
+                "system",
+                "Summary of earlier conversation (compacted):\nold",
+            ),
+            ChatMessage::new("user", "x".repeat(400)),
+            ChatMessage::new("user", "last"),
+        ];
+        trim_messages_to_budget(&mut with_summary, 1);
+        let roles: Vec<&str> = with_summary.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "system", "user"]);
+        assert_eq!(with_summary.last().unwrap().content, "last");
+        assert_eq!(
+            with_summary[1].content,
+            "Summary of earlier conversation (compacted):\nold"
+        );
+    }
+
+    #[test]
+    fn trim_keeps_tool_call_groups_together_and_skips_orphans() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        let mut messages = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user", "u1"),
+            ChatMessage::assistant_tool_calls(String::new(), vec![call]),
+            ChatMessage::tool_result("c1", "result"),
+            ChatMessage::new("user", "u2"),
+            ChatMessage::new("assistant", "a2"),
+        ];
+        // Budget 5 drops u1 but keeps the whole tool-call group.
+        trim_messages_to_budget(&mut messages, 5);
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec!["system", "assistant", "tool", "user", "assistant"]
+        );
+        // Budget 3 drops u1 then the whole assistant+tool group, never one half.
+        let mut messages = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user", "u1"),
+            ChatMessage::assistant_tool_calls(
+                String::new(),
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ChatMessage::tool_result("c1", "result"),
+            ChatMessage::new("user", "u2"),
+            ChatMessage::new("assistant", "a2"),
+        ];
+        trim_messages_to_budget(&mut messages, 3);
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant"]);
+        assert_eq!(messages[1].content, "u2");
+        assert_eq!(messages[2].content, "a2");
+
+        // Orphan tool results before the last user message are dropped.
+        let mut messages = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::tool_result("missing", "orphan"),
+            ChatMessage::new("user", "u1"),
+            ChatMessage::new("assistant", "a1"),
+            ChatMessage::new("user", "u2"),
+            ChatMessage::new("assistant", "a2"),
+        ];
+        trim_messages_to_budget(&mut messages, 4);
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["sys", "a1", "u2", "a2"]);
+        assert!(messages.iter().all(|m| m.role != "tool"));
+    }
+
+    #[test]
+    fn trim_protects_last_assistant_when_no_user_message() {
+        let mut messages = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user-role-less", "a0"),
+            ChatMessage::new("assistant", "last"),
+        ];
+        trim_messages_to_budget(&mut messages, 0);
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["sys", "last"]);
     }
 }
