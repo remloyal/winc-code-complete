@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chat::llm::ModelInfo;
 pub use crate::config::{format_always_allow_tools, parse_always_allow_tools};
 use crate::config::{
     normalize_always_allow_list, AgentBackend, ApprovalPolicy, ContextSize, MultilineMode,
@@ -130,6 +131,52 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
         completion_model,
         models,
     }]
+}
+
+/// Replaces a profile's model list with the picked provider models, backfilling metadata from
+/// `/models` while keeping older values when the provider omits fields and preserving custom
+/// display names or image flags the user already set.
+pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> Vec<ModelProfile> {
+    let mut models = Vec::with_capacity(picked.len());
+    for info in picked {
+        let id = info.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let old = existing.iter().find(|model| model.id.trim() == id);
+        let old_name = old.map(|model| model.display_name.trim()).unwrap_or("");
+        let api_name = info.display_name.trim();
+        let display_name = if !old_name.is_empty() && old_name != id {
+            old_name.to_owned()
+        } else if !api_name.is_empty() {
+            api_name.to_owned()
+        } else if !old_name.is_empty() {
+            old_name.to_owned()
+        } else {
+            id.to_owned()
+        };
+        let context_window = if info.context_window > 0 {
+            info.context_window
+        } else {
+            old.map(|model| model.context_window).unwrap_or(0)
+        };
+        let max_output_tokens = if info.max_output_tokens > 0 {
+            info.max_output_tokens
+        } else {
+            old.map(|model| model.max_output_tokens).unwrap_or(0)
+        };
+        let input_text = info.input_text && old.map(|model| model.input_text).unwrap_or(true);
+        let input_image = info.input_image || old.map(|model| model.input_image).unwrap_or(false);
+        models.push(ModelProfile {
+            id: id.to_owned(),
+            display_name,
+            context_window,
+            max_output_tokens,
+            input_text,
+            input_image,
+        });
+    }
+    models
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +639,71 @@ pub fn value_index(values: &[&str], value: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_picked_model_metadata_and_backfills_existing() {
+        let existing = vec![
+            ModelProfile {
+                id: "group/a".into(),
+                display_name: "group/a".into(),
+                context_window: 0,
+                max_output_tokens: 0,
+                input_text: true,
+                input_image: false,
+            },
+            ModelProfile {
+                id: "custom".into(),
+                display_name: "My Name".into(),
+                context_window: 4096,
+                max_output_tokens: 1024,
+                input_text: true,
+                input_image: false,
+            },
+        ];
+        let picked = vec![
+            ModelInfo {
+                id: "group/a".into(),
+                display_name: "Model A".into(),
+                context_window: 1_000_000,
+                max_output_tokens: 393_216,
+                input_text: true,
+                input_image: true,
+            },
+            ModelInfo {
+                id: "custom".into(),
+                display_name: "API Name".into(),
+                context_window: 8192,
+                max_output_tokens: 0,
+                input_text: true,
+                input_image: false,
+            },
+            ModelInfo {
+                id: "new/b".into(),
+                display_name: String::new(),
+                context_window: 0,
+                max_output_tokens: 2048,
+                input_text: true,
+                input_image: false,
+            },
+        ];
+        let merged = merge_picked_models(&existing, &picked);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "group/a");
+        assert_eq!(merged[0].display_name, "Model A");
+        assert_eq!(merged[0].context_window, 1_000_000);
+        assert_eq!(merged[0].max_output_tokens, 393_216);
+        assert!(merged[0].input_image);
+        // User display name is kept, API context window backfills, omitted max output stays.
+        assert_eq!(merged[1].display_name, "My Name");
+        assert_eq!(merged[1].context_window, 8192);
+        assert_eq!(merged[1].max_output_tokens, 1024);
+        // New model falls back to its id and uses the API values.
+        assert_eq!(merged[2].display_name, "new/b");
+        assert_eq!(merged[2].max_output_tokens, 2048);
+        assert_eq!(merged[2].context_window, 0);
+        assert!(merged[2].input_text);
+        assert!(!merged[2].input_image);
+    }
 
     #[test]
     fn diff_overrides_only_changed_fields_and_apply() {

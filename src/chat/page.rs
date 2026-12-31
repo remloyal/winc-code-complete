@@ -3583,7 +3583,10 @@ mod tests {
         let mut picker = ModelPickerState {
             profile_id: "p1".into(),
             provider_name: "Magpie".into(),
-            available: vec!["group/a".into(), "group/b".into(), "other/c".into()],
+            available: ["group/a", "group/b", "other/c"]
+                .into_iter()
+                .map(crate::chat::llm::ModelInfo::from_id)
+                .collect(),
             selected: ["group/a".to_owned()].into_iter().collect(),
             query: String::new(),
         };
@@ -3627,7 +3630,11 @@ mod tests {
         assert!(text.contains("没有匹配“missing”的模型"), "{text}");
 
         picker.query.clear();
-        picker.selected = picker.available.iter().cloned().collect();
+        picker.selected = picker
+            .available
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
         assert!(picker.all_selected());
         let mut opts = base_opts("m", UiLocale::Zh);
         opts.settings_mode = true;

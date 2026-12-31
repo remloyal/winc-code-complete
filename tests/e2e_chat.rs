@@ -3925,7 +3925,7 @@ async fn e2e_chat_dynamic_model_list_picker() {
                 .lock()
                 .await
                 .push(request.lines().next().unwrap_or("").trim().to_owned());
-            let body = r#"{"data":[{"id":"group/model-a"},{"id":"group/model-b"}]}"#;
+            let body = r#"{"data":[{"id":"group/model-a","display_name":"Model A","context_window":1000000,"max_output_tokens":393216,"modalities":{"input":["text","image","pdf"]}},{"id":"group/model-b","context_length":1048576,"max_output_tokens":524288,"modalities":{"input":["text"]}}]}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -4112,6 +4112,9 @@ async fn e2e_chat_dynamic_model_list_picker() {
     let applied_text = applied.to_string();
     assert!(applied_text.contains("model:0:0:id"), "{applied_text}");
     assert!(applied_text.contains("model:0:1:id"), "{applied_text}");
+    assert!(applied_text.contains("Model A"), "{applied_text}");
+    assert!(applied_text.contains("1000000"), "{applied_text}");
+    assert!(applied_text.contains("393216"), "{applied_text}");
 
     host.send(json!({
         "jsonrpc": "2.0",
@@ -4145,7 +4148,17 @@ async fn e2e_chat_dynamic_model_list_picker() {
     let models = saved["provider_profiles"][0]["models"].as_array().unwrap();
     assert_eq!(models.len(), 2, "{saved}");
     assert_eq!(models[0]["id"], "group/model-a", "{saved}");
+    assert_eq!(models[0]["display_name"], "Model A", "{saved}");
+    assert_eq!(models[0]["context_window"], 1_000_000, "{saved}");
+    assert_eq!(models[0]["max_output_tokens"], 393_216, "{saved}");
+    assert_eq!(models[0]["input_text"], true, "{saved}");
+    assert_eq!(models[0]["input_image"], true, "{saved}");
     assert_eq!(models[1]["id"], "group/model-b", "{saved}");
+    assert_eq!(models[1]["display_name"], "group/model-b", "{saved}");
+    assert_eq!(models[1]["context_window"], 1_048_576, "{saved}");
+    assert_eq!(models[1]["max_output_tokens"], 524_288, "{saved}");
+    assert_eq!(models[1]["input_text"], true, "{saved}");
+    assert_eq!(models[1]["input_image"], false, "{saved}");
     assert_eq!(
         saved["provider_profiles"][0]["chat_model"], "group/model-b",
         "{saved}"

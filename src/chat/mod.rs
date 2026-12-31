@@ -225,8 +225,8 @@ pub enum ChatEditorPurpose {
 pub struct ModelPickerState {
     pub profile_id: String,
     pub provider_name: String,
-    /// Model ids returned by the provider, in provider order.
-    pub available: Vec<String>,
+    /// Models returned by the provider, in provider order, with metadata.
+    pub available: Vec<llm::ModelInfo>,
     /// Checked model ids.
     pub selected: HashSet<String>,
     /// Case-insensitive search filter over `available`.
@@ -239,15 +239,15 @@ impl ModelPickerState {
         self.available
             .iter()
             .enumerate()
-            .filter(|(_, id)| query.is_empty() || id.to_lowercase().contains(&query))
-            .map(|(idx, id)| (idx, id.as_str()))
+            .filter(|(_, model)| query.is_empty() || model.id.to_lowercase().contains(&query))
+            .map(|(idx, model)| (idx, model.id.as_str()))
             .collect()
     }
 
     pub fn selected_count(&self) -> usize {
         self.available
             .iter()
-            .filter(|id| self.selected.contains(id.as_str()))
+            .filter(|model| self.selected.contains(model.id.as_str()))
             .count()
     }
 
@@ -256,7 +256,7 @@ impl ModelPickerState {
             && self
                 .available
                 .iter()
-                .all(|id| self.selected.contains(id.as_str()))
+                .all(|model| self.selected.contains(model.id.as_str()))
     }
 }
 

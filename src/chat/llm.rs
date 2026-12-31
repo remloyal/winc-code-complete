@@ -208,14 +208,134 @@ fn resolve_models_endpoint(provider: Provider, base_url: &str) -> String {
     }
 }
 
-fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<String>, String> {
+/// One model returned by a provider's `/models` API, including the metadata that can be
+/// backfilled into the service model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+    pub input_text: bool,
+    pub input_image: bool,
+}
+
+impl Default for ModelInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            context_window: 0,
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: false,
+        }
+    }
+}
+
+impl ModelInfo {
+    pub fn from_id(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            display_name: id.clone(),
+            id,
+            ..Self::default()
+        }
+    }
+}
+
+fn first_text(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn positive_u64(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| {
+                let number = number.as_f64()?;
+                (number.is_finite() && number > 0.0).then_some(number as u64)
+            })
+            .filter(|number| *number > 0),
+        Value::String(text) => text.trim().parse::<u64>().ok().filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
+fn first_token_limit(value: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| positive_u64(value.get(*key)))
+        .unwrap_or(0)
+}
+
+fn modality_strings(values: &[Value]) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn model_modality_strings(item: &Value) -> Option<Vec<String>> {
+    for pointer in ["/modalities/input", "/architecture/input_modalities"] {
+        if let Some(values) = item.pointer(pointer).and_then(Value::as_array) {
+            let list = modality_strings(values);
+            if !list.is_empty() {
+                return Some(list);
+            }
+        }
+    }
+    for key in ["input_modalities", "modalities"] {
+        if let Some(values) = item.get(key).and_then(Value::as_array) {
+            let list = modality_strings(values);
+            if !list.is_empty() {
+                return Some(list);
+            }
+        }
+    }
+    let modality = item
+        .pointer("/architecture/modality")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("modality").and_then(Value::as_str))?;
+    let input = modality.split("->").next().unwrap_or(modality);
+    let list: Vec<String> = input
+        .split(['+', ',', '/', ' '])
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+fn model_modalities(item: &Value) -> (bool, bool) {
+    if let Some(list) = model_modality_strings(item) {
+        let has_text = list
+            .iter()
+            .any(|value| matches!(value.as_str(), "text" | "text/plain" | "input_text"));
+        let has_image = list
+            .iter()
+            .any(|value| matches!(value.as_str(), "image" | "vision" | "image_url"));
+        return (has_text, has_image);
+    }
+    let vision = item.get("vision").and_then(Value::as_bool).unwrap_or(false);
+    (true, vision)
+}
+
+fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>, String> {
     let items = if provider == Provider::Ollama {
         value.get("models").and_then(Value::as_array)
     } else {
         value.get("data").and_then(Value::as_array)
     };
     let items = items.ok_or_else(|| "response did not contain a model list".to_owned())?;
-    let mut models = Vec::new();
+    let mut models: Vec<ModelInfo> = Vec::new();
     for item in items {
         let name = if provider == Provider::Ollama {
             item.get("name").and_then(Value::as_str)
@@ -225,15 +345,52 @@ fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<String>, St
         let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
             continue;
         };
-        if !models.iter().any(|existing: &String| existing == name) {
-            models.push(name.to_owned());
+        if models.iter().any(|existing| existing.id == name) {
+            continue;
         }
+        let display_name =
+            first_text(item, &["display_name", "name"]).unwrap_or_else(|| name.to_owned());
+        let context_window = first_token_limit(
+            item,
+            &[
+                "context_window",
+                "context_length",
+                "max_input_tokens",
+                "context_size",
+            ],
+        );
+        let context_window = if context_window > 0 {
+            context_window
+        } else {
+            item.get("top_provider")
+                .map(|top| first_token_limit(top, &["context_length", "max_input_tokens"]))
+                .unwrap_or(0)
+        };
+        let max_output_tokens = first_token_limit(
+            item,
+            &["max_output_tokens", "max_completion_tokens", "max_tokens"],
+        );
+        let max_output_tokens = if max_output_tokens > 0 {
+            max_output_tokens
+        } else {
+            item.get("top_provider")
+                .map(|top| first_token_limit(top, &["max_completion_tokens", "max_output_tokens"]))
+                .unwrap_or(0)
+        };
+        let (input_text, input_image) = model_modalities(item);
+        let mut info = ModelInfo::from_id(name);
+        info.display_name = display_name;
+        info.context_window = context_window;
+        info.max_output_tokens = max_output_tokens;
+        info.input_text = input_text;
+        info.input_image = input_image;
+        models.push(info);
     }
     Ok(models)
 }
 
 /// Lists models offered by the configured chat provider.
-pub async fn list_models(cfg: &PluginConfig, key: Option<&str>) -> Result<Vec<String>, String> {
+pub async fn list_models(cfg: &PluginConfig, key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
     let chat = ChatModelConfig::resolve(cfg);
     let provider = chat.provider;
     let base = chat.base_url.trim();
@@ -1082,6 +1239,10 @@ mod tests {
         );
     }
 
+    fn model_ids(models: &[ModelInfo]) -> Vec<String> {
+        models.iter().map(|model| model.id.clone()).collect()
+    }
+
     #[tokio::test]
     async fn lists_openai_compatible_models_with_bearer_key() {
         let (base, server) = spawn_models_server(
@@ -1094,7 +1255,10 @@ mod tests {
             "baseUrl": format!("{base}/v1")
         }));
         let models = list_models(&cfg, Some("sk-secret")).await.unwrap();
-        assert_eq!(models, vec!["model-b".to_owned(), "model-a".to_owned()]);
+        assert_eq!(
+            model_ids(&models),
+            vec!["model-b".to_owned(), "model-a".to_owned()]
+        );
         let request = server.await.unwrap();
         assert!(
             request.starts_with("GET /v1/models "),
@@ -1112,7 +1276,10 @@ mod tests {
             "provider": "custom",
             "baseUrl": base
         }));
-        assert_eq!(list_models(&cfg, None).await.unwrap(), vec!["m".to_owned()]);
+        assert_eq!(
+            model_ids(&list_models(&cfg, None).await.unwrap()),
+            vec!["m".to_owned()]
+        );
         let request = server.await.unwrap();
         assert!(
             !request.to_ascii_lowercase().contains("authorization:"),
@@ -1121,10 +1288,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parses_model_metadata_from_models_response() {
+        let body = r#"{"data":[
+            {
+                "id":"group/deepseek-flash",
+                "display_name":"永不卡住",
+                "name":"永不卡住",
+                "context_length":1000000,
+                "context_window":1000000,
+                "max_input_tokens":1000000,
+                "max_output_tokens":393216,
+                "modalities":{"input":["text","image","pdf"],"output":["text"]},
+                "reasoning":true,
+                "reasoning_levels":["low","high","max"],
+                "supported_parameters":["tools","tool_choice","reasoning"],
+                "tool_call":true
+            },
+            {
+                "id":"group/translate",
+                "display_name":"翻译",
+                "context_window":1048576,
+                "max_output_tokens":524288,
+                "modalities":{"input":["image"]}
+            },
+            {
+                "id":"plain"
+            },
+            {
+                "id":"or/model",
+                "name":"OR Model",
+                "context_length":128000,
+                "top_provider":{"max_completion_tokens":4096},
+                "architecture":{"modality":"text+image->text"},
+                "vision":true
+            }
+        ]}"#;
+        let (base, server) = spawn_models_server("200 OK", body).await;
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "custom",
+            "baseUrl": format!("{base}/v1")
+        }));
+        let models = list_models(&cfg, None).await.unwrap();
+        let _ = server.await;
+        assert_eq!(
+            models[0],
+            ModelInfo {
+                id: "group/deepseek-flash".into(),
+                display_name: "永不卡住".into(),
+                context_window: 1_000_000,
+                max_output_tokens: 393_216,
+                input_text: true,
+                input_image: true,
+            }
+        );
+        assert_eq!(
+            models[1],
+            ModelInfo {
+                id: "group/translate".into(),
+                display_name: "翻译".into(),
+                context_window: 1_048_576,
+                max_output_tokens: 524_288,
+                input_text: false,
+                input_image: true,
+            }
+        );
+        assert_eq!(
+            models[2],
+            ModelInfo {
+                id: "plain".into(),
+                display_name: "plain".into(),
+                context_window: 0,
+                max_output_tokens: 0,
+                input_text: true,
+                input_image: false,
+            }
+        );
+        assert_eq!(
+            models[3],
+            ModelInfo {
+                id: "or/model".into(),
+                display_name: "OR Model".into(),
+                context_window: 128_000,
+                max_output_tokens: 4096,
+                input_text: true,
+                input_image: true,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn lists_anthropic_models_with_anthropic_headers() {
         let (base, server) = spawn_models_server(
             "200 OK",
-            r#"{"data":[{"id":"claude-a"},{"id":"claude-b"}]}"#,
+            r#"{"data":[{"id":"claude-a","display_name":"Claude A"},{"id":"claude-b"}]}"#,
         )
         .await;
         let cfg = PluginConfig::from_settings(&json!({
@@ -1132,7 +1388,12 @@ mod tests {
             "baseUrl": base
         }));
         let models = list_models(&cfg, Some("sk-ant")).await.unwrap();
-        assert_eq!(models, vec!["claude-a".to_owned(), "claude-b".to_owned()]);
+        assert_eq!(
+            model_ids(&models),
+            vec!["claude-a".to_owned(), "claude-b".to_owned()]
+        );
+        assert_eq!(models[0].display_name, "Claude A");
+        assert_eq!(models[1].display_name, "claude-b");
         let request = server.await.unwrap();
         assert!(
             request.starts_with("GET /v1/models "),
@@ -1156,7 +1417,7 @@ mod tests {
         }));
         let models = list_models(&cfg, Some("ignored")).await.unwrap();
         assert_eq!(
-            models,
+            model_ids(&models),
             vec!["qwen2.5-coder:7b".to_owned(), "llama3".to_owned()]
         );
         let request = server.await.unwrap();

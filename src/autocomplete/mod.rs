@@ -52,7 +52,7 @@ pub enum WorkerEvent {
     /// Dynamic model list fetched for a provider profile's "fetch models" button.
     ProfileModels {
         profile_id: String,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<crate::chat::llm::ModelInfo>, String>,
     },
     AgentFetch {
         call_id: String,

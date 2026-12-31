@@ -890,6 +890,7 @@ impl Engine {
                 }
                 if self.chat.settings_mode {
                     self.chat.settings_mode = false;
+                    self.chat.session.notice = None;
                 } else {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
@@ -912,6 +913,7 @@ impl Engine {
                 self.chat.settings_mode = false;
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
+                self.chat.session.notice = None;
                 self.render_chat_full();
             }
             "save_settings" => self.save_panel_settings(),
@@ -1330,7 +1332,7 @@ impl Engine {
             let Some(picker) = self.chat.model_picker.as_mut() else {
                 return;
             };
-            let Some(model_id) = picker.available.get(index).cloned() else {
+            let Some(model_id) = picker.available.get(index).map(|model| model.id.clone()) else {
                 return;
             };
             if value.as_bool().unwrap_or(false) {
@@ -2045,6 +2047,7 @@ impl Engine {
             });
         self.chat.connection_test = None;
         self.render_chat_full();
+        self.sync_settings_inputs();
     }
 
     fn profile_delete(&mut self, index: usize) {
@@ -2064,6 +2067,7 @@ impl Engine {
         self.chat.pending_models_profile = None;
         self.chat.connection_test = None;
         self.render_chat_full();
+        self.sync_settings_inputs();
     }
 
     fn profile_activate(&mut self, index: usize) {
@@ -2113,7 +2117,9 @@ impl Engine {
         if picker.all_selected() {
             picker.selected.clear();
         } else {
-            picker.selected.extend(picker.available.iter().cloned());
+            picker
+                .selected
+                .extend(picker.available.iter().map(|model| model.id.clone()));
         }
         self.refresh_model_picker_list();
     }
@@ -2125,39 +2131,26 @@ impl Engine {
         if picker.selected.is_empty() {
             return;
         }
-        let Some(profile) = self
+        let Some(profile_index) = self
             .chat
             .settings_draft
             .profiles
-            .iter_mut()
-            .find(|profile| profile.id == picker.profile_id)
+            .iter()
+            .position(|profile| profile.id == picker.profile_id)
         else {
             self.chat.model_picker = None;
             self.render_chat_full();
             return;
         };
+        let profile = &mut self.chat.settings_draft.profiles[profile_index];
         let old_models = std::mem::take(&mut profile.models);
-        let mut new_models = Vec::new();
-        for id in &picker.available {
-            if !picker.selected.contains(id) {
-                continue;
-            }
-            if let Some(existing) = old_models
-                .iter()
-                .find(|model| model.id.trim() == id.as_str())
-            {
-                new_models.push(existing.clone());
-            } else {
-                new_models.push(crate::chat::panel_settings::ModelProfile {
-                    id: id.clone(),
-                    display_name: id.clone(),
-                    context_window: 0,
-                    max_output_tokens: 0,
-                    input_text: true,
-                    input_image: false,
-                });
-            }
-        }
+        let picked: Vec<crate::chat::llm::ModelInfo> = picker
+            .available
+            .iter()
+            .filter(|model| picker.selected.contains(model.id.as_str()))
+            .cloned()
+            .collect();
+        let new_models = crate::chat::panel_settings::merge_picked_models(&old_models, &picked);
         let count = new_models.len();
         profile.models = new_models;
         if !profile
@@ -2186,6 +2179,7 @@ impl Engine {
             UiLocale::Zh => format!("已更新模型列表（{count} 个模型）。"),
         });
         self.render_chat_full();
+        self.sync_settings_inputs();
     }
 
     fn profile_model_add(&mut self, index: usize) {
@@ -2204,6 +2198,7 @@ impl Engine {
                     input_image: false,
                 });
             self.render_chat_full();
+            self.sync_settings_inputs();
         }
     }
 
@@ -2230,6 +2225,7 @@ impl Engine {
         }
         self.chat.connection_test = None;
         self.render_chat_full();
+        self.sync_settings_inputs();
     }
 
     fn start_fetch_profile_models(&mut self, index: usize) {
@@ -2294,7 +2290,7 @@ impl Engine {
     pub(super) fn chat_profile_models_event(
         &mut self,
         profile_id: String,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<crate::chat::llm::ModelInfo>, String>,
     ) {
         if !self.chat.settings_mode || !self.chat.open {
             return;
@@ -2314,13 +2310,21 @@ impl Engine {
         };
         match result {
             Ok(models) => {
-                let mut available: Vec<String> = Vec::new();
-                for model in models {
-                    let id = model.trim();
-                    if id.is_empty() || available.iter().any(|entry| entry == id) {
+                let mut available: Vec<crate::chat::llm::ModelInfo> = Vec::new();
+                for mut model in models {
+                    let id = model.id.trim().to_owned();
+                    if id.is_empty()
+                        || available
+                            .iter()
+                            .any(|entry: &crate::chat::llm::ModelInfo| entry.id == id)
+                    {
                         continue;
                     }
-                    available.push(id.to_owned());
+                    model.id = id;
+                    if model.display_name.trim().is_empty() {
+                        model.display_name = model.id.clone();
+                    }
+                    available.push(model);
                 }
                 if available.is_empty() {
                     self.chat.session.notice = Some(match self.locale {
@@ -2334,7 +2338,7 @@ impl Engine {
                         .iter()
                         .filter_map(|model| {
                             let id = model.id.trim();
-                            (!id.is_empty() && available.iter().any(|entry| entry == id))
+                            (!id.is_empty() && available.iter().any(|entry| entry.id == id))
                                 .then(|| id.to_owned())
                         })
                         .collect();
@@ -2839,6 +2843,7 @@ impl Engine {
                     UiLocale::Zh => "已恢复默认设置。".to_owned(),
                 });
                 self.render_chat_full();
+                self.sync_settings_inputs();
             }
             Err(err) => {
                 self.chat.session.last_error = Some(format!("settings reset failed: {err}"));
@@ -3067,6 +3072,59 @@ impl Engine {
             "winc/setInput",
             json!({ "page": page::PAGE_ID, "id": page::INPUT_ID, "value": value }),
         );
+    }
+
+    fn set_page_input(&self, id: &str, value: &str) {
+        if !self.chat.open || !self.chat.settings_mode {
+            return;
+        }
+        self.rpc.notify(
+            "winc/setInput",
+            json!({ "page": page::PAGE_ID, "id": id, "value": value }),
+        );
+    }
+
+    /// Winc keeps the current text of existing page input ids across renders. After the plugin
+    /// changes the draft programmatically (metadata backfill, reset, row/profile removal), push
+    /// the draft values back into any visible input fields so they do not display stale text.
+    fn sync_settings_inputs(&self) {
+        if !self.chat.open || !self.chat.settings_mode {
+            return;
+        }
+        let draft = &self.chat.settings_draft;
+        for (p_index, profile) in draft.profiles.iter().enumerate() {
+            self.set_page_input(&format!("prof:{p_index}:name"), &profile.name);
+            self.set_page_input(&format!("prof:{p_index}:base_url"), &profile.base_url);
+            for (m_index, model) in profile.models.iter().enumerate() {
+                self.set_page_input(&format!("model:{p_index}:{m_index}:id"), &model.id);
+                self.set_page_input(
+                    &format!("model:{p_index}:{m_index}:name"),
+                    &model.display_name,
+                );
+                self.set_page_input(
+                    &format!("model:{p_index}:{m_index}:ctx"),
+                    &model.context_window.to_string(),
+                );
+                self.set_page_input(
+                    &format!("model:{p_index}:{m_index}:max"),
+                    &model.max_output_tokens.to_string(),
+                );
+            }
+        }
+        for (id, value) in [
+            ("set_rules_file", draft.rules_file.as_str()),
+            ("set_acp_command", draft.acp_command.as_str()),
+            ("set_embedding_model", draft.embedding_model.as_str()),
+            ("set_embedding_base_url", draft.embedding_base_url.as_str()),
+            ("set_config_file", draft.config_file.as_str()),
+            ("set_debounce_ms", draft.debounce_ms.as_str()),
+            ("set_candidates", draft.candidates.as_str()),
+            ("set_context_window", draft.context_window.as_str()),
+            ("set_disabled_languages", draft.disabled_languages.as_str()),
+            ("set_always_allow_tools", draft.always_allow_tools.as_str()),
+        ] {
+            self.set_page_input(id, value);
+        }
     }
 
     fn focus_chat_input(&mut self) {
