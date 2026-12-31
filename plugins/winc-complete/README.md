@@ -4,14 +4,14 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`dev.winc-complete`, v0.6.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
+> Development preview (`dev.winc-complete`, v0.7.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
 
 ## Features
 
-- Inline ghost-text suggestions via Winc's native `winc/setGhostText` (Tab accepts, Esc dismisses).
+- Inline ghost-text suggestions via Winc's native `winc/setGhostText` (Tab accepts, Esc dismisses). Pressing `Ctrl+Space` also exposes the active ghost suggestion in Winc's completion list (`winc/completion`; automatic triggers return no items so the list never competes with ghost text).
 - Providers: **DeepSeek** FIM (`api.deepseek.com/beta`, default `deepseek-flash`), **Codestral** (`api.mistral.ai/v1/fim/completions`, default `codestral-latest`), **Ollama** local (`/api/generate`, default `qwen2.5-coder:7b`), and **Custom** OpenAI-compatible `/completions` endpoints.
 - FIM prompt templates adapted from Continue for custom endpoints: `qwen-coder`, `deepseek`, `codestral`, `starcoder`, `codellama`, `codegemma`, `granite4`, `seed-coder`, `hole-filler` (auto-selected from the model name), with multi-file context injection (Qwen `<|file_sep|>`, Codestral `+++++ path`, StarCoder `<file_sep>`).
-- **Cross-file context**: recently edited ranges, open tabs, workspace-bounded imports (Python / Rust / JS-TS / quoted includes), BM25-ranked snippets and **LSP definitions / hover** from Winc's attached language servers, assembled into a KV-cache-friendly pinned header (per 16-line bucket / 45s TTL). Three context budgets (`compact` / `balanced` / `large`).
+- **Cross-file context**: recently edited ranges, open tabs, workspace-bounded imports (Python / Rust / JS-TS / quoted includes), BM25-ranked snippets, **LSP definitions / hover**, and nearby **LSP diagnostics** from Winc's attached language servers, assembled into a KV-cache-friendly pinned header (per 16-line bucket / 45s TTL). Three context budgets (`compact` / `balanced` / `large`).
 - **Continue-style model config**: point `configFile` at a JSON file with `models` and `roles`; the `autocomplete` role overrides provider, model, base URL, template and a declared secret key name (`deepseekApiKey` / `codestralApiKey` / `customApiKey`). The file is watched and reloaded on change.
 - Completion cache (LRU) for repeated contexts, shown as `local` hits in the status bar tooltip.
 - Debounced triggering (fast triggers are snappier; manual trigger via `Alt+\`), yields Tab to LSP completion popups when a language server is attached, skips reads on sensitive files, and honors `.winc-completeignore` (gitignore syntax).

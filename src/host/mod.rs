@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -24,8 +24,8 @@ use crate::autocomplete::context::extract_fim_context;
 use crate::autocomplete::crossfile::ContextEngine;
 use crate::autocomplete::generate::{FimClient, FimError, FimRequest, TokenUsage};
 use crate::autocomplete::lsp_context::{
-    file_uri_from_path, find_lsp_query_symbol, format_display_path, parse_lsp_hover_text,
-    parse_lsp_locations, to_lsp_position, LspDefinitionEntry, LspEncoding,
+    file_uri_from_path, find_lsp_query_symbol, format_display_path, parse_lsp_diagnostics,
+    parse_lsp_hover_text, parse_lsp_locations, to_lsp_position, LspDefinitionEntry, LspEncoding,
 };
 use crate::autocomplete::postprocess::{
     advance_position, clean_completion, clean_final_completion, normalize_lf,
@@ -107,6 +107,9 @@ enum PendingRpcRequest {
         revision: u64,
         method: String,
         symbol: String,
+    },
+    LspDiagnostics {
+        document: u64,
     },
     /// Request whose reply is not needed (e.g. `winc/watchFiles`).
     Ignore,
@@ -353,6 +356,13 @@ impl Engine {
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
             let method = method.to_owned();
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            if method == "winc/completion" {
+                if let Some(id) = msg.get("id").cloned().filter(|id| !id.is_null()) {
+                    let reply = completion_reply(&params, self.active_ghost.as_ref());
+                    self.rpc.respond(id, reply);
+                    return;
+                }
+            }
             self.handle_notification(&method, &params);
         } else if let Some(id) = msg.get("id").and_then(Value::as_u64) {
             self.handle_response(id, &msg);
@@ -1102,6 +1112,15 @@ impl Engine {
                 method,
                 symbol,
             } => self.on_lsp_lookup_response(document, revision, &method, symbol, msg),
+            PendingRpcRequest::LspDiagnostics { document } => {
+                let lsp_result = msg.get("result").and_then(|r| r.get("result"));
+                if let Some(result) = lsp_result.filter(|r| !r.is_null()) {
+                    let items = parse_lsp_diagnostics(result);
+                    if !items.is_empty() {
+                        self.context.record_diagnostics(document, items);
+                    }
+                }
+            }
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
@@ -1258,6 +1277,34 @@ impl Engine {
     fn prefetch_lsp_context(&mut self, document: u64, revision: u64, position: Position) {
         if !self.has_attached_lsp(document) || self.is_doc_sensitive(document) {
             return;
+        }
+        let doc_uri = self
+            .docs
+            .get(document)
+            .and_then(|doc| doc.path.as_deref())
+            .map(file_uri_from_path);
+        if let Some(uri) = doc_uri {
+            let already_pending = self
+                .pending
+                .values()
+                .any(|e| matches!(&e.request, PendingRpcRequest::LspDiagnostics { document: d } if *d == document));
+            if !self.context.has_recent_diagnostics(document) && !already_pending {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::LspDiagnostics { document },
+                    },
+                );
+                self.rpc.lsp_request(
+                    id,
+                    document,
+                    revision,
+                    "textDocument/diagnostic",
+                    serde_json::json!({ "textDocument": { "uri": uri } }),
+                );
+            }
         }
         let prepared = {
             let Some(doc) = self.docs.get(document) else {
@@ -1920,4 +1967,117 @@ fn extract_workspace_root(params: &Value) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Builds the `winc/completion` reply. Automatic triggers return no items so the completion
+/// list never competes with ghost text; a manual invoke (`Ctrl+Space`) offers the active ghost
+/// suggestion as a single completion-list item.
+fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
+    let empty = json!({ "items": [] });
+    if params.get("trigger").and_then(Value::as_str) != Some("invoked") {
+        return empty;
+    }
+    let Some(ghost) = ghost else {
+        return empty;
+    };
+    if ghost.text.trim().is_empty() {
+        return empty;
+    }
+    let document = params.get("document").and_then(Value::as_u64);
+    let position = params.get("position").and_then(Position::from_json);
+    if document != Some(ghost.document) || position != Some(ghost.position) {
+        return empty;
+    }
+    let mut insert_text = String::new();
+    for ch in ghost.text.chars() {
+        if insert_text.len() + ch.len_utf8() > 16 * 1024 {
+            break;
+        }
+        insert_text.push(ch);
+    }
+    if insert_text.is_empty() {
+        return empty;
+    }
+    let first_line = ghost
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Winc Complete");
+    let label: String = first_line.chars().take(80).collect();
+    json!({
+        "items": [{
+            "label": label,
+            "kind": 1,
+            "detail": "Winc Complete",
+            "insertText": insert_text,
+            "snippet": false,
+            "range": { "start": ghost.position.to_json(), "end": ghost.position.to_json() }
+        }]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ghost() -> ActiveGhost {
+        ActiveGhost {
+            document: 7,
+            revision: 3,
+            position: Position { line: 4, column: 9 },
+            text: "println!(\"hi\");\n}".into(),
+        }
+    }
+
+    #[test]
+    fn completion_popup_only_answers_manual_invoke() {
+        let ghost = ghost();
+        let invoked = json!({
+            "document": 7,
+            "revision": 3,
+            "position": { "line": 4, "column": 9 },
+            "trigger": "invoked"
+        });
+        let reply = completion_reply(&invoked, Some(&ghost));
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["insertText"], "println!(\"hi\");\n}");
+        assert_eq!(
+            items[0]["range"]["start"],
+            json!({ "line": 4, "column": 9 })
+        );
+        assert_eq!(items[0]["range"]["end"], json!({ "line": 4, "column": 9 }));
+
+        // Automatic triggers stay empty so the popup does not compete with ghost text.
+        let automatic = json!({
+            "document": 7,
+            "revision": 3,
+            "position": { "line": 4, "column": 9 },
+            "trigger": "character",
+            "character": "."
+        });
+        assert_eq!(
+            completion_reply(&automatic, Some(&ghost))["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        // Stale positions or missing ghost return no items.
+        let stale = json!({
+            "document": 7,
+            "revision": 3,
+            "position": { "line": 5, "column": 1 },
+            "trigger": "invoked"
+        });
+        assert!(completion_reply(&stale, Some(&ghost))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(completion_reply(&invoked, None)["items"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
 }

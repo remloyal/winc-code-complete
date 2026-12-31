@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 ### Agent tools & diff review
 - `apply_patch` tool: single-file `*** Begin Patch` blocks (`*** Update File:` / `*** Add File:`) with unique context matching, CRLF preservation, and approval preview; staged through `winc/writeFile` like other writes.
@@ -15,6 +15,11 @@
 - **Conversation management**: history view gains **Rename** (`winc/showInput`) and two-step **Delete** (Delete → Confirm delete) controls.
 - **Token usage**: the footer shows cumulative chat tokens (`Tokens: N in / M out`) from OpenAI usage or Ollama eval counts.
 - Tests: mention parsing, conversation/message editing, full e2e (mentions, usage, retry by index, edit-resend, rename, delete).
+
+### FIM context & completion list
+- **Diagnostics context provider**: when the document has an attached language server, FIM prefetches `textDocument/diagnostic` and adds nearby diagnostics (within 40 lines, up to 5, sorted by severity) to the cross-file header (`# ... (diagnostics)`), cached with the pinned header.
+- **Manual completion list (`winc/completion`)**: manifest now declares `main.completion` for all languages. Automatic triggers return no items so the popup never competes with ghost text; a manual invoke (`Ctrl+Space`) returns the active ghost suggestion as a completion-list item (`insertText` at the cursor).
+- Tests: diagnostics parsing/header inclusion, `winc/completion` invoked/automatic replies (unit + protocol e2e).
 
 ## 0.6.0
 

@@ -4,14 +4,14 @@
 
 [English](./README.md)
 
-> 开发预览（`dev.winc-complete`，v0.6.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
+> 开发预览（`dev.winc-complete`，v0.7.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
 
 ## 功能
 
-- 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。
+- 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。按 `Ctrl+Space` 还会把当前幽灵建议作为补全列表候选项（`winc/completion`）显示；自动触发返回空列表，避免与幽灵文本竞争。
 - 提供方：**DeepSeek** FIM（`api.deepseek.com/beta`，默认 `deepseek-flash`）、**Codestral**（`api.mistral.ai/v1/fim/completions`，默认 `codestral-latest`）、**Ollama** 本地（`/api/generate`，默认 `qwen2.5-coder:7b`）、**自定义** OpenAI 兼容 `/completions` 端点。
 - 自定义端点支持参考 Continue 的 FIM 模板：`qwen-coder`、`deepseek`、`codestral`、`starcoder`、`codellama`、`codegemma`、`granite4`、`seed-coder`、`hole-filler`（`auto` 按模型名自动匹配），并支持多文件上下文注入（Qwen `<|file_sep|>`、Codestral `+++++ path`、StarCoder `<file_sep>`）。
-- **跨文件上下文**：最近编辑区间、打开标签、工作区内的 imports 解析（Python / Rust / JS-TS / 引号 include）、BM25 检索片段，以及来自 Winc 已挂载语言服务器的 **LSP 定义 / hover**；组装为 KV cache 友好的固定头部（16 行分桶 / 45 秒 TTL）。三档上下文预算（`compact` / `balanced` / `large`）。
+- **跨文件上下文**：最近编辑区间、打开标签、工作区内的 imports 解析（Python / Rust / JS-TS / 引号 include）、BM25 检索片段，以及来自 Winc 已挂载语言服务器的 **LSP 定义 / hover** 与光标附近的 **LSP 诊断**；组装为 KV cache 友好的固定头部（16 行分桶 / 45 秒 TTL）。三档上下文预算（`compact` / `balanced` / `large`）。
 - **Continue 风格模型配置**：`configFile` 指向带 `models` 与 `roles` 的 JSON 文件；`autocomplete` 角色可覆盖提供方、模型、Base URL、模板以及声明的密钥名（`deepseekApiKey` / `codestralApiKey` / `customApiKey`）。文件被监听并在变更时重载。
 - 补全缓存（LRU），状态栏 tooltip 中以 `local` 显示本地命中次数。
 - 防抖触发（快速触发更灵敏，`Alt+\` 手动触发）；文档挂载 LSP 时对 `.`/`:`/`->`/标识符前缀避让，把 Tab 让给 LSP 弹窗；敏感文件不触发补全，并支持 `.winc-completeignore`（gitignore 语法）。

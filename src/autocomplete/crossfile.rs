@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ropey::Rope;
 
-use crate::autocomplete::lsp_context::{format_display_path, LspDefinitionEntry};
+use crate::autocomplete::lsp_context::{format_display_path, LspDefinitionEntry, LspDiagnostic};
 use crate::host::documents::{DocumentState, DocumentStore};
 use crate::privacy::SensitiveMatcher;
 use crate::rpc::Position;
@@ -133,6 +133,7 @@ struct CandidateSource {
 pub struct ContextEngine {
     workspace_root: Option<PathBuf>,
     lsp_defs: VecDeque<(LspDefinitionEntry, Instant)>,
+    diagnostics: VecDeque<(u64, Vec<LspDiagnostic>, Instant)>,
     recent_edits: VecDeque<RecentEdit>,
     disk_cache: HashMap<PathBuf, String>,
     epoch: u64,
@@ -150,6 +151,7 @@ impl ContextEngine {
         Self {
             workspace_root: None,
             lsp_defs: VecDeque::new(),
+            diagnostics: VecDeque::new(),
             recent_edits: VecDeque::new(),
             disk_cache: HashMap::new(),
             epoch: 0,
@@ -162,6 +164,7 @@ impl ContextEngine {
             self.workspace_root = root;
             self.disk_cache.clear();
             self.lsp_defs.clear();
+            self.diagnostics.clear();
             self.recent_edits.clear();
             self.bump_epoch();
         }
@@ -202,7 +205,25 @@ impl ContextEngine {
 
     pub fn clear_lsp_defs(&mut self) {
         self.lsp_defs.clear();
+        self.diagnostics.clear();
         self.pinned = None;
+    }
+
+    pub fn record_diagnostics(&mut self, doc: u64, items: Vec<LspDiagnostic>) {
+        self.diagnostics.retain(|(d, _, _)| *d != doc);
+        self.diagnostics.push_front((doc, items, Instant::now()));
+        while self.diagnostics.len() > 4 {
+            self.diagnostics.pop_back();
+        }
+        self.pinned = None;
+    }
+
+    /// True when diagnostics for `doc` were fetched recently, so prefetch can be skipped.
+    pub fn has_recent_diagnostics(&self, doc: u64) -> bool {
+        let now = Instant::now();
+        self.diagnostics
+            .iter()
+            .any(|(d, _, at)| *d == doc && now.duration_since(*at) < Duration::from_secs(30))
     }
 
     /// True when a recent (within 30s) LSP entry exists for `symbol`, so duplicate
@@ -356,6 +377,40 @@ impl ContextEngine {
             .as_deref()
             .map(display)
             .unwrap_or_else(|| doc.name.clone());
+
+        // 1b. LSP diagnostics near the cursor.
+        let now = Instant::now();
+        if let Some((_, items, _)) = self
+            .diagnostics
+            .iter()
+            .find(|(d, _, at)| *d == doc.id && now.duration_since(*at) < LSP_TTL)
+        {
+            let near: Vec<&LspDiagnostic> = items
+                .iter()
+                .filter(|d| d.line.abs_diff(position.line) <= 40)
+                .take(5)
+                .collect();
+            if !near.is_empty() {
+                let joined = near
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{current_display}:{}:{}: [{}] {}",
+                            d.line, d.column, d.severity, d.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let content = truncate_lines_to_chars(&joined, (budget / 4).clamp(200, 800));
+                let title = format!("{current_display} (diagnostics)");
+                let block_len = title.chars().count() + content.chars().count() + 8;
+                if used + block_len <= budget || blocks.is_empty() {
+                    used += block_len;
+                    blocks.push((title, content));
+                }
+            }
+        }
+
         for pos in recent_positions {
             if let Some(snippet) = extract_lines_around(&doc.rope, pos.line, RECENT_EDIT_RADIUS) {
                 let content = truncate_lines_to_chars(&snippet, recent_budget.min(900));
@@ -972,6 +1027,33 @@ mod tests {
         assert!(header.contains("helper_value"), "header: {header}");
         assert!(header.contains("helpers.py"), "header: {header}");
         assert!(header.contains("recent edits"), "header: {header}");
+
+        // Diagnostics near the cursor are included; far-away ones are omitted.
+        ctx.record_diagnostics(
+            1,
+            vec![
+                LspDiagnostic {
+                    line: 2,
+                    column: 5,
+                    severity: "error",
+                    message: "undefined name `helper_value`".into(),
+                },
+                LspDiagnostic {
+                    line: 200,
+                    column: 1,
+                    severity: "warning",
+                    message: "far away warning".into(),
+                },
+            ],
+        );
+        let header = ctx.build_header(&current, pos, &docs, &sensitive, 4096, true);
+        assert!(header.contains("(diagnostics)"), "header: {header}");
+        assert!(
+            header.contains("[error] undefined name"),
+            "header: {header}"
+        );
+        assert!(!header.contains("far away warning"), "header: {header}");
+        assert!(ctx.has_recent_diagnostics(1));
     }
 
     #[test]

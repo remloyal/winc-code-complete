@@ -115,6 +115,40 @@ impl Plugin {
         result.expect("timed out waiting for expected plugin notification")
     }
 
+    /// Reads plugin messages until a response with `id` arrives (auto-answering plugin requests).
+    async fn wait_response(&mut self, id: u64, requests: &mut Vec<Value>) -> Value {
+        let result = timeout(Duration::from_secs(10), async {
+            loop {
+                let Some(msg) = read_frame(&mut self.stdout).await else {
+                    panic!("plugin closed stdout before response {id}");
+                };
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                if has_id {
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        requests.push(msg.clone());
+                        let req_id = msg["id"].clone();
+                        let result = match method {
+                            "winc/getSecret" => json!({ "value": null }),
+                            "winc/lspServers" => json!({ "servers": [] }),
+                            _ => Value::Null,
+                        };
+                        write_frame(
+                            &mut self.stdin,
+                            &json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                        )
+                        .await;
+                        continue;
+                    }
+                    if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                        return msg;
+                    }
+                }
+            }
+        })
+        .await;
+        result.expect("timed out waiting for plugin response")
+    }
+
     async fn shutdown(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -314,6 +348,46 @@ async fn e2e_custom_provider_ghost_text_and_prefix_following() {
     assert_eq!(ghost["params"]["position"]["line"], 2);
     assert_eq!(ghost["params"]["position"]["column"], 6);
     assert_eq!(ghost["params"]["text"], "    if a <= 1:\n        return a");
+
+    // Manual `winc/completion` (Ctrl+Space) offers the active ghost as a popup item.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 900,
+            "method": "winc/completion",
+            "params": {
+                "document": 1,
+                "revision": 2,
+                "position": { "line": 2, "column": 6 },
+                "trigger": "invoked"
+            }
+        }))
+        .await;
+    let reply = plugin.wait_response(900, &mut requests).await;
+    let items = reply["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "reply: {reply}");
+    assert_eq!(items[0]["insertText"], "    if a <= 1:\n        return a");
+    assert_eq!(
+        items[0]["range"]["start"],
+        json!({ "line": 2, "column": 6 })
+    );
+    // Automatic triggers must return no items (popup stays out of ghost text's way).
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "winc/completion",
+            "params": {
+                "document": 1,
+                "revision": 2,
+                "position": { "line": 2, "column": 6 },
+                "trigger": "character",
+                "character": "."
+            }
+        }))
+        .await;
+    let auto = plugin.wait_response(901, &mut requests).await;
+    assert!(auto["result"]["items"].as_array().unwrap().is_empty());
 
     // Verify the compiled Continue template prompt reached the mock server.
     {

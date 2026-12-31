@@ -186,6 +186,74 @@ fn is_skip_keyword(s: &str) -> bool {
     )
 }
 
+/// One language-server diagnostic relevant to completion context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDiagnostic {
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column.
+    pub column: usize,
+    pub severity: &'static str,
+    pub message: String,
+}
+
+/// Parses LSP `textDocument/diagnostic` (`{ kind, items: [...] }` or `items` array) into
+/// diagnostics sorted by severity then line.
+pub fn parse_lsp_diagnostics(lsp_result: &Value) -> Vec<LspDiagnostic> {
+    let items = lsp_result
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| lsp_result.as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut out: Vec<LspDiagnostic> = items
+        .iter()
+        .filter_map(|item| {
+            let line = item.pointer("/range/start/line")?.as_u64()? as usize + 1;
+            let column = item
+                .pointer("/range/start/character")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize + 1)
+                .unwrap_or(1);
+            let severity = match item.get("severity").and_then(Value::as_u64) {
+                Some(1) => "error",
+                Some(2) => "warning",
+                Some(3) => "info",
+                _ => "hint",
+            };
+            let message = item
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .replace(['\r', '\n'], " ");
+            let message: String = message.trim().chars().take(180).collect();
+            if message.is_empty() {
+                return None;
+            }
+            Some(LspDiagnostic {
+                line,
+                column,
+                severity,
+                message,
+            })
+        })
+        .collect();
+    out.sort_by_key(|d| {
+        (
+            match d.severity {
+                "error" => 0,
+                "warning" => 1,
+                "info" => 2,
+                _ => 3,
+            },
+            d.line,
+            d.column,
+        )
+    });
+    out
+}
+
 /// Parses LSP `Location | Location[] | LocationLink[]` from a `winc/lspRequest` reply's
 /// `result.result`.
 pub fn parse_lsp_locations(lsp_result: &Value) -> Vec<LspLocation> {
@@ -482,5 +550,31 @@ mod tests {
             file_uri_from_path(Path::new("/home/u/a.py")),
             "file:///home/u/a.py"
         );
+    }
+
+    #[test]
+    fn parses_and_sorts_diagnostics() {
+        let parsed = parse_lsp_diagnostics(&json!({
+            "kind": "full",
+            "items": [
+                {
+                    "range": { "start": { "line": 4, "character": 2 } },
+                    "severity": 2,
+                    "message": "unused variable"
+                },
+                {
+                    "range": { "start": { "line": 1, "character": 0 } },
+                    "severity": 1,
+                    "message": "cannot find value `x`\n(second line)"
+                }
+            ]
+        }));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].severity, "error");
+        assert_eq!(parsed[0].line, 2);
+        assert_eq!(parsed[0].message, "cannot find value `x` (second line)");
+        assert_eq!(parsed[1].severity, "warning");
+        assert_eq!(parsed[1].column, 3);
+        assert!(parse_lsp_diagnostics(&json!(null)).is_empty());
     }
 }

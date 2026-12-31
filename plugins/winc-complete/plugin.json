@@ -6,7 +6,7 @@
   "id": "dev.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -28,7 +28,10 @@
       "default": "${plugin:dir}/.winc-bin/winc-complete",
       "windows": "${plugin:dir}/.winc-bin/winc-complete.exe"
     },
-    "documents": ["*"]
+    "documents": ["*"],
+    "completion": {
+      "languages": ["*"]
+    }
   },
   "contributes": {
     "settings": [

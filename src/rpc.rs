@@ -130,6 +130,15 @@ impl RpcSender {
         }));
     }
 
+    /// Replies to a host-initiated request (e.g. `winc/completion`).
+    pub fn respond(&self, id: Value, result: Value) {
+        let _ = self.tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }));
+    }
+
     pub fn watch_selection(&self, enabled: bool) {
         self.notify("winc/watchSelection", json!({ "enabled": enabled }));
     }
