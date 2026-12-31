@@ -269,11 +269,9 @@ impl FimClient {
         } else {
             "\n\n\n".to_owned()
         }];
-        let max_tokens = if req.single_line {
-            req.max_tokens.min(48)
-        } else {
-            req.max_tokens
-        };
+        // Reasoning models (e.g. deepseek-flash behind a gateway) may spend all output
+        // tokens on hidden reasoning; keep enough budget and ask for low effort.
+        let max_tokens = req.max_tokens.max(512);
         let system = "You are a code completion engine embedded in an editor. Complete the code at the cursor position. Return ONLY the code that should be inserted at the cursor: no markdown fences, no explanations, and do not repeat code that is already present. Match the surrounding indentation style.";
         let mut user = String::new();
         if !req.context.trim().is_empty() {
@@ -290,19 +288,37 @@ impl FimClient {
             "File: {file}\n\nCode before cursor:\n{}\n\nCode after cursor:\n{}\n\nWrite only the code to insert at the cursor (between prefix and suffix).",
             req.prefix, req.suffix
         ));
-        let body = json!({
-            "model": req.model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": true,
-            "stop": stop,
-        });
-        self.post_and_parse(req, &endpoint, false, &body, started, on_partial)
+        let messages = json!([
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ]);
+        let make_body = |with_reasoning_effort: bool| {
+            let mut body = json!({
+                "model": req.model,
+                "messages": &messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": true,
+                "stop": &stop,
+            });
+            if with_reasoning_effort {
+                body["reasoning_effort"] = json!("low");
+            }
+            body
+        };
+        let body = make_body(true);
+        match self
+            .post_and_parse(req, &endpoint, false, &body, started, on_partial)
             .await
+        {
+            // Some strict gateways reject `reasoning_effort`; retry once without it.
+            Err(FimError::HttpStatus(400, _)) => {
+                let body = make_body(false);
+                self.post_and_parse(req, &endpoint, false, &body, started, on_partial)
+                    .await
+            }
+            other => other,
+        }
     }
 
     async fn post_and_parse<F>(

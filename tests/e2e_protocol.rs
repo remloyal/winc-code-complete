@@ -19,10 +19,25 @@ struct Plugin {
 }
 
 async fn spawn_plugin() -> Plugin {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!(
+        "winc_complete_protocol_{}_{}",
+        std::process::id(),
+        stamp
+    ));
+    let panel = base.with_extension("panel.json");
+    let history = base.with_extension("history.json");
+    let _ = std::fs::remove_file(&panel);
+    let _ = std::fs::remove_file(&history);
     let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .env("WINC_COMPLETE_PANEL_SETTINGS", &panel)
+        .env("WINC_COMPLETE_CHAT_HISTORY", &history)
         .spawn()
         .expect("spawn plugin");
     let stdin = child.stdin.take().unwrap();
@@ -740,6 +755,8 @@ async fn e2e_custom_chat_only_gateway_falls_back_to_chat_completions() {
         assert_eq!(body["model"], "group/deepseek-flash");
         assert_eq!(body["stream"], true);
         assert!(body["stop"].is_array());
+        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body["max_tokens"].as_u64().unwrap() >= 512);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["role"], "user");
