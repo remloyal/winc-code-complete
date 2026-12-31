@@ -37,6 +37,25 @@ pub fn conversation_markdown(conv: &Conversation) -> String {
                         clip(&call.arguments.replace(['\r', '\n'], " "), 400)
                     ));
                 }
+                if let Some(usage) = &message.usage {
+                    let total = usage.prompt_tokens
+                        + usage.completion_tokens
+                        + usage.cache_hit_tokens
+                        + usage.cache_miss_tokens;
+                    if total > 0 {
+                        out.push_str(&format!(
+                            "> Tokens: {} in / {} out",
+                            usage.prompt_tokens, usage.completion_tokens
+                        ));
+                        if usage.cache_hit_tokens + usage.cache_miss_tokens > 0 {
+                            out.push_str(&format!(
+                                " · cache {} hit / {} miss",
+                                usage.cache_hit_tokens, usage.cache_miss_tokens
+                            ));
+                        }
+                        out.push_str("\n\n");
+                    }
+                }
             }
             "tool" => {
                 out.push_str("### Tool result\n\n```text\n");
@@ -132,7 +151,13 @@ mod tests {
 
     #[test]
     fn renders_conversation_and_history_markdown() {
-        let conv = sample();
+        let mut conv = sample();
+        conv.messages.last_mut().unwrap().usage = Some(crate::autocomplete::generate::TokenUsage {
+            prompt_tokens: 34,
+            completion_tokens: 9,
+            cache_hit_tokens: 16,
+            cache_miss_tokens: 18,
+        });
         let md = conversation_markdown(&conv);
         assert!(md.starts_with("# Fix parser bug\n"), "{md}");
         assert!(md.contains("## Summary of earlier messages"), "{md}");
@@ -141,6 +166,10 @@ mod tests {
         assert!(md.contains("> Tool call `read_file`"), "{md}");
         assert!(md.contains("```text\nfn parse() {}\n```"), "{md}");
         assert!(md.contains("## Assistant\n\nFixed the parser."), "{md}");
+        assert!(
+            md.contains("> Tokens: 34 in / 9 out · cache 16 hit / 18 miss"),
+            "{md}"
+        );
 
         let history = history_markdown(&[conv.clone(), conv]);
         assert!(history.contains("\n---\n"), "{history}");

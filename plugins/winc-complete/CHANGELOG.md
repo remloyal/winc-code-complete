@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.11
+
+### Line-range file mentions and per-reply token details
+- `@file:path:start-end` and `@file:path:line` (also `@path/to/file:start-end`) mentions now attach only the inclusive 1-based line range (end clamped to the file length, output clipped to 12k chars); context chips and `<code label="path:start-end">` use the resolved range. Invalid or out-of-range starts show a panel notice instead of silently dropping the mention, and mention notices now survive turn preparation so `@file`/`@symbol` errors stay visible.
+- Each assistant reply stores the token usage reported by the model and shows a per-message line under the reply (`Tokens: N in / M out · cache H hit / X miss`, localized), persisted with chat history and included in Markdown/JSON exports; it is never sent back to the model.
+- Chat streaming usage parsing now reads prompt-cache details (`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` and `prompt_tokens_details.cached_tokens`) instead of treating all prompt tokens as misses.
+- Composer tip documents `@file:path:10-20`.
+- Tests: unit tests for range parsing/slicing/errors, per-message usage persistence/wire omission, page/export rendering, and cache usage parsing; new e2e covering range slicing into the model request, per-reply cache usage line, and out-of-range notice.
+
 ## 0.0.10
 
 ### `@symbol:` mentions resolved through the language server

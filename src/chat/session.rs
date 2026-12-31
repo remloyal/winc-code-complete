@@ -39,6 +39,9 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Token usage reported for this assistant reply (not sent to the model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 impl ChatMessage {
@@ -48,6 +51,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            usage: None,
         }
     }
 
@@ -57,6 +61,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls,
             tool_call_id: None,
+            usage: None,
         }
     }
 
@@ -66,6 +71,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.to_owned()),
+            usage: None,
         }
     }
 
@@ -372,6 +378,20 @@ impl ChatSession {
             conv.updated_at = unix_millis();
             self.save();
         }
+    }
+
+    /// Attaches usage to the most recent assistant message (after a reply/tool call was pushed).
+    pub fn set_last_usage(&mut self, usage: TokenUsage) {
+        let conv = self.current_mut();
+        if let Some(msg) = conv
+            .messages
+            .last_mut()
+            .filter(|msg| msg.role == "assistant")
+        {
+            msg.usage = Some(usage);
+            conv.updated_at = unix_millis();
+        }
+        self.save();
     }
 
     pub fn record_usage(&mut self, usage: &TokenUsage) {
@@ -904,6 +924,32 @@ mod tests {
         assert_eq!(reloaded.conversations.len(), 1);
         assert_eq!(reloaded.current().messages.len(), 2);
         assert_eq!(reloaded.current().title, "hello");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn stores_per_message_usage_without_sending_it_to_model() {
+        let (path, mut session) = temp_session("usage");
+        session.prepare_user_turn("hello").unwrap();
+        session.begin_stream();
+        session.append_delta("reply");
+        session.finish_stream(Ok(String::new()));
+        let usage = TokenUsage {
+            prompt_tokens: 34,
+            completion_tokens: 9,
+            cache_hit_tokens: 16,
+            cache_miss_tokens: 18,
+        };
+        session.set_last_usage(usage.clone());
+        let msg = session.current().messages.last().unwrap();
+        assert_eq!(msg.usage.as_ref(), Some(&usage));
+        assert!(msg.to_wire().get("usage").is_none());
+
+        let reloaded = ChatSession::load(path.clone());
+        assert_eq!(
+            reloaded.current().messages.last().unwrap().usage.as_ref(),
+            Some(&usage)
+        );
         let _ = fs::remove_file(path);
     }
 

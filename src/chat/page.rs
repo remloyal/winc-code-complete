@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::autocomplete::generate::TokenUsage;
 use crate::chat::panel_settings::{
     value_index, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
 };
@@ -1096,6 +1097,11 @@ fn build_chat(
                 if !msg.content.trim().is_empty() {
                     inner.push(markdown(&format!("msg_{idx}"), &msg.content));
                 }
+                if let Some(usage) = &msg.usage {
+                    if has_usage(usage) {
+                        inner.push(muted_text(&usage_label(usage, locale)));
+                    }
+                }
                 for call in &msg.tool_calls {
                     inner.push(tool_call_card(call));
                 }
@@ -1264,8 +1270,12 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "style": "surface",
         "gap": 2,
         "children": [muted_text(match locale {
-            UiLocale::En => "Tip: /explain /fix …, @file:path references code, /clear resets.",
-            UiLocale::Zh => "提示：/explain、/fix 等命令，@file:路径 引用代码，/clear 清空。",
+            UiLocale::En => {
+                "Tip: /explain /fix …, @file:path or @file:path:10-20 references code, /clear resets."
+            }
+            UiLocale::Zh => {
+                "提示：/explain、/fix 等命令，@file:路径 或 @file:路径:10-20 引用代码，/clear 清空。"
+            }
         })]
     }));
 
@@ -1451,6 +1461,38 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     json!({ "type": "box", "gap": 4, "children": children })
 }
 
+fn has_usage(usage: &TokenUsage) -> bool {
+    usage.prompt_tokens + usage.completion_tokens + usage.cache_hit_tokens + usage.cache_miss_tokens
+        > 0
+}
+
+/// Per-message token usage line shown under an assistant reply.
+fn usage_label(usage: &TokenUsage, locale: UiLocale) -> String {
+    let base = match locale {
+        UiLocale::En => format!(
+            "Tokens: {} in / {} out",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+        UiLocale::Zh => format!(
+            "Token：输入 {} / 输出 {}",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+    };
+    if usage.cache_hit_tokens + usage.cache_miss_tokens == 0 {
+        return base;
+    }
+    match locale {
+        UiLocale::En => format!(
+            "{base} · cache {} hit / {} miss",
+            usage.cache_hit_tokens, usage.cache_miss_tokens
+        ),
+        UiLocale::Zh => format!(
+            "{base} · 缓存命中 {} / 未命中 {}",
+            usage.cache_hit_tokens, usage.cache_miss_tokens
+        ),
+    }
+}
+
 fn truncate_label(text: &str, max_chars: usize) -> String {
     let single_line = text.replace(['\r', '\n'], " ");
     if single_line.chars().count() <= max_chars {
@@ -1546,6 +1588,35 @@ mod tests {
         assert!(hist_text.contains("history_search"));
         assert!(hist_text.contains("export_all_md"));
         assert!(hist_text.contains("export_json"));
+    }
+
+    #[test]
+    fn shows_per_message_usage_details() {
+        let mut s = sample_session();
+        s.current_mut().messages.last_mut().unwrap().usage = Some(TokenUsage {
+            prompt_tokens: 34,
+            completion_tokens: 9,
+            cache_hit_tokens: 16,
+            cache_miss_tokens: 18,
+        });
+        let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::En))).unwrap();
+        assert!(
+            text.contains("Tokens: 34 in / 9 out · cache 16 hit / 18 miss"),
+            "{text}"
+        );
+        let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::Zh))).unwrap();
+        assert!(
+            text.contains("Token：输入 34 / 输出 9 · 缓存命中 16 / 未命中 18"),
+            "{text}"
+        );
+        s.current_mut().messages.last_mut().unwrap().usage = Some(TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            ..TokenUsage::default()
+        });
+        let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::En))).unwrap();
+        assert!(text.contains("Tokens: 10 in / 4 out"), "{text}");
+        assert!(!text.contains("cache 0 hit"), "{text}");
     }
 
     #[test]

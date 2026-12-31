@@ -56,10 +56,12 @@ impl Engine {
             return;
         };
         self.chat.task = None;
-        if let Ok(turn) = &result {
-            if let Some(usage) = &turn.usage {
-                self.chat.session.record_usage(usage);
-            }
+        let turn_usage = match &result {
+            Ok(turn) => turn.usage.clone(),
+            Err(_) => None,
+        };
+        if let Some(usage) = &turn_usage {
+            self.chat.session.record_usage(usage);
         }
         if self.chat.agent_turn_active {
             match result {
@@ -67,6 +69,9 @@ impl Engine {
                     self.chat
                         .session
                         .push_assistant_tool_calls(turn.content, turn.tool_calls.clone());
+                    if let Some(usage) = turn_usage {
+                        self.chat.session.set_last_usage(usage);
+                    }
                     self.chat.pending_tool_calls = turn.tool_calls.into_iter().collect();
                     self.render_chat_full();
                     self.process_next_tool_call();
@@ -79,8 +84,14 @@ impl Engine {
                         Ok(turn.content)
                     };
                     let ok = formatted.is_ok();
+                    let before = self.chat.session.current().messages.len();
                     self.chat.session.finish_stream(formatted);
                     if ok {
+                        if self.chat.session.current().messages.len() > before {
+                            if let Some(usage) = turn_usage {
+                                self.chat.session.set_last_usage(usage);
+                            }
+                        }
                         if let Some(target) = self.chat.pending_apply_target.take() {
                             let msg_idx =
                                 self.chat.session.current().messages.len().saturating_sub(1);
@@ -108,8 +119,14 @@ impl Engine {
             .map(|turn| turn.content)
             .map_err(|e| self.format_chat_error(&e));
         let ok = formatted.is_ok();
+        let before = self.chat.session.current().messages.len();
         self.chat.session.finish_stream(formatted);
         if ok {
+            if self.chat.session.current().messages.len() > before {
+                if let Some(usage) = turn_usage {
+                    self.chat.session.set_last_usage(usage);
+                }
+            }
             if let Some(target) = self.chat.pending_apply_target.take() {
                 let msg_idx = self.chat.session.current().messages.len().saturating_sub(1);
                 self.chat.apply_targets.insert((conv_id, msg_idx), target);
@@ -1370,7 +1387,9 @@ impl Engine {
     }
 
     fn begin_chat_turn(&mut self, input: String, resolved_symbols: Vec<(String, ContextItem)>) {
+        self.chat.session.notice = None;
         self.resolve_mentions(&input, &resolved_symbols);
+        let mention_notice = self.chat.session.notice.take();
         self.auto_attach_context();
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
@@ -1384,6 +1403,9 @@ impl Engine {
         else {
             return;
         };
+        if mention_notice.is_some() {
+            self.chat.session.notice = mention_notice;
+        }
         if let Some((summarized, kept)) = auto_compacted {
             self.chat.session.notice = Some(match self.locale {
                 UiLocale::En => format!(
@@ -1463,7 +1485,7 @@ impl Engine {
         self.sensitive.refresh();
         for mention in mentions {
             let item = match mention {
-                Mention::File(path) => {
+                Mention::File { path, start, end } => {
                     let resolved = match tools::resolve_path(&root, &path) {
                         Ok(p) => p,
                         Err(err) => {
@@ -1480,11 +1502,37 @@ impl Engine {
                         continue;
                     }
                     match tools::read_file_text(&root, &resolved, &self.docs) {
-                        Ok(text) => ContextItem {
-                            label: tools::display_rel(&root, &resolved),
-                            code: tools::truncate_output(&text, 12_000),
-                            target: None,
-                        },
+                        Ok(text) => {
+                            let label = tools::display_rel(&root, &resolved);
+                            let (label, code) = match (start, end) {
+                                (None, _) => (label, text),
+                                (Some(start), end) => {
+                                    let end = end.unwrap_or(start);
+                                    match mentions::slice_line_range(&text, start, end) {
+                                        Ok(slice) => {
+                                            let total = text.lines().count();
+                                            let shown_end = end.min(total);
+                                            let label = if start == shown_end {
+                                                format!("{label}:{start}")
+                                            } else {
+                                                format!("{label}:{start}-{shown_end}")
+                                            };
+                                            (label, slice)
+                                        }
+                                        Err(err) => {
+                                            self.chat.session.notice =
+                                                Some(format!("@file:{path}: {err}"));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            };
+                            ContextItem {
+                                label,
+                                code: tools::truncate_output(&code, 12_000),
+                                target: None,
+                            }
+                        }
                         Err(err) => {
                             self.chat.session.notice = Some(format!("@file:{path}: {err}"));
                             continue;

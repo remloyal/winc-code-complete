@@ -726,11 +726,23 @@ fn parse_usage(usage: Option<&Value>) -> Option<TokenUsage> {
     if prompt_tokens == 0 && completion_tokens == 0 {
         return None;
     }
+    let cache_hit_tokens = u
+        .get("prompt_cache_hit_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            u.pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    let cache_miss_tokens = u
+        .get("prompt_cache_miss_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| prompt_tokens.saturating_sub(cache_hit_tokens));
     Some(TokenUsage {
         prompt_tokens,
         completion_tokens,
-        cache_hit_tokens: 0,
-        cache_miss_tokens: prompt_tokens,
+        cache_hit_tokens,
+        cache_miss_tokens,
     })
 }
 
@@ -822,6 +834,34 @@ mod tests {
         assert_eq!(turn.tool_calls[0].name, "read_file");
         assert_eq!(turn.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
         assert!(deltas.is_empty());
+    }
+
+    #[test]
+    fn parses_openai_cache_usage_details() {
+        let usage = parse_usage(Some(&json!({
+            "prompt_tokens": 34,
+            "completion_tokens": 9,
+            "prompt_cache_hit_tokens": 16,
+            "prompt_cache_miss_tokens": 18
+        })))
+        .unwrap();
+        assert_eq!(usage.cache_hit_tokens, 16);
+        assert_eq!(usage.cache_miss_tokens, 18);
+        let usage = parse_usage(Some(&json!({
+            "prompt_tokens": 20,
+            "completion_tokens": 2,
+            "prompt_tokens_details": { "cached_tokens": 5 }
+        })))
+        .unwrap();
+        assert_eq!(usage.cache_hit_tokens, 5);
+        assert_eq!(usage.cache_miss_tokens, 15);
+        let usage = parse_usage(Some(&json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 3
+        })))
+        .unwrap();
+        assert_eq!(usage.cache_hit_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 10);
     }
 
     #[test]

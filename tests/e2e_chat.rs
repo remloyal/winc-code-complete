@@ -932,6 +932,175 @@ async fn e2e_chat_mentions_usage_edit_and_history() {
 }
 
 #[tokio::test]
+async fn e2e_chat_file_line_range_mention_and_per_message_usage() {
+    let root = std::env::temp_dir().join(format!("winc_complete_range_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn foo() {\n    let x = 1;\n    println!(\"{}\", x);\n}\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let chunk = if index == 0 {
+                json!({
+                    "choices": [{ "delta": { "content": "Range reply" } }],
+                    "usage": {
+                        "prompt_tokens": 34,
+                        "completion_tokens": 9,
+                        "prompt_cache_hit_tokens": 16,
+                        "prompt_cache_miss_tokens": 18
+                    }
+                })
+            } else {
+                json!({
+                    "choices": [{ "delta": { "content": "Second reply" } }]
+                })
+            };
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("range").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "autoContext": false,
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Check @file:src/main.rs:2-3"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Range reply")
+            && text.contains("Tokens: 34 in / 9 out · cache 16 hit / 18 miss")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let user = bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            user.contains(
+                "<code label=\"src/main.rs:2-3\">\n    let x = 1;\n    println!(\"{}\", x);\n\n</code>"
+            ),
+            "{user}"
+        );
+        assert!(!user.contains("fn foo() {"), "{user}");
+    }
+
+    // Out-of-range mention reports a notice instead of attaching the file.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Check @file:src/main.rs:9-10"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Second reply")
+            && text.contains("line 9 is beyond end of file (4 lines)")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let user = bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!user.contains("<code label="), "{user}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn e2e_chat_auto_context_custom_commands_rules_globs_and_history_search() {
     let root = std::env::temp_dir().join(format!("winc_complete_v003_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
