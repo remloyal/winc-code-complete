@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::autocomplete::generate::TokenUsage;
+use crate::chat::hunks::hunk_label;
 use crate::chat::panel_settings::{
     value_index, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
 };
@@ -1203,6 +1204,14 @@ fn build_chat(
             UiLocale::En => "Diff",
             UiLocale::Zh => "差异",
         };
+        let undo_hunk_label = match locale {
+            UiLocale::En => "Undo hunk",
+            UiLocale::Zh => "撤销此块",
+        };
+        let undo_hunk_tip = match locale {
+            UiLocale::En => "Revert just this hunk in the staged file",
+            UiLocale::Zh => "只撤销暂存文件中的这一块修改",
+        };
         let mut inner = vec![muted_text(title)];
         for (i, file) in edited_paths.iter().enumerate() {
             inner.push(json!({
@@ -1214,6 +1223,38 @@ fn build_chat(
                     button(&format!("diff:{i}"), diff_label, false, true, true, diff_label)
                 ]
             }));
+            let active: Vec<(usize, &crate::chat::hunks::EditHunk)> = file
+                .hunks
+                .iter()
+                .enumerate()
+                .filter(|(_, hunk)| hunk.active)
+                .collect();
+            for (hunk_idx, hunk) in active.iter().take(12) {
+                inner.push(json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        {
+                            "type": "text",
+                            "mono": true,
+                            "muted": true,
+                            "text": clip_chars(&hunk_label(hunk), 72)
+                        },
+                        button(
+                            &format!("undohunk:{i}:{hunk_idx}"),
+                            undo_hunk_label,
+                            false,
+                            true,
+                            true,
+                            undo_hunk_tip
+                        )
+                    ]
+                }));
+            }
+            if active.len() > 12 {
+                inner.push(muted_text(&format!("+{} more hunks", active.len() - 12)));
+            }
         }
         inner.push(json!({
             "type": "box",
@@ -1730,12 +1771,12 @@ mod tests {
         s.current_mut()
             .messages
             .push(ChatMessage::tool_result("call_1", "Edited src/a.rs"));
-        let edited = vec![EditedFile {
-            abs: "C:/repo/src/a.rs".into(),
-            display: "src/a.rs".into(),
-            before: Some("fn a() {}".into()),
-            after: "fn a() { return 1; }".into(),
-        }];
+        let edited = vec![EditedFile::new(
+            "C:/repo/src/a.rs".into(),
+            "src/a.rs".into(),
+            Some("fn a() {}".into()),
+            "fn a() { return 1; }".into(),
+        )];
         let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
         opts.agent_mode = true;
         opts.pending_approval = Some(("edit src/a.rs", "{\n  \"path\": \"src/a.rs\"\n}"));
@@ -1752,6 +1793,8 @@ mod tests {
         assert!(text.contains("agent_keep"));
         assert!(text.contains("agent_reject"));
         assert!(text.contains("diff:0"));
+        assert!(text.contains("undohunk:0:0"));
+        assert!(text.contains("Undo hunk"));
         assert!(text.contains("src/a.rs"));
     }
 }

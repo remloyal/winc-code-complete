@@ -160,6 +160,15 @@ enum PendingRpcRequest {
     AgentReview {
         keep: bool,
     },
+    AgentHunkWrite {
+        abs: String,
+        prev_after: String,
+        hunk_index: usize,
+    },
+    AgentRevertFile {
+        abs: String,
+        hunk_index: usize,
+    },
     AgentSymbols {
         call_id: String,
     },
@@ -1167,6 +1176,8 @@ impl Engine {
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
+                | PendingRpcRequest::AgentHunkWrite { .. }
+                | PendingRpcRequest::AgentRevertFile { .. }
                 | PendingRpcRequest::AgentSymbols { .. }
                 | PendingRpcRequest::AgentLsp { .. }
                 | PendingRpcRequest::AgentDiff
@@ -1240,6 +1251,8 @@ impl Engine {
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. }
+            | PendingRpcRequest::AgentHunkWrite { .. }
+            | PendingRpcRequest::AgentRevertFile { .. }
             | PendingRpcRequest::AgentSymbols { .. }
             | PendingRpcRequest::AgentLsp { .. }
             | PendingRpcRequest::AgentDiff

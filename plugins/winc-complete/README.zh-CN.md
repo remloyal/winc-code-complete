@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.12）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单、自定义 FIM 网关的 chat/completions 回退、对话压缩与历史导出、MCP 工具（stdio + Streamable HTTP）、LSP 驱动的 `@symbol:` 符号解析、`@file:` 行范围引用，以及每条回复的 Token/缓存明细。
+> 开发预览（`remloyal.winc-complete`，v0.0.13）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单、自定义 FIM 网关的 chat/completions 回退、对话压缩与历史导出、MCP 工具（stdio + Streamable HTTP）、LSP 驱动的 `@symbol:` 符号解析、`@file:` 行范围引用、每条回复的 Token/缓存明细，以及暂存修改的逐块撤销。
 
 ## 功能
 
@@ -86,7 +86,7 @@ globs: ["src/**/*.rs", "tests/**"]
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（本对话内自动允许该工具，新建/清空/切换对话或切换模式后重置）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
-- 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/暂存后的对比），并可点 **保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`）。
+- 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/暂存后的对比）、**保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`），以及每块修改摘要和独立的 **撤销此块** 按钮。撤销某块会用其余修改重建暂存文件并重新写入（差异视图同步更新）；撤销最后一块时会用 `winc/rejectChanges` 取消该文件暂存（新建文件则被丢弃）。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 当 Agent 使用 `update_todo`（或 ACP Agent 发送 `plan` 更新）时，面板顶部会显示 **待办** 卡片：进度（`1/3`）、`✓` / `◐` / `○` 状态标记以及 **清除** 按钮；新建/清空/切换对话或模式时重置。
 - `fetch_url` 会弹出审批卡片并显示 `GET <url>`；批准后抓取页面/API 文本返回给模型（不要在 URL 中放密钥）。HTML 脚本与样式会被剔除，输出会截断。

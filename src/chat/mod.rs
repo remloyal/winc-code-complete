@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod export;
 pub mod fetch;
+pub mod hunks;
 pub mod llm;
 pub mod mentions;
 pub mod page;
@@ -56,6 +57,26 @@ pub struct EditedFile {
     pub before: Option<String>,
     /// Staged text sent to `winc/writeFile`.
     pub after: String,
+    /// Line hunks between `before` and `after` for per-hunk undo.
+    pub hunks: Vec<hunks::EditHunk>,
+}
+
+impl EditedFile {
+    pub fn new(abs: String, display: String, before: Option<String>, after: String) -> Self {
+        let hunks = hunks::diff_hunks(before.as_deref().unwrap_or(""), &after);
+        Self {
+            abs,
+            display,
+            before,
+            after,
+            hunks,
+        }
+    }
+
+    /// Recomputes hunks after `before`/`after` changed.
+    pub fn refresh_hunks(&mut self) {
+        self.hunks = hunks::diff_hunks(self.before.as_deref().unwrap_or(""), &self.after);
+    }
 }
 
 /// Pending `@symbol:` mention resolution through the active editor's language server.

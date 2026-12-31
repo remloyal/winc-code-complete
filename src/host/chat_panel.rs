@@ -389,6 +389,14 @@ impl Engine {
             ),
             PendingRpcRequest::AgentRun { call_id } => self.on_agent_run_response(&call_id, msg),
             PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
+            PendingRpcRequest::AgentHunkWrite {
+                abs,
+                prev_after,
+                hunk_index,
+            } => self.on_agent_hunk_write_response(&abs, &prev_after, hunk_index, msg),
+            PendingRpcRequest::AgentRevertFile { abs, hunk_index } => {
+                self.on_agent_revert_file_response(&abs, hunk_index, msg)
+            }
             PendingRpcRequest::AgentSymbols { call_id } => {
                 if !self.chat.agent_turn_active {
                     return;
@@ -734,6 +742,14 @@ impl Engine {
                 } else if let Some(idx_str) = id.strip_prefix("diff:") {
                     if let Ok(idx) = idx_str.parse::<usize>() {
                         self.show_edited_diff(idx);
+                    }
+                } else if let Some(rest) = id.strip_prefix("undohunk:") {
+                    if let Some((file_idx, hunk_idx)) = rest.split_once(':') {
+                        if let (Ok(file_idx), Ok(hunk_idx)) =
+                            (file_idx.parse::<usize>(), hunk_idx.parse::<usize>())
+                        {
+                            self.undo_agent_hunk(file_idx, hunk_idx);
+                        }
                     }
                 } else if let Some(i_str) = id.strip_prefix("rmctx:") {
                     if let Ok(i) = i_str.parse::<usize>() {
@@ -2616,13 +2632,14 @@ impl Engine {
             {
                 existing.before = before;
                 existing.after = after;
+                existing.refresh_hunks();
             } else {
-                self.chat.edited_paths.push(EditedFile {
-                    abs: abs_path.to_owned(),
-                    display: display_path.to_owned(),
+                self.chat.edited_paths.push(EditedFile::new(
+                    abs_path.to_owned(),
+                    display_path.to_owned(),
                     before,
                     after,
-                });
+                ));
             }
             match tool {
                 "create_file" => format!("Created {display_path}"),
@@ -2654,6 +2671,129 @@ impl Engine {
         };
         self.append_agent_tool_result(call_id, &text);
         self.process_next_tool_call();
+    }
+
+    fn undo_agent_hunk(&mut self, file_idx: usize, hunk_idx: usize) {
+        let (abs, display, content, prev_after, remaining) = {
+            let Some(file) = self.chat.edited_paths.get_mut(file_idx) else {
+                return;
+            };
+            let Some(hunk) = file.hunks.get_mut(hunk_idx) else {
+                return;
+            };
+            if !hunk.active {
+                return;
+            }
+            hunk.active = false;
+            let remaining = file.hunks.iter().filter(|hunk| hunk.active).count();
+            let content = crate::chat::hunks::rebuild_content(
+                file.before.as_deref().unwrap_or(""),
+                &file.hunks,
+            );
+            let prev_after = file.after.clone();
+            if remaining > 0 {
+                file.after = content.clone();
+            }
+            (
+                file.abs.clone(),
+                file.display.clone(),
+                content,
+                prev_after,
+                remaining,
+            )
+        };
+        let id = self.alloc_id();
+        if remaining == 0 {
+            self.pending.insert(
+                id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    request: PendingRpcRequest::AgentRevertFile {
+                        abs: abs.clone(),
+                        hunk_index: hunk_idx,
+                    },
+                },
+            );
+            self.rpc
+                .request(id, "winc/rejectChanges", json!({ "paths": [abs] }));
+        } else {
+            self.pending.insert(
+                id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    request: PendingRpcRequest::AgentHunkWrite {
+                        abs: abs.clone(),
+                        prev_after,
+                        hunk_index: hunk_idx,
+                    },
+                },
+            );
+            self.rpc.request(
+                id,
+                "winc/writeFile",
+                json!({ "path": abs, "text": content }),
+            );
+            let _ = display;
+        }
+        self.render_chat_full();
+    }
+
+    fn on_agent_hunk_write_response(
+        &mut self,
+        abs: &str,
+        prev_after: &str,
+        hunk_index: usize,
+        msg: &Value,
+    ) {
+        if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("write failed");
+            if let Some(file) = self.chat.edited_paths.iter_mut().find(|f| f.abs == abs) {
+                file.after = prev_after.to_owned();
+                if let Some(hunk) = file.hunks.get_mut(hunk_index) {
+                    hunk.active = true;
+                }
+            }
+            self.chat.session.last_error = Some(match self.locale {
+                UiLocale::En => format!("Undo hunk failed: {detail}"),
+                UiLocale::Zh => format!("撤销该块失败：{detail}"),
+            });
+        } else {
+            self.chat.session.last_error = None;
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Undid one hunk in the staged file.".to_owned(),
+                UiLocale::Zh => "已撤销暂存文件中的一块修改。".to_owned(),
+            });
+        }
+        self.render_chat_full();
+    }
+
+    fn on_agent_revert_file_response(&mut self, abs: &str, hunk_index: usize, msg: &Value) {
+        if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("revert failed");
+            if let Some(file) = self.chat.edited_paths.iter_mut().find(|f| f.abs == abs) {
+                if let Some(hunk) = file.hunks.get_mut(hunk_index) {
+                    hunk.active = true;
+                }
+            }
+            self.chat.session.last_error = Some(match self.locale {
+                UiLocale::En => format!("Undo hunk failed: {detail}"),
+                UiLocale::Zh => format!("撤销该块失败：{detail}"),
+            });
+        } else {
+            self.chat.edited_paths.retain(|file| file.abs != abs);
+            self.chat.session.last_error = None;
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Reverted all changes to the file.".to_owned(),
+                UiLocale::Zh => "已撤销该文件的全部修改。".to_owned(),
+            });
+        }
+        self.render_chat_full();
     }
 
     fn review_agent_changes(&mut self, keep: bool) {

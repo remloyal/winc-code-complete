@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.13
+
+### Per-hunk undo for staged Agent / ACP edits
+- Staged files in the **Modified files (pending review)** card now list each contiguous change hunk (unified-style header + preview, e.g. `@@ -2,1 +2,1 @@ +let x = 10;`) with an **Undo hunk** button, up to 12 hunks shown per file.
+- Undoing one hunk rebuilds the staged content from the original file with only the remaining active hunks applied and re-stages it via `winc/writeFile`, so the **Diff** view and the final **Keep changes** reflect the partial revert. When the last remaining hunk is undone, the file is unstaged with `winc/rejectChanges` and removed from the review card.
+- Hunks are computed with a line-level LCS diff that preserves original line endings/final newline and falls back to a single hunk for very large changed regions; failed undo requests restore the hunk and show an error. Works for built-in Agent writes/patches, ACP writes and newly created files (undoing the only hunk rejects the new file).
+- Tests: unit tests for multi-hunk splitting/rebuilding, insertions/deletions/new files and CRLF/missing final newline; page test checks hunk row/undo button; new e2e covering a two-hunk `apply_patch`, undo of the first hunk (partial `winc/writeFile`), then undo of the last hunk (`winc/rejectChanges`) and removal from the review card.
+
 ## 0.0.12
 
 ### Streamable HTTP MCP transport

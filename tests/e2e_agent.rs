@@ -1507,3 +1507,128 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_agent_per_hunk_undo_rewrites_staged_file_and_rejects_when_empty() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_hunks_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn a() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n}\n";
+    fs::write(root.join("src/a.rs"), source).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut call_index = 0usize;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(_body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let sse = if call_index == 0 {
+                let patch = concat!(
+                    "*** Begin Patch\n",
+                    "*** Update File: src/a.rs\n",
+                    "@@\n",
+                    "-    let x = 1;\n",
+                    "+    let x = 10;\n",
+                    "@@\n",
+                    "-    let z = 3;\n",
+                    "+    let z = 30;\n",
+                    "*** End Patch"
+                );
+                sse_tool_call(
+                    "call_1",
+                    "apply_patch",
+                    &json!({ "patch": patch }).to_string(),
+                )
+            } else {
+                sse_text("Patched two lines.")
+            };
+            call_index += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({ "approvalPolicy": "auto" })).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Patch two lines" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Patched two lines.")
+            && text.contains("undohunk:0:0")
+            && text.contains("undohunk:0:1")
+            && text.contains("Undo hunk")
+    })
+    .await;
+
+    // Undo the first hunk: only that change is reverted in the rewritten staged file.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "undohunk:0:0" }
+    }))
+    .await;
+    let rewrite = host.wait_for_request("winc/writeFile").await;
+    assert_eq!(
+        rewrite["params"]["text"].as_str().unwrap(),
+        "fn a() {\n    let x = 1;\n    let y = 2;\n    let z = 30;\n}\n"
+    );
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Undid one hunk in the staged file.")
+            && text.contains("undohunk:0:1")
+            && !text.contains("undohunk:0:0")
+    })
+    .await;
+
+    // Undoing the last remaining hunk rejects the whole file change instead of writing it.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "undohunk:0:1" }
+    }))
+    .await;
+    let reject = host.wait_for_request("winc/rejectChanges").await;
+    let paths = reject["params"]["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert!(
+        paths[0]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with("/src/a.rs"),
+        "{reject}"
+    );
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reverted all changes to the file.")
+            && !text.contains("agent_keep")
+            && !text.contains("undohunk:")
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

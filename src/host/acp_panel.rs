@@ -598,13 +598,14 @@ impl Engine {
         {
             existing.before = before;
             existing.after = after;
+            existing.refresh_hunks();
         } else {
-            self.chat.edited_paths.push(crate::chat::EditedFile {
-                abs: abs_path.to_owned(),
-                display: display_path.to_owned(),
+            self.chat.edited_paths.push(crate::chat::EditedFile::new(
+                abs_path.to_owned(),
+                display_path.to_owned(),
                 before,
                 after,
-            });
+            ));
         }
         conn.respond(request_id, Ok(json!({})));
         self.render_chat_full();
