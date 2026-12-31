@@ -1579,7 +1579,13 @@ impl Engine {
         );
         let system = rules::append_rules(base_system, loaded_rules.as_ref());
         let (max_messages, tools) = if self.chat.agent_mode {
-            (60usize, Some(tools::tool_schemas()))
+            let mut schemas = tools::tool_schemas();
+            if let Some(array) = schemas.as_array_mut() {
+                for tool in &self.chat.mcp_tools {
+                    array.push(crate::mcp::tool_schema(tool));
+                }
+            }
+            (60usize, Some(schemas))
         } else {
             (20usize, None)
         };
@@ -1690,7 +1696,13 @@ impl Engine {
         }
         if let Some(call) = self.chat.pending_tool_calls.pop_front() {
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-            if !tools::is_known_tool(&call.name) {
+            let mcp_tool = self
+                .chat
+                .mcp_tools
+                .iter()
+                .find(|tool| tool.exposed_name == call.name)
+                .cloned();
+            if !tools::is_known_tool(&call.name) && mcp_tool.is_none() {
                 self.append_agent_tool_result(&call.id, &format!("Unknown tool: {}", call.name));
                 self.process_next_tool_call();
                 return;
@@ -1703,11 +1715,14 @@ impl Engine {
                 self.process_next_tool_call();
                 return;
             }
-            if tools::needs_approval(&call.name)
+            if (tools::needs_approval(&call.name) || mcp_tool.is_some())
                 && !self.chat.agent_always_allow.contains(&call.name)
                 && !self.config.approval_policy.allows(&call.name)
             {
-                let summary = tools::summarize_args(&call.name, &args);
+                let summary = match &mcp_tool {
+                    Some(tool) => crate::mcp::approval_summary(tool),
+                    None => tools::summarize_args(&call.name, &args),
+                };
                 self.chat.pending_approval = Some(PendingApproval {
                     call,
                     args,
@@ -1775,10 +1790,129 @@ impl Engine {
             "fetch_url" => self.execute_fetch_tool(call, args),
             "update_todo" => self.execute_todo_tool(call, args),
             other => {
-                self.append_agent_tool_result(&call.id, &format!("Unknown tool: {other}"));
-                self.process_next_tool_call();
+                let name = other.to_owned();
+                if self
+                    .chat
+                    .mcp_tools
+                    .iter()
+                    .any(|tool| tool.exposed_name == name)
+                {
+                    self.execute_mcp_tool(call, args);
+                } else {
+                    self.append_agent_tool_result(&call.id, &format!("Unknown tool: {name}"));
+                    self.process_next_tool_call();
+                }
             }
         }
+    }
+
+    pub(super) fn refresh_mcp(&mut self) {
+        self.stop_mcp();
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
+        let generation = self.chat.mcp_generation;
+        let tx = self.worker_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let configs = match crate::mcp::load_configs(&root) {
+                Ok(configs) => configs,
+                Err(err) => {
+                    crate::log_warn!("mcp config: {}", err);
+                    Vec::new()
+                }
+            };
+            if configs.is_empty() {
+                return;
+            }
+            let (connections, tools) = crate::mcp::connect_servers(&configs, &root);
+            let _ = tx.send(WorkerEvent::McpReady {
+                generation,
+                connections,
+                tools,
+            });
+        });
+    }
+
+    pub(super) fn stop_mcp(&mut self) {
+        self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
+        self.chat.mcp_tools.clear();
+        for (_, connection) in self.chat.mcp_connections.drain(..) {
+            connection.stop();
+        }
+    }
+
+    pub(super) fn chat_mcp_ready(
+        &mut self,
+        generation: u64,
+        connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+        tools: Vec<crate::mcp::McpTool>,
+    ) {
+        if generation != self.chat.mcp_generation {
+            for (_, connection) in connections {
+                connection.stop();
+            }
+            return;
+        }
+        self.chat.mcp_connections = connections;
+        self.chat.mcp_tools = tools;
+        log_debug!(
+            "mcp ready: {} servers, {} tools",
+            self.chat.mcp_connections.len(),
+            self.chat.mcp_tools.len()
+        );
+    }
+
+    fn execute_mcp_tool(&mut self, call: ToolCall, args: Value) {
+        let Some(tool) = self
+            .chat
+            .mcp_tools
+            .iter()
+            .find(|tool| tool.exposed_name == call.name)
+            .cloned()
+        else {
+            self.append_agent_tool_result(
+                &call.id,
+                &format!("Error: unknown MCP tool {}", call.name),
+            );
+            self.process_next_tool_call();
+            return;
+        };
+        let Some(connection) = self
+            .chat
+            .mcp_connections
+            .iter()
+            .find(|(name, _)| name == &tool.server)
+            .map(|(_, connection)| connection.clone())
+        else {
+            self.append_agent_tool_result(
+                &call.id,
+                &format!("Error: MCP server '{}' is not connected.", tool.server),
+            );
+            self.process_next_tool_call();
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        let call_id = call.id.clone();
+        let original_name = tool.original_name.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = connection
+                .call_tool(&original_name, args)
+                .and_then(|value| crate::mcp::format_tool_result(&value));
+            let _ = tx.send(WorkerEvent::McpCall { call_id, result });
+        });
+    }
+
+    pub(super) fn chat_mcp_call_event(&mut self, call_id: String, result: Result<String, String>) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.append_agent_tool_result(&call_id, &text);
+        self.process_next_tool_call();
     }
 
     fn execute_fetch_tool(&mut self, call: ToolCall, args: Value) {

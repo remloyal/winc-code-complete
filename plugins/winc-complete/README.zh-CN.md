@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.8）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单、自定义 FIM 网关的 chat/completions 回退，以及对话压缩与历史导出。
+> 开发预览（`remloyal.winc-complete`，v0.0.9）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单、自定义 FIM 网关的 chat/completions 回退、对话压缩与历史导出，以及 MCP 工具支持。
 
 ## 功能
 
@@ -90,6 +90,21 @@ globs: ["src/**/*.rs", "tests/**"]
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 当 Agent 使用 `update_todo`（或 ACP Agent 发送 `plan` 更新）时，面板顶部会显示 **待办** 卡片：进度（`1/3`）、`✓` / `◐` / `○` 状态标记以及 **清除** 按钮；新建/清空/切换对话或模式时重置。
 - `fetch_url` 会弹出审批卡片并显示 `GET <url>`；批准后抓取页面/API 文本返回给模型（不要在 URL 中放密钥）。HTML 脚本与样式会被剔除，输出会截断。
+- **MCP 工具**：可在工作区根目录的 `.winc-complete/mcp.json`（或 `.mcp.json`）配置 stdio 模式的 Model Context Protocol 服务器：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": {}
+    }
+  }
+}
+```
+
+  工作区加载时插件会连接各服务器，执行 `initialize` 与 `tools/list`，并把工具以 `mcp__<server>__<tool>` 的名称和输入 schema 暴露给内置 Agent。每次 MCP 工具调用都需要审批（卡片显示 `mcp <server>/<tool>` 与参数），调用超时 30 秒，结果返回给模型。仅支持 HTTP/SSE 的条目会被忽略；切换工作区或退出 Winc 时会停止服务器进程。
 - 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
 - 为允许已批准的 `run_command` 通过 `winc/run` 执行，插件新增了广泛的 `process` 权限；命令只有在您批准后才会执行。
 

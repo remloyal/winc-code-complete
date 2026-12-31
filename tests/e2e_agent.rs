@@ -1329,3 +1329,181 @@ async fn e2e_agent_fetch_url_and_todo_list() {
     fetch_server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_agent_mcp_tools_from_workspace_config() {
+    let root = std::env::temp_dir().join(format!("winc_complete_agent_mcp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    let history_path = root.join("chat-history.json");
+    let mcp_log = root.join("mcp-mock.log");
+    let mcp_config = json!({
+        "mcpServers": {
+            "mock": {
+                "command": env!("CARGO_BIN_EXE_winc-complete"),
+                "args": ["--mcp-mock"],
+                "env": { "WINC_MCP_MOCK_LOG": mcp_log.to_string_lossy() }
+            }
+        }
+    });
+    fs::write(
+        root.join(".winc-complete/mcp.json"),
+        serde_json::to_string_pretty(&mcp_config).unwrap(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call("call_mcp", "mcp__mock__echo", r#"{"text":"hello mcp"}"#),
+                _ => sse_text("MCP done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn(&history_path).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    // Wait until the MCP server handshake and tools/list completed.
+    let mut ready = false;
+    for _ in 0..100 {
+        if fs::read_to_string(&mcp_log)
+            .map(|text| text.contains("method=tools/list"))
+            .unwrap_or(false)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "MCP mock server did not receive tools/list");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Use the echo MCP tool"
+        }
+    }))
+    .await;
+
+    // MCP tools always ask for approval first.
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("tool_allow")
+                && msg.to_string().contains("mcp__mock__echo")
+        })
+        .await;
+    let approval_text = approval.to_string();
+    assert!(approval_text.contains("mcp mock/echo"), "{approval_text}");
+    assert!(approval_text.contains("hello mcp"), "{approval_text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "tool_allow" }
+    }))
+    .await;
+
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("MCP done.")
+    })
+    .await;
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected 2 model calls");
+        let tools = bodies[0]["tools"].to_string();
+        assert!(tools.contains("mcp__mock__echo"), "{tools}");
+        assert!(tools.contains("mcp__mock__add"), "{tools}");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("echo: hello mcp"), "{second}");
+    }
+    let log = fs::read_to_string(&mcp_log).unwrap();
+    assert!(log.contains("method=initialize"), "{log}");
+    assert!(log.contains("method=tools/list"), "{log}");
+    assert!(
+        log.contains("method=tools/call") && log.contains("\"name\":\"echo\""),
+        "{log}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

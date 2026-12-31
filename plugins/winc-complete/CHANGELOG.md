@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.9
+
+### MCP tool support for the built-in Agent
+- New stdio Model Context Protocol (MCP) client (`src/mcp.rs`): loads server configs from `<workspace>/.winc-complete/mcp.json` (falling back to `<workspace>/.mcp.json`) `mcpServers` entries with `command`, `args`, `env`; HTTP/SSE-only entries are ignored.
+- On initialize/workspace change the plugin connects configured servers (JSON-RPC 2.0 line-delimited stdio), runs `initialize` + `notifications/initialized` + paginated `tools/list`, and caches their tools. Connections are stopped on workspace change/plugin exit; a server leaving a turn unanswered times out after 30s.
+- MCP tools are exposed to the Agent as `mcp__<server>__<tool>` (sanitized, max 64 chars) with their `inputSchema` and description; calls always require approval (approval card shows `mcp <server>/<tool>` and the JSON arguments) and run through `tools/call` in a blocking worker; text/resource results (or structured content) are fed back to the model, `isError` results are reported as errors.
+- Added hidden `--mcp-mock` server mode for tests.
+- Tests: unit tests for config parsing, tool-name sanitization, schema conversion and result formatting; new e2e covering workspace MCP config, handshake/tools-list, tool schemas sent to the model, approval card, `tools/call` execution and model follow-up.
+
 ## 0.0.8
 
 ### Chat compaction and history export

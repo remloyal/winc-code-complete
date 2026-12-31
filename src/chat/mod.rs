@@ -125,6 +125,10 @@ pub struct ChatRuntime {
     pub turn_expanded: String,
     /// Task list for the current conversation (from `update_todo` or ACP `plan`).
     pub todo_items: Vec<TodoItem>,
+    /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
+    pub mcp_tools: Vec<crate::mcp::McpTool>,
+    pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+    pub mcp_generation: u64,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -163,6 +167,9 @@ impl Default for ChatRuntime {
             turn_context: Vec::new(),
             turn_expanded: String::new(),
             todo_items: Vec::new(),
+            mcp_tools: Vec::new(),
+            mcp_connections: Vec::new(),
+            mcp_generation: 0,
             acp: None,
             acp_permission: None,
         }

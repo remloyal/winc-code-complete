@@ -412,6 +412,14 @@ impl Engine {
             WorkerEvent::AgentFetch { call_id, result } => {
                 self.chat_agent_fetch_event(call_id, result);
             }
+            WorkerEvent::McpReady {
+                generation,
+                connections,
+                tools,
+            } => self.chat_mcp_ready(generation, connections, tools),
+            WorkerEvent::McpCall { call_id, result } => {
+                self.chat_mcp_call_event(call_id, result);
+            }
             WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
                 seq,
@@ -576,6 +584,7 @@ impl Engine {
                 self.exit = true;
                 self.cancel_in_flight();
                 self.chat_reset_acp();
+                self.stop_mcp();
             }
             _ => {}
         }
@@ -639,6 +648,7 @@ impl Engine {
         self.rpc.watch_selection(true);
         self.watch_config_file();
         self.request_api_key(false, None);
+        self.refresh_mcp();
         self.update_status();
 
         if !self.capabilities.ghost_supported {
@@ -786,6 +796,7 @@ impl Engine {
     fn on_workspace_changed(&mut self, params: &Value) {
         self.chat_reset_acp();
         self.workspace_root = extract_workspace_root(params);
+        self.refresh_mcp();
         self.chat_on_settings_changed();
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());

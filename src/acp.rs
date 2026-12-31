@@ -681,6 +681,55 @@ pub fn launch_for_command(command: &str) -> Result<Launch, String> {
     })
 }
 
+/// Builds a process launch from an explicit program and argument list, applying the same
+/// Windows `cmd /C` handling for bare program names.
+pub fn launch_for_program(
+    program: &str,
+    args: &[String],
+    env: Vec<(String, String)>,
+) -> Result<Launch, String> {
+    let program = program.trim();
+    if program.is_empty() {
+        return Err("empty command".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let direct = std::path::Path::new(program).is_file()
+            || program.to_ascii_lowercase().ends_with(".exe")
+            || program.contains('/')
+            || program.contains('\\');
+        if !direct {
+            let mut line = quote_cmd_arg(program);
+            for arg in args {
+                line.push(' ');
+                line.push_str(&quote_cmd_arg(arg));
+            }
+            return Ok(Launch {
+                program: "cmd".to_owned(),
+                args: vec!["/C".to_owned(), line],
+                env,
+            });
+        }
+    }
+    Ok(Launch {
+        program: program.to_owned(),
+        args: args.to_vec(),
+        env,
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_cmd_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_owned()
+    }
+}
+
 /// Events sent from ACP worker/reader threads to the plugin's main event loop.
 #[derive(Debug)]
 pub enum AcpEvent {

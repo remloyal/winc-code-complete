@@ -51,6 +51,15 @@ pub enum WorkerEvent {
         call_id: String,
         result: Result<String, String>,
     },
+    McpReady {
+        generation: u64,
+        connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+        tools: Vec<crate::mcp::McpTool>,
+    },
+    McpCall {
+        call_id: String,
+        result: Result<String, String>,
+    },
     Acp {
         event: crate::acp::AcpEvent,
     },

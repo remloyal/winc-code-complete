@@ -5,6 +5,7 @@ mod config;
 mod host;
 mod i18n;
 mod logging;
+mod mcp;
 mod privacy;
 mod rpc;
 
@@ -21,6 +22,10 @@ use rpc::{read_message, write_message, RpcSender};
 async fn main() {
     if std::env::args().any(|arg| arg == "--acp-mock") {
         acp::run_mock_agent();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--mcp-mock") {
+        mcp::run_mock_server();
         return;
     }
 
