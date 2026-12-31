@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.19
+
+### Background commands, terminal output tool and in-conversation search
+- **Agent `run_background_command` tool** (requires approval): starts a long-running command in a Winc terminal via `winc/openTerminal` (`cmd.exe /C` on Windows, `sh -lc` elsewhere) with workspace-bounded `cwd` and privacy checks; approval preview shows `bg "<command>"` and the command/cwd; tracked background terminals are capped at 8 and reset on new/clear/mode/conversation/workspace switches.
+- **Agent `read_terminal_output` tool** (auto-approved): reads output from a tracked background terminal (`id` optional = latest, `limit` default 8000 clamped 100–20000) through `winc/terminalOutput`, formats `Terminal {id} output...` with truncation marker and exit status, and rejects ids not started by `run_background_command`.
+- **In-conversation search**: the chat header gains a search icon (`find`) that opens a `chat_search` input (`find_close` to close); typing filters the visible messages in place via `winc/update` on `chat_root` (no focus/caret loss), shows `Showing N matching messages for "query".` / `No messages match "query".`, matches message content and tool-call names/arguments, and clears on new/clear/page close.
+- Tests: 182 unit + 50 e2e (6 ACP, 17 Agent, 21 Chat, 6 protocol) = 232 passing.
+
 ## 0.0.18
 
 ### MCP prompts, global always-allow, HTML export and ACP polish

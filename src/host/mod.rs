@@ -227,6 +227,16 @@ enum PendingRpcRequest {
         kind: AgentLspKind,
     },
     AgentDiff,
+    /// `winc/openTerminal` reply for an agent-started background command.
+    AgentBackgroundOpen {
+        call_id: String,
+        command: String,
+    },
+    /// `winc/terminalOutput` reply for `read_terminal_output`.
+    AgentTerminalOutput {
+        call_id: String,
+        id: u64,
+    },
     /// `winc/openTerminal` reply storing the plugin-owned terminal id.
     TerminalOpen,
     /// `winc/listTerminals` reply used before polling `winc/terminalOutput`.
@@ -1104,6 +1114,7 @@ impl Engine {
 
     fn on_workspace_changed(&mut self, params: &Value) {
         self.chat_reset_acp();
+        self.chat.background_terminals.clear();
         self.workspace_root = extract_workspace_root(params);
         self.refresh_mcp();
         self.refresh_embeddings_index();
@@ -1531,6 +1542,8 @@ impl Engine {
                 | PendingRpcRequest::AgentSymbols { .. }
                 | PendingRpcRequest::AgentLsp { .. }
                 | PendingRpcRequest::AgentDiff
+                | PendingRpcRequest::AgentBackgroundOpen { .. }
+                | PendingRpcRequest::AgentTerminalOutput { .. }
                 | PendingRpcRequest::AcpWrite { .. }
         ) {
             self.chat_handle_response(entry.request, msg);
@@ -1655,6 +1668,8 @@ impl Engine {
             | PendingRpcRequest::AgentSymbols { .. }
             | PendingRpcRequest::AgentLsp { .. }
             | PendingRpcRequest::AgentDiff
+            | PendingRpcRequest::AgentBackgroundOpen { .. }
+            | PendingRpcRequest::AgentTerminalOutput { .. }
             | PendingRpcRequest::AcpWrite { .. } => unreachable!("handled above"),
         }
     }

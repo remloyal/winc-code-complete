@@ -246,6 +246,8 @@ pub struct ChatRuntime {
     pub next_edit_pending: bool,
     /// Winc terminal id opened from the chat composer (for live `@terminal` context).
     pub winc_terminal_id: Option<u64>,
+    /// Background terminals started by `run_background_command`: `(terminal id, command)`.
+    pub background_terminals: Vec<(u64, String)>,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -300,6 +302,7 @@ impl Default for ChatRuntime {
             mcp_prompt_lookup: None,
             next_edit_pending: false,
             winc_terminal_id: None,
+            background_terminals: Vec::new(),
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,
@@ -325,3 +328,20 @@ impl Default for ChatRuntime {
 }
 
 pub const CHAT_FLUSH_INTERVAL: Duration = Duration::from_millis(70);
+pub const MAX_BACKGROUND_TERMINALS: usize = 8;
+
+impl ChatRuntime {
+    /// Records a background terminal, keeping only the most recent entries.
+    pub fn track_background_terminal(&mut self, id: u64, command: &str) {
+        self.background_terminals.push((id, command.to_owned()));
+        if self.background_terminals.len() > MAX_BACKGROUND_TERMINALS {
+            let excess = self.background_terminals.len() - MAX_BACKGROUND_TERMINALS;
+            self.background_terminals.drain(..excess);
+        }
+    }
+
+    /// Most recently started background terminal id.
+    pub fn latest_background_terminal(&self) -> Option<u64> {
+        self.background_terminals.last().map(|(id, _)| *id)
+    }
+}

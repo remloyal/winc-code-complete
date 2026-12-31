@@ -4088,3 +4088,161 @@ async fn e2e_chat_mcp_prompts_slash_panel_and_command() {
     let _ = std::fs::remove_dir_all(&root);
     server.abort();
 }
+
+#[tokio::test]
+async fn e2e_chat_in_conversation_search_filters_messages() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let reply = if index == 0 {
+                "First answer."
+            } else {
+                "Second answer."
+            };
+            let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("chat_find").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "autoContext": false,
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\find" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    for (question, answer) in [
+        ("alpha question", "First answer."),
+        ("beta question", "Second answer."),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/submit",
+            "params": { "page": "chat", "tab": 42, "id": "input", "value": question }
+        }))
+        .await;
+        host.wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains(answer)
+        })
+        .await;
+    }
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "find" }
+    }))
+    .await;
+    let opened = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("\"id\":\"chat_search\"")
+        })
+        .await;
+    assert!(opened.to_string().contains("\"id\":\"find_close\""));
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "chat_search", "value": "alpha" }
+    }))
+    .await;
+    let filtered = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "chat_root"
+                && msg.to_string().contains("Showing 1 matching messages for")
+        })
+        .await;
+    let filtered_text = filtered.to_string();
+    assert!(filtered_text.contains("alpha question"), "{filtered_text}");
+    assert!(!filtered_text.contains("beta question"), "{filtered_text}");
+    assert!(!filtered_text.contains("Second answer."), "{filtered_text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "chat_search", "value": "zzz" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "chat_root"
+            && msg.to_string().contains("No messages match")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "find_close" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !msg.to_string().contains("\"id\":\"chat_search\"")
+            && msg.to_string().contains("beta question")
+            && msg.to_string().contains("Second answer.")
+    })
+    .await;
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+}

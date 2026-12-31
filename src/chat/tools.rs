@@ -127,6 +127,35 @@ pub fn tool_schemas() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "run_background_command",
+                "description": "Start a long-running background command (such as a dev server or file watcher) in a new Winc terminal. Does not block the agent turn; use read_terminal_output to inspect its output. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "cwd": { "type": "string", "description": "Optional working directory relative to the workspace root (or absolute inside the workspace). Defaults to the workspace root." }
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_terminal_output",
+                "description": "Read recent output from a background terminal started by run_background_command. Defaults to the most recently started background terminal.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "description": "Background terminal id returned by run_background_command; defaults to the latest." },
+                        "limit": { "type": "integer", "minimum": 100, "maximum": 20000, "description": "Maximum characters of output to return (default 8000)." }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "apply_patch",
                 "description": "Apply a *** Begin Patch ... *** End Patch block to the workspace. The block may contain multiple file sections: *** Update File: path (optionally followed by *** Move to: newpath), *** Add File: path, and *** Delete File: path. Requires user approval.",
                 "parameters": {
@@ -301,6 +330,7 @@ pub fn needs_approval(name: &str) -> bool {
         "edit_file"
             | "create_file"
             | "run_command"
+            | "run_background_command"
             | "apply_patch"
             | "fetch_url"
             | "delete_file"
@@ -320,6 +350,8 @@ pub fn is_known_tool(name: &str) -> bool {
             | "edit_file"
             | "create_file"
             | "run_command"
+            | "run_background_command"
+            | "read_terminal_output"
             | "apply_patch"
             | "get_diagnostics"
             | "get_symbols"
@@ -348,6 +380,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use edit_file with a unique old_string, apply_patch for multi-hunk or multi-file patches (Update File, Add File, Delete File, and Move to inside Update File), or create_file for new files.\n\
          - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
          - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
+         - Use run_background_command to start long-running processes (dev servers, watchers) without blocking the turn; inspect their output with read_terminal_output by terminal id (defaults to the most recent background terminal).\n\
          - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
@@ -366,6 +399,13 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         "edit_file" => format!("edit {}", clip_preview(&str_arg(args, "path"), 120)),
         "create_file" => format!("create {}", clip_preview(&str_arg(args, "path"), 120)),
         "run_command" => format!("$ {}", clip_preview(&str_arg(args, "command"), 160)),
+        "run_background_command" => {
+            format!("bg {:?}", clip_preview(&str_arg(args, "command"), 120))
+        }
+        "read_terminal_output" => match args.get("id").and_then(Value::as_u64) {
+            Some(id) => format!("terminal output {id}"),
+            None => "terminal output latest".to_owned(),
+        },
         "apply_patch" => patch_summary(&str_arg(args, "patch")),
         "get_diagnostics" => {
             format!("diagnostics {}", path_label(args))
@@ -430,6 +470,19 @@ pub fn approval_details(name: &str, args: &Value) -> String {
         "run_command" => {
             let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(30);
             format!("$ {}\ntimeout: {timeout}s", str_arg(args, "command"))
+        }
+        "run_background_command" => {
+            let cwd = str_arg(args, "cwd");
+            let cwd = cwd.trim();
+            let cwd = if cwd.is_empty() {
+                "(workspace root)"
+            } else {
+                cwd
+            };
+            format!(
+                "$ {}\ncwd: {cwd}\nRuns in a new Winc terminal in the background; does not block the agent turn.",
+                preview_block(&str_arg(args, "command"), 40, 1200)
+            )
         }
         "apply_patch" => preview_block(&str_arg(args, "patch"), 80, 1600),
         "fetch_url" => format!(
@@ -1307,6 +1360,63 @@ pub fn shell_argv(command: &str) -> Vec<String> {
     }
 }
 
+/// Argv for a background terminal command: the command stays a separate argv element.
+pub fn background_argv(command: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec!["cmd.exe".to_owned(), "/C".to_owned(), command.to_owned()]
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
+        vec![shell, "-lc".to_owned(), command.to_owned()]
+    }
+}
+
+/// Background terminal title for `winc/openTerminal`.
+pub fn background_terminal_title(command: &str) -> String {
+    format!("Agent: {}", clip_preview(command, 60))
+}
+
+/// Clamps `read_terminal_output` limit: default 8000, range 100..=20000.
+pub fn clamp_terminal_limit(limit: Option<u64>) -> u64 {
+    limit.unwrap_or(8000).clamp(100, 20_000)
+}
+
+fn exit_status_code(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Object(map) => map.get("code").and_then(exit_status_code).or_else(|| {
+            map.get("signal")
+                .and_then(Value::as_str)
+                .filter(|signal| !signal.is_empty())
+                .map(|signal| format!("signal {signal}"))
+        }),
+        _ => None,
+    }
+}
+
+/// Formats a `winc/terminalOutput` result for the model.
+pub fn format_terminal_output(id: u64, result: &Value) -> String {
+    let output = result.get("output").and_then(Value::as_str).unwrap_or("");
+    let truncated = result
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let body = if output.trim().is_empty() {
+        "(no output yet)".to_owned()
+    } else {
+        output.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    let mut out = format!(
+        "Terminal {id} output{}:\n{body}",
+        if truncated { " (truncated)" } else { "" }
+    );
+    if let Some(code) = result.get("exitStatus").and_then(exit_status_code) {
+        out.push_str(&format!("\nExit status: {code}"));
+    }
+    out
+}
+
 pub fn format_run_result(result: &Value) -> String {
     let code = result
         .get("code")
@@ -1376,6 +1486,8 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"edit_file"));
         assert!(names.contains(&"run_command"));
+        assert!(names.contains(&"run_background_command"));
+        assert!(names.contains(&"read_terminal_output"));
         assert!(names.contains(&"fetch_url"));
         assert!(names.contains(&"update_todo"));
         assert!(names.contains(&"delete_file"));
@@ -1393,6 +1505,36 @@ mod tests {
         assert!(needs_approval("edit_file"));
         assert!(needs_approval("create_file"));
         assert!(needs_approval("run_command"));
+        assert!(needs_approval("run_background_command"));
+        assert!(!needs_approval("read_terminal_output"));
+        assert!(is_known_tool("run_background_command"));
+        assert!(is_known_tool("read_terminal_output"));
+        assert_eq!(
+            summarize_args(
+                "run_background_command",
+                &json!({ "command": "npm run dev" })
+            ),
+            "bg \"npm run dev\""
+        );
+        assert_eq!(
+            summarize_args("read_terminal_output", &json!({ "id": 12 })),
+            "terminal output 12"
+        );
+        assert_eq!(
+            summarize_args("read_terminal_output", &json!({})),
+            "terminal output latest"
+        );
+        let bg_detail = approval_details(
+            "run_background_command",
+            &json!({ "command": "npm run dev", "cwd": "web" }),
+        );
+        assert!(bg_detail.contains("$ npm run dev"), "{bg_detail}");
+        assert!(bg_detail.contains("cwd: web"), "{bg_detail}");
+        assert!(approval_details(
+            "run_background_command",
+            &json!({ "command": "npm run dev" })
+        )
+        .contains("cwd: (workspace root)"));
         assert!(needs_approval("fetch_url"));
         assert!(needs_approval("delete_file"));
         assert!(needs_approval("move_file"));
@@ -1850,6 +1992,45 @@ mod tests {
         assert_eq!(patch_summary(two), "2 files: a.rs, b.rs");
         assert_eq!(patch_summary("not a patch"), "apply patch");
         assert_eq!(summarize_args("apply_patch", &json!({})), "apply patch");
+    }
+
+    #[test]
+    fn formats_background_terminal_output() {
+        assert_eq!(clamp_terminal_limit(None), 8000);
+        assert_eq!(clamp_terminal_limit(Some(1)), 100);
+        assert_eq!(clamp_terminal_limit(Some(99_999)), 20_000);
+        assert_eq!(
+            format_terminal_output(
+                12,
+                &json!({ "output": "bg ready\n", "truncated": false, "exitStatus": 0 })
+            ),
+            "Terminal 12 output:\nbg ready\nExit status: 0"
+        );
+        assert_eq!(
+            format_terminal_output(
+                3,
+                &json!({ "output": "partial", "truncated": true, "exitStatus": null })
+            ),
+            "Terminal 3 output (truncated):\npartial"
+        );
+        assert_eq!(
+            format_terminal_output(
+                4,
+                &json!({ "output": "", "truncated": false, "exitStatus": { "code": 2 } })
+            ),
+            "Terminal 4 output:\n(no output yet)\nExit status: 2"
+        );
+        assert!(format_terminal_output(
+            5,
+            &json!({ "output": "done", "exitStatus": { "signal": "SIGTERM" } })
+        )
+        .contains("Exit status: signal SIGTERM"));
+        assert_eq!(background_argv("echo hi").len(), 3);
+        assert_eq!(
+            background_argv("echo hi").last().map(String::as_str),
+            Some("echo hi")
+        );
+        assert_eq!(background_terminal_title("echo hi"), "Agent: echo hi");
     }
 
     #[test]

@@ -260,6 +260,32 @@ pub fn acp_view() -> Option<AcpView> {
     ACP_VIEW.with(|slot| slot.borrow().clone())
 }
 
+/// In-conversation message search state shown in the chat header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatSearchState {
+    pub open: bool,
+    pub query: String,
+}
+
+thread_local! {
+    static CHAT_SEARCH: RefCell<ChatSearchState> = RefCell::new(ChatSearchState::default());
+}
+
+/// Updates the in-conversation search state rendered by the chat panel.
+pub fn set_chat_search(open: bool, query: impl Into<String>) {
+    CHAT_SEARCH.with(|slot| {
+        *slot.borrow_mut() = ChatSearchState {
+            open,
+            query: query.into(),
+        }
+    });
+}
+
+/// Reads the current in-conversation search state.
+pub fn chat_search() -> ChatSearchState {
+    CHAT_SEARCH.with(|slot| slot.borrow().clone())
+}
+
 thread_local! {
     static MCP_PROMPTS: RefCell<Vec<(String, crate::mcp::McpPrompt)>> = const { RefCell::new(Vec::new()) };
 }
@@ -493,6 +519,13 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         ("history", "winc:history", history_tip),
         ("settings", "winc:settings", settings_tip),
     ];
+    if !opts.history_mode && !opts.settings_mode {
+        let find_tip = match locale {
+            UiLocale::En => "Search in conversation",
+            UiLocale::Zh => "在当前对话中搜索",
+        };
+        icons.insert(0, ("find", "winc:search", find_tip));
+    }
     if !opts.settings_mode {
         icons.push(("export", "winc:export", export_tip));
     }
@@ -535,6 +568,31 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             "gap": 4,
             "children": [mode_button, muted_text(opts.model_label)]
         }));
+        let search = chat_search();
+        if search.open {
+            let placeholder = match locale {
+                UiLocale::En => "Search messages…",
+                UiLocale::Zh => "搜索消息…",
+            };
+            let close_tip = match locale {
+                UiLocale::En => "Close search",
+                UiLocale::Zh => "关闭搜索",
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    {
+                        "type": "input",
+                        "id": "chat_search",
+                        "placeholder": placeholder,
+                        "value": search.query
+                    },
+                    button("find_close", "×", false, true, true, close_tip)
+                ]
+            }));
+        }
     }
     children.push(json!({ "type": "separator", "bleed": true }));
     json!({ "type": "box", "gap": 6, "children": children })
@@ -1574,6 +1632,32 @@ fn build_chat(
         children.push(card);
     }
     let current = session.current();
+    let search = chat_search();
+    let search_query = search.query.trim().to_owned();
+    let search_lower = search_query.to_lowercase();
+    let matching_count = (!search_lower.is_empty()).then(|| {
+        current
+            .messages
+            .iter()
+            .filter(|message| message_matches_search(message, &search_lower))
+            .count()
+    });
+    if let Some(count) = matching_count {
+        let note = if count == 0 {
+            match locale {
+                UiLocale::En => format!("No messages match \"{search_query}\"."),
+                UiLocale::Zh => format!("没有匹配“{search_query}”的消息。"),
+            }
+        } else {
+            match locale {
+                UiLocale::En => {
+                    format!("Showing {count} matching messages for \"{search_query}\".")
+                }
+                UiLocale::Zh => format!("显示 {count} 条匹配“{search_query}”的消息。"),
+            }
+        };
+        children.push(muted_text(&note));
+    }
     if let Some(summary) = current
         .summary
         .as_deref()
@@ -1700,6 +1784,9 @@ fn build_chat(
     };
 
     for (idx, msg) in current.messages.iter().enumerate() {
+        if !search_lower.is_empty() && !message_matches_search(msg, &search_lower) {
+            continue;
+        }
         match msg.role.as_str() {
             "user" => {
                 children.push(json!({
@@ -2034,6 +2121,41 @@ fn build_chat(
         "gap": 10,
         "children": children
     })
+}
+
+fn message_matches_search(message: &ChatMessage, query_lower: &str) -> bool {
+    if message.content.to_lowercase().contains(query_lower) {
+        return true;
+    }
+    message.tool_calls.iter().any(|call| {
+        call.name.to_lowercase().contains(query_lower)
+            || call.arguments.to_lowercase().contains(query_lower)
+    })
+}
+
+/// Builds only the chat message area node (`chat_root`), used for in-place updates while typing
+/// in the in-conversation search box.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_root_node(
+    session: &ChatSession,
+    locale: UiLocale,
+    agent_mode: bool,
+    pending_approval: Option<(&str, &str)>,
+    edited_paths: &[EditedFile],
+    todo_items: &[TodoItem],
+    model_label: &str,
+    pricing_overrides: &HashMap<String, ModelPrice>,
+) -> Value {
+    build_chat(
+        session,
+        locale,
+        agent_mode,
+        pending_approval,
+        edited_paths,
+        todo_items,
+        model_label,
+        pricing_overrides,
+    )
 }
 
 fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static str)> {
@@ -3314,5 +3436,39 @@ mod tests {
         let plain = new_menu_items(None, UiLocale::Zh);
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].label, "新建聊天");
+    }
+
+    #[test]
+    fn in_conversation_search_filters_messages_and_renders_input() {
+        let mut s = ChatSession::default();
+        s.current_mut()
+            .messages
+            .push(ChatMessage::new("user", "fix the bug in parser"));
+        s.current_mut()
+            .messages
+            .push(ChatMessage::new("assistant", "other answer"));
+        s.current_mut()
+            .messages
+            .push(ChatMessage::new("assistant", "bug fixed with tests"));
+        set_chat_search(true, "BUG");
+        let text =
+            serde_json::to_string(&build_nodes(&s, &base_opts("m/mock", UiLocale::En))).unwrap();
+        assert!(text.contains("\"id\":\"chat_search\""), "{text}");
+        assert!(text.contains("Showing 2 matching messages for"), "{text}");
+        assert!(text.contains("fix the bug in parser"), "{text}");
+        assert!(text.contains("bug fixed with tests"), "{text}");
+        assert!(!text.contains("other answer"), "{text}");
+
+        set_chat_search(true, "zzz");
+        let text =
+            serde_json::to_string(&build_nodes(&s, &base_opts("m/mock", UiLocale::Zh))).unwrap();
+        assert!(text.contains("没有匹配“zzz”的消息。"), "{text}");
+        assert!(!text.contains("other answer"), "{text}");
+
+        set_chat_search(false, "");
+        let text =
+            serde_json::to_string(&build_nodes(&s, &base_opts("m/mock", UiLocale::En))).unwrap();
+        assert!(!text.contains("\"id\":\"chat_search\""), "{text}");
+        assert!(text.contains("other answer"), "{text}");
     }
 }

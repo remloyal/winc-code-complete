@@ -156,6 +156,12 @@ impl HostClient {
                 "timedOut": false
             }),
             "winc/runCommand" => json!({ "ran": true }),
+            "winc/openTerminal" => json!({ "id": 12 }),
+            "winc/terminalOutput" => json!({
+                "output": "bg ready\n",
+                "truncated": false,
+                "exitStatus": 0
+            }),
             "winc/sendKeys" | "winc/reveal" => Value::Null,
             _ => Value::Null,
         }
@@ -434,7 +440,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 20);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -2338,6 +2344,152 @@ async fn e2e_agent_always_allow_persists_across_conversations() {
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_background_command_and_terminal_output() {
+    let root = std::env::temp_dir().join(format!("winc_complete_agent_bg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match index {
+                0 => sse_tool_call(
+                    "call_bg",
+                    "run_background_command",
+                    r#"{"command":"echo bg-test"}"#,
+                ),
+                1 => sse_tool_call("call_read", "read_terminal_output", r#"{"id":12}"#),
+                _ => sse_text("Background done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 7, "id": "input",
+            "value": "Start a background dev server"
+        }
+    }))
+    .await;
+
+    // run_background_command requires approval; the card shows the summary and detail.
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("tool_allow")
+                && msg.to_string().contains("run_background_command")
+                && msg.to_string().contains("echo bg-test")
+        })
+        .await;
+    let approval_text = serde_json::to_string(&approval["params"]["nodes"]).unwrap();
+    assert!(
+        approval_text.contains("bg \\\"echo bg-test\\\""),
+        "approval summary missing: {approval_text}"
+    );
+    assert!(
+        approval_text.contains("$ echo bg-test"),
+        "approval detail missing command: {approval_text}"
+    );
+    assert!(
+        approval_text.contains("cwd: (workspace root)"),
+        "approval detail missing cwd: {approval_text}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow" }
+    }))
+    .await;
+
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Background done.")
+    })
+    .await;
+
+    // The plugin opened a Winc terminal in the background.
+    let open_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/openTerminal"))
+        .expect("openTerminal request");
+    assert_eq!(open_req["params"]["title"], json!("Agent: echo bg-test"));
+    assert_eq!(open_req["params"]["show"], json!(true));
+    assert_eq!(open_req["params"]["save"], json!("none"));
+    let argv = open_req["params"]["argv"]
+        .as_array()
+        .expect("openTerminal argv");
+    assert_eq!(argv.len(), 3, "argv: {open_req}");
+    assert_eq!(argv[2].as_str(), Some("echo bg-test"), "argv: {open_req}");
+    let cwd = open_req["params"]["cwd"]["path"]
+        .as_str()
+        .expect("openTerminal cwd");
+    assert!(cwd.contains("winc_complete_agent_bg_"), "{open_req}");
+
+    // read_terminal_output requested default limit for terminal 12.
+    let out_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/terminalOutput"))
+        .expect("terminalOutput request");
+    assert_eq!(out_req["params"]["id"], json!(12));
+    assert_eq!(out_req["params"]["limit"], json!(8000));
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "expected 3 model calls");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(
+            second.contains("Started background command in terminal 12: echo bg-test"),
+            "{second}"
+        );
+        assert!(
+            second.contains("Use read_terminal_output with id=12"),
+            "{second}"
+        );
+        let third = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(third.contains("Terminal 12 output"), "{third}");
+        assert!(third.contains("bg ready"), "{third}");
+        assert!(third.contains("Exit status: 0"), "{third}");
+        let tools = bodies[0]["tools"].to_string();
+        assert!(tools.contains("run_background_command"), "{tools}");
+        assert!(tools.contains("read_terminal_output"), "{tools}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }

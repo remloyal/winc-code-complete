@@ -200,6 +200,7 @@ impl Engine {
                 self.chat.open = true;
                 self.chat.history_mode = false;
                 self.chat.session.history_query.clear();
+                page::set_chat_search(false, String::new());
                 self.refresh_chat_commands();
                 self.render_chat_full();
                 true
@@ -211,6 +212,7 @@ impl Engine {
                 self.chat.dirty_full = false;
                 self.chat.dirty_stream = false;
                 self.chat.flush_at = None;
+                page::set_chat_search(false, String::new());
                 true
             }
             "winc/input" => {
@@ -244,6 +246,11 @@ impl Engine {
                                     )
                                 }),
                             );
+                        }
+                    } else if id == Some("chat_search") {
+                        page::set_chat_search(true, value);
+                        if self.chat.open {
+                            self.render_chat_root_update();
                         }
                     } else if id == Some(page::HISTORY_SEARCH_ID) {
                         self.chat.session.history_query = value;
@@ -607,6 +614,56 @@ impl Engine {
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
+            PendingRpcRequest::AgentBackgroundOpen { call_id, command } => {
+                let (text, started_id) = if let Some(err) = msg.get("error") {
+                    (
+                        format!(
+                            "Error: {}",
+                            err.get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("openTerminal failed")
+                        ),
+                        None,
+                    )
+                } else if let Some(id) = msg.pointer("/result/id").and_then(Value::as_u64) {
+                    (
+                        format!(
+                            "Started background command in terminal {id}: {command}. Use read_terminal_output with id={id} to inspect output."
+                        ),
+                        Some(id),
+                    )
+                } else {
+                    (
+                        "Error: openTerminal did not return a terminal id.".to_owned(),
+                        None,
+                    )
+                };
+                if let Some(id) = started_id {
+                    self.chat.track_background_terminal(id, &command);
+                }
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
+            PendingRpcRequest::AgentTerminalOutput { call_id, id } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let text = if let Some(err) = msg.get("error") {
+                    format!(
+                        "Error: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("terminalOutput failed")
+                    )
+                } else {
+                    tools::format_terminal_output(id, msg.get("result").unwrap_or(&Value::Null))
+                };
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
             PendingRpcRequest::AgentDiff => {
                 if let Some(err) = msg.get("error") {
                     let detail = err
@@ -770,15 +827,33 @@ impl Engine {
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some();
         match id {
+            "find" => {
+                if self.chat.history_mode || self.chat.settings_mode {
+                    return;
+                }
+                let state = page::chat_search();
+                let open = !state.open;
+                page::set_chat_search(open, if open { state.query } else { String::new() });
+                self.render_chat_full();
+                if open {
+                    self.focus_page_input("chat_search");
+                }
+            }
+            "find_close" => {
+                page::set_chat_search(false, String::new());
+                self.render_chat_full();
+            }
             "new" => {
                 if busy {
                     return;
                 }
                 self.chat_reset_acp();
                 self.chat.session.new_conversation();
+                self.chat.background_terminals.clear();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
+                page::set_chat_search(false, String::new());
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
@@ -789,9 +864,11 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.session.clear_current();
+                self.chat.background_terminals.clear();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
+                page::set_chat_search(false, String::new());
                 self.set_chat_input("");
                 self.render_chat_full();
             }
@@ -874,6 +951,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.agent_mode = !self.chat.agent_mode;
+                self.chat.background_terminals.clear();
                 self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;
                 self.chat.session.notice = None;
@@ -1052,6 +1130,7 @@ impl Engine {
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
                         self.chat_reset_acp();
                         self.chat.session.switch_conversation(conv_id);
+                        self.chat.background_terminals.clear();
                         self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
                         self.chat.settings_mode = false;
@@ -1262,6 +1341,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.session.new_conversation();
+                self.chat.background_terminals.clear();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -1276,6 +1356,7 @@ impl Engine {
                 self.chat_reset_acp();
                 self.chat.agent_mode = true;
                 self.chat.session.new_conversation();
+                self.chat.background_terminals.clear();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -1291,6 +1372,7 @@ impl Engine {
                     return;
                 }
                 self.chat.agent_always_allow.clear();
+                self.chat.background_terminals.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
                 self.chat.agent_mode = true;
@@ -1635,6 +1717,7 @@ impl Engine {
         }
         if self.chat.session.branch_from_message(idx).is_some() {
             self.chat_reset_acp();
+            self.chat.background_terminals.clear();
             self.chat.agent_always_allow.clear();
             self.chat.history_mode = false;
             self.chat.settings_mode = false;
@@ -2339,6 +2422,7 @@ impl Engine {
                 self.panel_settings = None;
                 self.rebuild_config_with_overrides();
                 self.chat_reset_acp();
+                self.chat.background_terminals.clear();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
@@ -2504,6 +2588,53 @@ impl Engine {
         self.chat.flush_at = None;
     }
 
+    /// Re-renders only the message list (`chat_root`) so typing in the search box does not
+    /// replace or blur the focused input.
+    fn render_chat_root_update(&mut self) {
+        let cfg = ChatModelConfig::resolve(&self.config);
+        let label = if self.chat.agent_mode
+            && self.config.agent_backend == crate::config::AgentBackend::Acp
+        {
+            format!("ACP · {}", self.config.acp_label())
+        } else {
+            format!("{}/{}", cfg.provider.as_str(), cfg.model)
+        };
+        let approval_args = if let Some(pending) = &self.chat.acp_permission {
+            Some((pending.summary.clone(), pending.detail.clone()))
+        } else {
+            self.chat.pending_approval.as_ref().map(|p| {
+                let detail = tools::approval_details(&p.call.name, &p.args);
+                (p.summary.clone(), detail)
+            })
+        };
+        let pending = approval_args
+            .as_ref()
+            .map(|(s, a)| (s.as_str(), a.as_str()));
+        let pricing_overrides = crate::chat::cost::load_pricing_overrides(
+            self.workspace_root
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("")),
+        );
+        let node = page::chat_root_node(
+            &self.chat.session,
+            self.locale,
+            self.chat.agent_mode,
+            pending,
+            &self.chat.edited_paths,
+            &self.chat.todo_items,
+            &label,
+            &pricing_overrides,
+        );
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": page::CHAT_ROOT_ID,
+                "node": node
+            }),
+        );
+    }
+
     fn flush_chat(&mut self) {
         if self.chat.dirty_full {
             self.render_chat_full();
@@ -2530,6 +2661,10 @@ impl Engine {
     }
 
     fn focus_chat_input(&mut self) {
+        self.focus_page_input(page::INPUT_ID);
+    }
+
+    fn focus_page_input(&mut self, input_id: &str) {
         let id = self.alloc_id();
         self.pending.insert(
             id,
@@ -2541,7 +2676,7 @@ impl Engine {
         self.rpc.request(
             id,
             "winc/focus",
-            json!({ "page": page::PAGE_ID, "id": page::INPUT_ID, "at": "end" }),
+            json!({ "page": page::PAGE_ID, "id": input_id, "at": "end" }),
         );
     }
 
@@ -3747,6 +3882,8 @@ impl Engine {
                 self.execute_lsp_tool(call, args)
             }
             "run_command" => self.execute_run_tool(call, args),
+            "run_background_command" => self.execute_background_command_tool(call, args),
+            "read_terminal_output" => self.execute_read_terminal_output_tool(call, args),
             "fetch_url" => self.execute_fetch_tool(call, args),
             "update_todo" => self.execute_todo_tool(call, args),
             other => {
@@ -4863,6 +5000,136 @@ impl Engine {
             },
         );
         self.rpc.request(id, "winc/run", params);
+    }
+
+    fn execute_background_command_tool(&mut self, call: ToolCall, args: Value) {
+        self.sensitive.refresh();
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if command.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: command is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let Some(root) = self.workspace_root.clone() else {
+            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+            self.process_next_tool_call();
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let cwd_input = args.get("cwd").and_then(Value::as_str).unwrap_or("").trim();
+        let cwd = if cwd_input.is_empty() {
+            root_canon.clone()
+        } else {
+            match tools::resolve_path(&root, cwd_input) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                    self.process_next_tool_call();
+                    return;
+                }
+            }
+        };
+        if !cwd.is_dir() {
+            self.append_agent_tool_result(&call.id, "Error: cwd must be an existing directory.");
+            self.process_next_tool_call();
+            return;
+        }
+        let rel = cwd.strip_prefix(&root_canon).unwrap_or(&cwd);
+        let check_path = root.join(rel);
+        let name = check_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if self.sensitive.is_sensitive(Some(&check_path), name) {
+            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
+            self.process_next_tool_call();
+            return;
+        }
+        let params = json!({
+            "argv": tools::background_argv(&command),
+            "cwd": { "path": cwd.to_string_lossy().replace('\\', "/") },
+            "title": tools::background_terminal_title(&command),
+            "show": true,
+            "save": "none"
+        });
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentBackgroundOpen {
+                    call_id: call.id.clone(),
+                    command: command.clone(),
+                },
+            },
+        );
+        self.rpc.request(id, "winc/openTerminal", params);
+    }
+
+    fn execute_read_terminal_output_tool(&mut self, call: ToolCall, args: Value) {
+        let terminal_id = match args.get("id") {
+            None | Some(Value::Null) => match self.chat.latest_background_terminal() {
+                Some(id) => id,
+                None => {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: no background terminal is tracked. Start one with run_background_command first.",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+            },
+            Some(value) => match value.as_u64() {
+                Some(id) => id,
+                None => {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: id must be a non-negative integer.",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+            },
+        };
+        let limit = tools::clamp_terminal_limit(args.get("limit").and_then(Value::as_u64));
+        if !self
+            .chat
+            .background_terminals
+            .iter()
+            .any(|(id, _)| *id == terminal_id)
+        {
+            self.append_agent_tool_result(
+                &call.id,
+                &format!("Error: terminal {terminal_id} is not tracked by run_background_command."),
+            );
+            self.process_next_tool_call();
+            return;
+        }
+        let request_id = self.alloc_id();
+        self.pending.insert(
+            request_id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentTerminalOutput {
+                    call_id: call.id.clone(),
+                    id: terminal_id,
+                },
+            },
+        );
+        self.rpc.request(
+            request_id,
+            "winc/terminalOutput",
+            json!({ "id": terminal_id, "limit": limit }),
+        );
     }
 
     fn on_agent_write_response(

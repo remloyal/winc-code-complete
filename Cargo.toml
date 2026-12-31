@@ -1,6 +1,6 @@
 [package]
 name = "winc-complete"
-version = "0.0.18"
+version = "0.0.19"
 edition = "2021"
 rust-version = "1.82"
 description = "Winc code completion plugin: model-driven FIM inline ghost-text autocomplete for Winc"
