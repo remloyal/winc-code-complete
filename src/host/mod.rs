@@ -144,6 +144,8 @@ enum PendingRpcRequest {
     ChatExportKeep {
         display_path: String,
     },
+    /// `textDocument/documentSymbol` reply used to resolve `@symbol:` mentions.
+    ChatResolveSymbols,
     AgentWrite {
         call_id: String,
         abs_path: String,
@@ -1161,6 +1163,7 @@ impl Engine {
                 | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::ChatExportWrite { .. }
                 | PendingRpcRequest::ChatExportKeep { .. }
+                | PendingRpcRequest::ChatResolveSymbols
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
@@ -1233,6 +1236,7 @@ impl Engine {
             | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::ChatExportWrite { .. }
             | PendingRpcRequest::ChatExportKeep { .. }
+            | PendingRpcRequest::ChatResolveSymbols
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. }

@@ -21,6 +21,8 @@ struct HostClient {
     set_inputs: Vec<String>,
     settings_path: std::path::PathBuf,
     secret_value: Option<String>,
+    lsp_servers: Value,
+    lsp_symbol_result: Value,
 }
 
 impl HostClient {
@@ -56,6 +58,8 @@ impl HostClient {
             set_inputs: Vec::new(),
             settings_path,
             secret_value: None,
+            lsp_servers: json!([]),
+            lsp_symbol_result: Value::Null,
         }
     }
 
@@ -135,7 +139,10 @@ impl HostClient {
                         self.requests.push(msg.clone());
                         let result = match method {
                             "winc/getSecret" => json!({ "value": self.secret_value.clone() }),
-                            "winc/lspServers" => json!({ "servers": [] }),
+                            "winc/lspServers" => json!({ "servers": self.lsp_servers.clone() }),
+                            "winc/lspRequest" => {
+                                json!({ "result": self.lsp_symbol_result.clone() })
+                            }
                             "winc/applyEdit" => json!({ "applied": true }),
                             "winc/showInput" => json!("Renamed chat"),
                             "winc/getEditor" => json!({
@@ -1914,6 +1921,189 @@ async fn e2e_chat_compact_summary_and_export_files() {
             .is_some_and(|s| s.contains("first question")),
         "{exported}"
     );
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_chat_symbol_mention_resolves_via_lsp_document_symbols() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_lsp_symbol_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn foo() {\n    let x = 1;\n}\n\nfn bar() {}\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push(body);
+            let chunk = json!({ "choices": [{ "delta": { "content": "Symbol explained" } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("lspsym").await;
+    host.lsp_servers = json!([{ "name": "rust-analyzer", "encoding": "utf-16" }]);
+    host.lsp_symbol_result = json!([
+        {
+            "name": "foo",
+            "kind": 12,
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 1 } },
+            "selectionRange": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 6 } }
+        },
+        {
+            "name": "bar",
+            "kind": 12,
+            "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 4, "character": 11 } },
+            "selectionRange": { "start": { "line": 4, "character": 3 }, "end": { "line": 4, "character": 6 } }
+        }
+    ]);
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": source
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/selectionChanged",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "selections": [
+                { "start": { "line": 2, "column": 1 }, "end": { "line": 2, "column": 1 }, "reversed": false }
+            ],
+            "visibleLines": { "start": 1, "end": 10 }
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Explain @symbol:foo"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Symbol explained")
+    })
+    .await;
+
+    let lsp_request = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/lspRequest"))
+        .cloned()
+        .expect("documentSymbol LSP request");
+    assert_eq!(
+        lsp_request["params"]["method"], "textDocument/documentSymbol",
+        "{lsp_request}"
+    );
+    assert_eq!(lsp_request["params"]["document"], 5);
+    assert!(
+        lsp_request["params"]["params"]["textDocument"]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.ends_with("/src/main.rs")),
+        "{lsp_request}"
+    );
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one model call");
+        let user = bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            user.contains("<code label=\"src/main.rs:1-3\">"),
+            "LSP symbol label missing: {user}"
+        );
+        assert!(user.contains("fn foo() {"), "{user}");
+        assert!(user.contains("let x = 1;"), "{user}");
+        assert!(
+            !user.contains("<code label=\"symbol:foo\">"),
+            "grep fallback should not be used when LSP resolves: {user}"
+        );
+    }
 
     let _ = std::fs::remove_file(&host.settings_path);
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

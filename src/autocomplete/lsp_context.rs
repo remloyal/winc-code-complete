@@ -436,6 +436,116 @@ pub fn format_display_path(path: &Path, workspace_root: Option<&Path>) -> String
         .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+    pub name: String,
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+}
+
+fn lsp_symbol_range(value: &Value) -> Option<(u32, u32, u32, u32)> {
+    let range = value
+        .get("range")
+        .or_else(|| value.pointer("/location/range"))?;
+    let number = |point: &Value, key: &str| {
+        point
+            .get(key)
+            .and_then(Value::as_u64)
+            .map(|value| value as u32)
+    };
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some((
+        number(start, "line")?,
+        number(start, "character")?,
+        number(end, "line")?,
+        number(end, "character")?,
+    ))
+}
+
+/// Parses `DocumentSymbol[]` (including nested `children`) or `SymbolInformation[]` replies.
+pub fn parse_lsp_document_symbols(value: &Value) -> Vec<LspDocumentSymbol> {
+    fn walk(items: &[Value], out: &mut Vec<LspDocumentSymbol>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        for item in items {
+            let Some(name) = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if let Some((start_line, start_character, end_line, end_character)) =
+                lsp_symbol_range(item)
+            {
+                out.push(LspDocumentSymbol {
+                    name: name.to_owned(),
+                    start_line,
+                    start_character,
+                    end_line,
+                    end_character,
+                });
+            }
+            if let Some(children) = item.get("children").and_then(Value::as_array) {
+                walk(children, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(items) = value.as_array() {
+        walk(items, &mut out, 0);
+    }
+    out
+}
+
+/// Converts a 0-based LSP range to character offsets in the open document's rope.
+pub fn lsp_range_to_chars(
+    doc: &DocumentState,
+    start: (u32, u32),
+    end: (u32, u32),
+    encoding: LspEncoding,
+) -> Option<(usize, usize)> {
+    let start_char = lsp_position_to_char(doc, start.0, start.1, encoding)?;
+    let end_char = lsp_position_to_char(doc, end.0, end.1, encoding)?;
+    if end_char < start_char {
+        return None;
+    }
+    Some((start_char, end_char.min(doc.rope.len_chars())))
+}
+
+fn lsp_position_to_char(
+    doc: &DocumentState,
+    line: u32,
+    character: u32,
+    encoding: LspEncoding,
+) -> Option<usize> {
+    let line_idx = line as usize;
+    if line_idx >= doc.rope.len_lines() {
+        return None;
+    }
+    let line_start = doc.rope.line_to_char(line_idx);
+    let line_text = doc.rope.line(line_idx);
+    let mut chars = 0usize;
+    let mut units = 0u32;
+    for ch in line_text.chars() {
+        if units >= character || ch == '\n' || ch == '\r' {
+            break;
+        }
+        units += match encoding {
+            LspEncoding::Utf8 => ch.len_utf8() as u32,
+            LspEncoding::Utf16 => ch.len_utf16() as u32,
+            LspEncoding::Utf32 => 1,
+        };
+        chars += 1;
+    }
+    Some((line_start + chars).min(doc.rope.len_chars()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +686,73 @@ mod tests {
         assert_eq!(parsed[1].severity, "warning");
         assert_eq!(parsed[1].column, 3);
         assert!(parse_lsp_diagnostics(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn parses_document_symbols_and_extracts_ranges() {
+        let symbols = parse_lsp_document_symbols(&json!([
+            {
+                "name": "Impl",
+                "kind": 5,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 4, "character": 1 } },
+                "selectionRange": { "start": { "line": 0, "character": 5 }, "end": { "line": 0, "character": 9 } },
+                "children": [
+                    {
+                        "name": "method",
+                        "kind": 6,
+                        "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 3, "character": 5 } },
+                        "selectionRange": { "start": { "line": 1, "character": 8 }, "end": { "line": 1, "character": 14 } }
+                    }
+                ]
+            },
+            {
+                "name": "free_fn",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/a.rs",
+                    "range": { "start": { "line": 6, "character": 0 }, "end": { "line": 8, "character": 1 } }
+                }
+            }
+        ]));
+        let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, ["Impl", "method", "free_fn"]);
+        assert_eq!(
+            (
+                symbols[0].start_line,
+                symbols[0].end_line,
+                symbols[0].end_character
+            ),
+            (0, 4, 1)
+        );
+        assert_eq!(
+            (
+                symbols[2].start_line,
+                symbols[2].start_character,
+                symbols[2].end_line
+            ),
+            (6, 0, 8)
+        );
+
+        let doc = DocumentState {
+            id: 1,
+            revision: 1,
+            path: None,
+            name: "main.rs".to_owned(),
+            language: "rust".to_owned(),
+            read_only: false,
+            rope: Rope::from_str("fn foo() {\n    let x = \"😀\";\n}\n"),
+            desynced: false,
+        };
+        let (start, end) = lsp_range_to_chars(&doc, (0, 0), (2, 1), LspEncoding::Utf16).unwrap();
+        assert_eq!(
+            doc.rope.slice(start..end).to_string(),
+            "fn foo() {\n    let x = \"😀\";\n}"
+        );
+        // Emoji occupies two UTF-16 units: character 13..15 selects it.
+        let (start, end) = lsp_range_to_chars(&doc, (1, 13), (1, 15), LspEncoding::Utf16).unwrap();
+        assert_eq!(doc.rope.slice(start..end).to_string(), "😀");
+        let (start, end) = lsp_range_to_chars(&doc, (1, 13), (1, 17), LspEncoding::Utf8).unwrap();
+        assert_eq!(doc.rope.slice(start..end).to_string(), "😀");
+        assert!(lsp_range_to_chars(&doc, (9, 0), (9, 1), LspEncoding::Utf16).is_none());
     }
 }

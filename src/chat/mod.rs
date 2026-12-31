@@ -58,6 +58,15 @@ pub struct EditedFile {
     pub after: String,
 }
 
+/// Pending `@symbol:` mention resolution through the active editor's language server.
+#[derive(Debug)]
+pub struct PendingSymbolLookup {
+    pub input: String,
+    pub symbols: Vec<String>,
+    pub document: u64,
+    pub created: Instant,
+}
+
 /// Result of an in-page "Test connection" request.
 #[derive(Debug, Clone)]
 pub enum ConnectionTest {
@@ -107,6 +116,8 @@ pub struct ChatRuntime {
     pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
     pub export_pending: bool,
+    /// Pending LSP lookup for `@symbol:` mentions in the next user turn.
+    pub symbol_lookup: Option<PendingSymbolLookup>,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -153,6 +164,7 @@ impl Default for ChatRuntime {
             connection_test: None,
             connection_test_seq: 0,
             export_pending: false,
+            symbol_lookup: None,
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,

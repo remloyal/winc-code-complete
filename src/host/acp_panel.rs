@@ -36,6 +36,7 @@ impl Engine {
     pub fn chat_reset_acp(&mut self) {
         self.chat.acp_permission = None;
         self.chat.todo_items.clear();
+        self.chat.symbol_lookup = None;
         if let Some(rt) = self.chat.acp.take() {
             rt.conn.stop(rt.session_id);
         }

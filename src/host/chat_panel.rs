@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
 use crate::autocomplete::lsp_context::{
-    file_uri_from_path, parse_lsp_locations, to_lsp_position, LspEncoding,
+    file_uri_from_path, lsp_range_to_chars, parse_lsp_document_symbols, parse_lsp_locations,
+    to_lsp_position, LspEncoding,
 };
 use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
@@ -519,6 +520,7 @@ impl Engine {
                 }
                 self.render_chat_full();
             }
+            PendingRpcRequest::ChatResolveSymbols => self.on_symbol_lookup_response(msg),
             PendingRpcRequest::AcpWrite {
                 request_id,
                 conn,
@@ -1239,7 +1241,136 @@ impl Engine {
             return;
         }
 
-        self.resolve_mentions(&input);
+        if let Some(lookup) = &self.chat.symbol_lookup {
+            if lookup.created.elapsed() < Duration::from_secs(8) {
+                return;
+            }
+            self.chat.symbol_lookup = None;
+        }
+        let symbols: Vec<String> = mentions::parse_mentions(&input)
+            .into_iter()
+            .filter_map(|mention| match mention {
+                Mention::Symbol(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        if !symbols.is_empty() {
+            if let Some((document, revision, uri)) = self.active_lsp_document() {
+                let id = self.alloc_id();
+                self.chat.symbol_lookup = Some(crate::chat::PendingSymbolLookup {
+                    input: input.clone(),
+                    symbols: symbols.clone(),
+                    document,
+                    created: Instant::now(),
+                });
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::ChatResolveSymbols,
+                    },
+                );
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!("Resolving symbols: {}…", symbols.join(", ")),
+                    UiLocale::Zh => format!("正在解析符号：{}…", symbols.join(", ")),
+                });
+                self.render_chat_full();
+                self.rpc.lsp_request(
+                    id,
+                    document,
+                    revision,
+                    "textDocument/documentSymbol",
+                    json!({ "textDocument": { "uri": uri } }),
+                );
+                return;
+            }
+        }
+        self.begin_chat_turn(input, Vec::new());
+    }
+
+    fn active_lsp_document(&self) -> Option<(u64, u64, String)> {
+        let document = self.cursor.as_ref()?.document;
+        if !self.has_attached_lsp(document) {
+            return None;
+        }
+        let doc = self.docs.get(document)?;
+        let path = doc.path.as_deref()?;
+        Some((document, doc.revision, file_uri_from_path(path)))
+    }
+
+    fn on_symbol_lookup_response(&mut self, msg: &Value) {
+        let Some(lookup) = self.chat.symbol_lookup.take() else {
+            return;
+        };
+        let lsp_result = msg.get("result").and_then(|result| result.get("result"));
+        let mut resolved: Vec<(String, ContextItem)> = Vec::new();
+        if let (Some(result), Some(doc)) = (lsp_result, self.docs.get(lookup.document)) {
+            let encoding = self
+                .lsp
+                .get(&lookup.document)
+                .and_then(|value| *value)
+                .unwrap_or(LspEncoding::Utf16);
+            let symbols = parse_lsp_document_symbols(result);
+            let display = doc
+                .path
+                .as_deref()
+                .map(|path| {
+                    crate::autocomplete::lsp_context::format_display_path(
+                        path,
+                        self.workspace_root.as_deref(),
+                    )
+                })
+                .unwrap_or_else(|| doc.name.clone());
+            for wanted in &lookup.symbols {
+                let found = symbols
+                    .iter()
+                    .find(|symbol| symbol.name.eq_ignore_ascii_case(wanted))
+                    .or_else(|| {
+                        let lower = wanted.to_lowercase();
+                        symbols
+                            .iter()
+                            .find(|symbol| symbol.name.to_lowercase().contains(&lower))
+                    });
+                let Some(symbol) = found else {
+                    continue;
+                };
+                let Some((start, end)) = lsp_range_to_chars(
+                    doc,
+                    (symbol.start_line, symbol.start_character),
+                    (symbol.end_line, symbol.end_character),
+                    encoding,
+                ) else {
+                    continue;
+                };
+                if end <= start {
+                    continue;
+                }
+                let code = doc.rope.slice(start..end).to_string();
+                let label = if symbol.start_line == symbol.end_line {
+                    format!("{display}:{}", symbol.start_line + 1)
+                } else {
+                    format!(
+                        "{display}:{}-{}",
+                        symbol.start_line + 1,
+                        symbol.end_line + 1
+                    )
+                };
+                resolved.push((
+                    wanted.clone(),
+                    ContextItem {
+                        label,
+                        code: tools::truncate_output(&code, 12_000),
+                        target: None,
+                    },
+                ));
+            }
+        }
+        self.chat.session.notice = None;
+        self.begin_chat_turn(lookup.input, resolved);
+    }
+
+    fn begin_chat_turn(&mut self, input: String, resolved_symbols: Vec<(String, ContextItem)>) {
+        self.resolve_mentions(&input, &resolved_symbols);
         self.auto_attach_context();
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
@@ -1318,7 +1449,7 @@ impl Engine {
     }
 
     /// Resolves `@file:path`, `@symbol:name`, and `@path/to/file` mentions into chat context.
-    fn resolve_mentions(&mut self, input: &str) {
+    fn resolve_mentions(&mut self, input: &str, resolved_symbols: &[(String, ContextItem)]) {
         let mentions = mentions::parse_mentions(input);
         if mentions.is_empty() {
             return;
@@ -1361,21 +1492,28 @@ impl Engine {
                     }
                 }
                 Mention::Symbol(name) => {
-                    match tools::execute_read_tool(
-                        "grep_search",
-                        &json!({ "pattern": name, "case_sensitive": true }),
-                        &root,
-                        &self.docs,
-                        &self.sensitive,
-                    ) {
-                        Ok(matches) => ContextItem {
-                            label: format!("symbol:{name}"),
-                            code: matches,
-                            target: None,
-                        },
-                        Err(err) => {
-                            self.chat.session.notice = Some(format!("@symbol:{name}: {err}"));
-                            continue;
+                    if let Some((_, item)) = resolved_symbols
+                        .iter()
+                        .find(|(symbol, _)| symbol.eq_ignore_ascii_case(&name))
+                    {
+                        item.clone()
+                    } else {
+                        match tools::execute_read_tool(
+                            "grep_search",
+                            &json!({ "pattern": name, "case_sensitive": true }),
+                            &root,
+                            &self.docs,
+                            &self.sensitive,
+                        ) {
+                            Ok(matches) => ContextItem {
+                                label: format!("symbol:{name}"),
+                                code: matches,
+                                target: None,
+                            },
+                            Err(err) => {
+                                self.chat.session.notice = Some(format!("@symbol:{name}: {err}"));
+                                continue;
+                            }
                         }
                     }
                 }

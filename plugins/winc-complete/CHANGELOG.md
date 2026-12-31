@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.10
+
+### `@symbol:` mentions resolved through the language server
+- When the active editor has an attached LSP, `@symbol:name` mentions in Chat/Agent prompts now resolve via `textDocument/documentSymbol` instead of workspace grep: the plugin parses nested `DocumentSymbol[]` children and `SymbolInformation[]` replies (exact name match first, then case-insensitive substring), converts the LSP range to document characters respecting the attached UTF-8/UTF-16/UTF-32 encoding, and attaches the full symbol source as context (`path:start-end` or `path:line`).
+- Falls back to the previous workspace grep behavior when no LSP is attached, the symbol is missing from the reply, the range is invalid, or the lookup does not return within 8 seconds; pending lookups are cleared on new/clear/conversation or mode switch.
+- The send button shows a `Resolving symbols: …` notice while the lookup is in flight.
+- Tests: unit tests for nested/`SymbolInformation` parsing and UTF-16/UTF-8 range extraction (including emoji); new e2e verifying the `textDocument/documentSymbol` request, extracted `<code label="src/main.rs:1-3">` context without grep fallback.
+
 ## 0.0.9
 
 ### MCP tool support for the built-in Agent
