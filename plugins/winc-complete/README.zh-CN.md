@@ -4,13 +4,14 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.14）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、页面内设置、连接测试、Agent 网页抓取与任务清单、删除/移动文件工具、多模态图片输入、自定义网关 FIM 回退、对话压缩与历史导出、MCP 工具（stdio、Streamable HTTP、旧版 SSE；resources/prompts）、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围引用、每条回复的 Token/费用/缓存明细、上下文窗口提示、逐块撤销/重做，以及 ACP 终端能力。
+> 开发预览（`remloyal.winc-complete`，v0.0.15）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持 Anthropic Claude、自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、页面内设置、连接测试、Agent 网页抓取与任务清单、删除/移动/编辑器命令工具、多模态图片输入、自定义网关 FIM 回退、对话压缩与历史导出、MCP 工具（stdio、Streamable HTTP、旧版 SSE；resources/prompts/OAuth）、LSP 驱动的 `@symbol:` 解析、`@file:` 行范围与 `@codebase`/`@terminal`/`@clipboard` 上下文、每条回复的 Token/费用/缓存明细、上下文窗口提示、逐块撤销/重做、多候选补全循环、Next Edit、`/help` 命令面板、置顶/分支/导入历史、格式化提供者，以及 ACP 终端能力。
 
 ## 功能
 
 - 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。按 `Ctrl+Space` 还会把当前幽灵建议作为补全列表候选项（`winc/completion`）显示；自动触发返回空列表，避免与幽灵文本竞争。
 - 提供方：**DeepSeek** FIM（`api.deepseek.com/beta`，默认 `deepseek-flash`）、**Codestral**（`api.mistral.ai/v1/fim/completions`，默认 `codestral-latest`）、**Ollama** 本地（`/api/generate`，默认 `qwen2.5-coder:7b`）、**自定义** OpenAI 兼容 `/completions` 端点。
 - 自定义端点支持参考 Continue 的 FIM 模板：`qwen-coder`、`deepseek`、`codestral`、`starcoder`、`codellama`、`codegemma`、`granite4`、`seed-coder`、`hole-filler`（`auto` 按模型名自动匹配），并支持多文件上下文注入（Qwen `<|file_sep|>`、Codestral `+++++ path`、StarCoder `<file_sep>`）。
+- 语义检索与补全增强：配置 `embeddingModel`（及可选 `embeddingBaseUrl`）可把语义 Top 块追加到 FIM 上下文；`terminalContext` 追加最近已批准的终端输出。`candidates`（1–4）请求多个补全候选，用 `Alt+]` / `Alt+[` 循环切换；`Alt+N`（Next Edit）让对话模型针对光标处给出单个补丁，经 `winc/writeFile` 暂存并通过差异视图确认/撤销。`winc/completion` 启用 `transform: true`，过滤与当前幽灵建议 `insertText` 重复的 LSP 项。
 - 仅提供 chat 接口的自定义网关（无旧版 `/completions`，如 Magpie）：当 `{base}/completions` 返回 404/405/501 或 HTML 页面时，自动回退到 `{base}/chat/completions`，以“续写光标处代码”的提示词（文件路径、跨文件上下文、光标前后代码）请求并流式读取 `delta.content`（忽略推理内容）；Base URL 直接填 `/chat/completions` 也会走该路径。
 - **跨文件上下文**：最近编辑区间、打开标签、工作区内的 imports 解析（Python / Rust / JS-TS / 引号 include）、BM25 检索片段，以及来自 Winc 已挂载语言服务器的 **LSP 定义 / hover** 与光标附近的 **LSP 诊断**；组装为 KV cache 友好的固定头部（16 行分桶 / 45 秒 TTL）。三档上下文预算（`compact` / `balanced` / `large`）。
 - **Continue 风格模型配置**：`configFile` 指向带 `models` 与 `roles` 的 JSON 文件；`autocomplete` 角色可覆盖提供方、模型、Base URL、模板以及声明的密钥名（`deepseekApiKey` / `codestralApiKey` / `customApiKey`）。文件被监听并在变更时重载。
@@ -21,7 +22,7 @@
 ## 使用
 
 1. 在 Winc 中加载插件：**设置 → 插件 → Add Plugin → Load Development Plugin**，选择 `plugins/winc-complete`（需先让 `.winc-bin/` 里有构建好的二进制）。
-2. 批准权限（`file`、`edit`、运行 `.winc-bin/winc-complete` 的 `process`）。
+2. 批准权限（`file`、`edit`、运行 `.winc-bin/winc-complete` 的 `process`，以及编辑器命令/终端功能所需的 `commands` 与 `terminals`）。从旧版本升级会改变激活签名，Winc 会要求重新批准插件。
 3. 在 **设置 → 插件 → Winc Complete** 选择服务提供方并填写 API Key（DeepSeek / Codestral），或选择 **Ollama（本地）**。
 
 ## 对话面板（P2）
@@ -33,9 +34,9 @@
 - **长对话压缩**：`/compact`（或当会话超过 40 条消息或 8 万字符时自动触发，保留最近 4 轮用户消息）会把较早消息替换为“较早用户请求 + 使用过的工具”的本地摘要。摘要显示为 **历史摘要** 卡片、随历史持久化，并在后续 Chat/Agent 请求中作为 system 消息注入。
 - **导出**：顶部导出图标可把当前对话保存为 Markdown（`winc-complete-chat-<slug>-<timestamp>.md`），在历史视图则导出全部会话 Markdown；历史视图还提供 **导出全部（Markdown）** 与 **导出 JSON**（`winc-complete-history-<timestamp>.json`）。文件通过 Winc 的 `winc/writeFile` + `winc/keepChanges` 写入工作区根目录。
 - **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。`autoContext` 开启（默认）时，未手动附加上下文直接发送消息会自动附带当前选区（或当前文件）；敏感文件与 `.winc-completeignore` 命中的文件会跳过。
-- **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文；加上 1 起始的行范围 `@file:路径:10-20` 或单行 `@file:路径:7` 可只引用对应行（超出文件末尾会自动截断，非法范围会显示提示）。`@symbol:名称` 在活动文件挂载了语言服务器时会通过 `textDocument/documentSymbol` 提取完整符号源码（含嵌套成员）作为上下文，未挂载 LSP 或未找到时回退到工作区 grep 匹配行。点击输入框工具栏的图片按钮（经 `winc/chooseFile`）或写 `@image:路径` 可附加 png/jpg/gif/webp 图片（≤5 MB、每条消息最多 4 张），以 OpenAI `image_url` 或 Anthropic base64 image block 发送给支持视觉的模型。
+- **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文；加上 1 起始的行范围 `@file:路径:10-20` 或单行 `@file:路径:7` 可只引用对应行（超出文件末尾会自动截断，非法范围会显示提示）。`@symbol:名称` 在活动文件挂载了语言服务器时会通过 `textDocument/documentSymbol` 提取完整符号源码（含嵌套成员）作为上下文，未挂载 LSP 或未找到时回退到工作区 grep 匹配行。点击输入框工具栏的图片按钮（经 `winc/chooseFile`）或写 `@image:路径` 可附加 png/jpg/gif/webp 图片（≤5 MB、每条消息最多 4 张），以 OpenAI `image_url` 或 Anthropic base64 image block 发送给支持视觉的模型。`@codebase` 对缓存的工作区嵌入索引做语义检索（配置 `embeddingModel`，可选 `embeddingBaseUrl`），`@terminal` 附加最近命令输出或通过输入框终端按钮打开的 Winc 终端实时输出，`@clipboard` 读取系统剪贴板（最多 2 万字符）。
 - 每条用户消息有 **编辑** 按钮（把文本载回输入框，并从该消息起截断历史以便重发）；每条普通助手回复有 **重试** 按钮，可从该回复重新生成。
-- **历史** 视图支持搜索（按标题或消息内容实时过滤）、**重命名**（经 Winc 输入框）和两步 **删除**（删除 → 确认删除）。每条助手回复下方会显示该次请求的 Token 明细（`Token：输入 N / 输出 M · 缓存命中 H / 未命中 X`），随历史持久化并包含在 Markdown/JSON 导出中；输入区底部仍显示累计 Token（`Token：输入 N / 输出 M`）。
+- **历史** 视图支持搜索（按标题或消息内容实时过滤）、**重命名**（经 Winc 输入框）、两步 **删除**（删除 → 确认删除）、会话/消息 **置顶**（置顶会话排在前面，置顶消息显示在 **置顶消息** 卡片中）以及 **导入 JSON**（经 `winc/chooseFile`）。任意非工具消息可通过 **分支** 从该处创建新对话。每条助手回复下方会显示该次请求的 Token 明细（`Token：输入 N / 输出 M · 缓存命中 H / 未命中 X`）及估算费用（可通过 `<工作区>/.winc-complete/pricing.json` 覆盖价格），随历史持久化并包含在 Markdown/JSON 导出中；输入区底部显示累计 Token/费用与上下文窗口提示（`上下文：12.3k / 128k tokens（10%）`）。输入 `/` 打开命令面板，`/help` 显示命令与引用语法卡片。
 - 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
 - 普通助手回复之后会出现 **重新生成** 按钮：移除这条回复，并用相同历史（附加的上下文若仍在则一并复用）重新请求模型；Chat 与 Agent 模式均可用。
 - **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`、`.winc-complete/rules.md` 以及 `.winc-complete/rules/*.md`。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。规则文件可用 frontmatter `globs` 限定仅对匹配的当前文件生效（见下文）。
@@ -85,6 +86,8 @@ globs: ["src/**/*.rs", "tests/**"]
 | `update_todo` | 自动 | 替换面板顶部 Todo 卡片中的任务清单（`pending` / `in_progress` / `completed`） |
 | `delete_file` | **需批准** | 删除工作区内的单个文件（直接删除，未纳入暂存差异卡片） |
 | `move_file` | **需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`） |
+| `run_editor_command` | **需批准** | 经 `winc/runCommand` 运行允许的 Winc 编辑器命令 |
+| `send_editor_keys` | **需批准** | 经 `winc/sendKeys` 发送 Vim 按键序列（需开启 Winc Vim 模式） |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（本对话内自动允许该工具，新建/清空/切换对话或切换模式后重置）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
@@ -92,7 +95,7 @@ globs: ["src/**/*.rs", "tests/**"]
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 当 Agent 使用 `update_todo`（或 ACP Agent 发送 `plan` 更新）时，面板顶部会显示 **待办** 卡片：进度（`1/3`）、`✓` / `◐` / `○` 状态标记以及 **清除** 按钮；新建/清空/切换对话或模式时重置。
 - `fetch_url` 会弹出审批卡片并显示 `GET <url>`；批准后抓取页面/API 文本返回给模型（不要在 URL 中放密钥）。HTML 脚本与样式会被剔除，输出会截断。
-- **MCP 工具**：可在工作区根目录的 `.winc-complete/mcp.json`（或 `.mcp.json`）配置 stdio 服务器（`command`/`args`/`env`）或 Streamable HTTP 服务器（`url`/`serverUrl`，可选 `headers` 与 `type: "http"`）：
+- **MCP 工具**：可在工作区根目录的 `.winc-complete/mcp.json`（或 `.mcp.json`）配置 stdio 服务器（`command`/`args`/`env`）、Streamable HTTP 服务器（`url`/`serverUrl`，可选 `headers` 与 `type: "http"`）或旧版 HTTP+SSE 服务器（`type: "sse"`）：
 
 ```json
 {
@@ -105,13 +108,18 @@ globs: ["src/**/*.rs", "tests/**"]
     "remote": {
       "type": "http",
       "url": "https://example.com/mcp",
-      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+      "headers": { "Authorization": "Bearer <token>" }
+    },
+    "oauth-remote": {
+      "type": "http",
+      "url": "https://example.org/mcp",
+      "auth": "oauth"
     }
   }
 }
 ```
 
-  工作区加载时插件会连接各服务器，执行 `initialize` 与 `tools/list`，并把工具以 `mcp__<server>__<tool>` 的名称和输入 schema 暴露给内置 Agent。每次 MCP 工具调用都需要审批（卡片显示 `mcp <server>/<tool>` 与参数），调用超时 30 秒，结果返回给模型。HTTP 服务器使用 Streamable HTTP 传输（JSON-RPC POST、`application/json` 或 `text/event-stream` 响应、`Mcp-Session-Id` 与 `MCP-Protocol-Version` 请求头）；不支持旧版仅 HTTP+SSE（GET 流握手）的端点。切换工作区或退出 Winc 时会停止连接。
+  工作区加载时插件会连接各服务器，执行 `initialize` 与 `tools/list`，并把工具以 `mcp__<server>__<tool>` 的名称和输入 schema 暴露给内置 Agent。声明了 resources/prompts 能力的服务器还会额外暴露合成工具 `mcp__<server>__list_resources` / `read_resource` / `list_prompts` / `get_prompt`。每次 MCP 工具调用都需要审批（卡片显示 `mcp <server>/<tool>` 与参数），调用超时 30 秒，结果返回给模型。HTTP 服务器使用 Streamable HTTP（JSON-RPC POST、`application/json` 或 `text/event-stream` 响应、`Mcp-Session-Id` 与 `MCP-Protocol-Version` 请求头）；`type: "sse"` 使用旧版 HTTP+SSE 握手（GET 流 `endpoint` 事件 + POST 端点）。服务器主动发起的 `ping`/`roots/list` 请求会收到应答，`tools/list_changed`/`resources/list_changed` 通知会触发重连与工具刷新，连接断开导致的调用错误会自动重连。`auth: "oauth"`（或 `oauth: true` / `oauth` 对象，支持 `clientId`、`clientSecret`、`authorizationUrl`、`tokenUrl`、`registrationUrl`、`scopes`、`redirectPort`）启用 OAuth 2.1 发现、动态客户端注册、PKCE S256、本地回调与 token 刷新；token 缓存在 `%APPDATA%/winc-complete/mcp-tokens.json`（可用 `WINC_COMPLETE_MCP_TOKENS` 覆盖）。切换工作区或退出 Winc 时会停止连接。
 - 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
 - 为允许已批准的 `run_command` 通过 `winc/run` 执行，插件新增了广泛的 `process` 权限；命令只有在您批准后才会执行。
 
@@ -123,7 +131,15 @@ globs: ["src/**/*.rs", "tests/**"]
 - Agent 进程在首次 Agent 提问时启动，同一会话跨轮复用；在新建/清空、切换对话或模式、设置变更、工作区切换、Agent 退出或点击停止（发送 `session/cancel`）时重置。
 - 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、工具调用（`tool_call`、`tool_call_update`）、计划与可用命令。
 - `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
-- `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。终端及其他客户端方法不支持，返回 `method not found`。
+- `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。客户端终端能力已支持（`terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill`、`terminal/release`，通过 `terminal: true` 声明），cwd 限制在工作区内、带输出字节上限并在重置/停止时清理；其他客户端方法返回 `method not found`。`$/cancel_request` 会关闭待处理权限卡片并回复 `cancelled`。
+
+## Winc 编辑器集成
+
+- **可点击路径**：工具结果中的 `path:line[:column]` 会生成 **Open** 按钮，经 `winc/openFile` 跳转到对应文件与位置。
+- **页面定位与选择器**：`winc/reveal` 将对话页滚动到审批卡片与 `/help` 面板；设置页 **选择** 按钮经 `winc/showPick` 选择对话模型；`winc/chooseFile` 用于附加图片与导入历史。
+- **诊断 / 装饰 / 行标记**：为 FIM 上下文抓取的 LSP 诊断同时通过 `winc/setDiagnostics` 发布；幽灵建议激活时用 `winc/setDecorations` 在当前行显示 `AI` 装饰；Agent 暂存修改通过 `winc/setLineMarks` 发送新增/修改/删除行标记（保留/撤销/拒绝时清除）。
+- **终端集成**：输入框终端按钮经 `winc/openTerminal` 打开 Winc 终端；用 `winc/listTerminals` + `winc/terminalOutput` 轮询输出到 `@terminal` 上下文，`winc/terminalExited` 停止轮询。
+- **编辑器命令与格式化**：Agent 工具 `run_editor_command` 与 `send_editor_keys` 调用 `winc/runCommand` / `winc/sendKeys`；`main.formatting` 将插件注册为全语言格式化提供者并处理 `winc/format`（rustfmt、ruff/black、prettier、gofmt、clang-format 或 `WINC_COMPLETE_FORMATTER` 覆盖），返回整文档 `edits`。
 - ACP 模式下插件自己的聊天历史仅用于展示（会话上下文由 Agent 维护），切换对话会重置 ACP 会话。
 
 ## 快捷键与状态栏

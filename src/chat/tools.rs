@@ -247,6 +247,34 @@ pub fn tool_schemas() -> Value {
                     "required": ["path", "to"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_editor_command",
+                "description": "Run an allowed Winc editor command by id (workbench/editor commands such as workbench.action.files.save, workbench.action.quickOpen, editor.action.formatDocument). Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Winc command id." }
+                    },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "send_editor_keys",
+                "description": "Send a Vim-style key sequence to the active text editor (requires Winc Vim mode). Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "keys": { "type": "string", "description": "Vim key notation, e.g. <Esc>:w<CR>." }
+                    },
+                    "required": ["keys"]
+                }
+            }
         }
     ])
 }
@@ -261,6 +289,8 @@ pub fn needs_approval(name: &str) -> bool {
             | "fetch_url"
             | "delete_file"
             | "move_file"
+            | "run_editor_command"
+            | "send_editor_keys"
     )
 }
 
@@ -282,6 +312,8 @@ pub fn is_known_tool(name: &str) -> bool {
             | "update_todo"
             | "delete_file"
             | "move_file"
+            | "run_editor_command"
+            | "send_editor_keys"
     )
 }
 
@@ -298,6 +330,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
          - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
          - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
+         - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
          - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\
@@ -344,6 +377,11 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
             clip_preview(&str_arg(args, "path"), 120),
             clip_preview(&str_arg(args, "to"), 120)
         ),
+        "run_editor_command" => format!(
+            "editor command {}",
+            clip_preview(&str_arg(args, "command"), 120)
+        ),
+        "send_editor_keys" => format!("keys {:?}", clip_preview(&str_arg(args, "keys"), 80)),
         other => other.to_owned(),
     }
 }
@@ -399,6 +437,11 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             } else {
                 "Destination must not exist."
             }
+        ),
+        "run_editor_command" => format!("Run Winc command: {}", str_arg(args, "command")),
+        "send_editor_keys" => format!(
+            "Send keys to the active editor (requires Vim mode): {}",
+            str_arg(args, "keys")
         ),
         _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
     }
@@ -1174,6 +1217,8 @@ mod tests {
         assert!(names.contains(&"update_todo"));
         assert!(names.contains(&"delete_file"));
         assert!(names.contains(&"move_file"));
+        assert!(names.contains(&"run_editor_command"));
+        assert!(names.contains(&"send_editor_keys"));
         assert!(!needs_approval("read_file"));
         assert!(needs_approval("edit_file"));
         assert!(needs_approval("create_file"));
@@ -1181,11 +1226,15 @@ mod tests {
         assert!(needs_approval("fetch_url"));
         assert!(needs_approval("delete_file"));
         assert!(needs_approval("move_file"));
+        assert!(needs_approval("run_editor_command"));
+        assert!(needs_approval("send_editor_keys"));
         assert!(!needs_approval("update_todo"));
         assert!(is_known_tool("fetch_url"));
         assert!(is_known_tool("update_todo"));
         assert!(is_known_tool("delete_file"));
         assert!(is_known_tool("move_file"));
+        assert!(is_known_tool("run_editor_command"));
+        assert!(is_known_tool("send_editor_keys"));
         assert_eq!(
             summarize_args("move_file", &json!({ "path": "a.rs", "to": "b.rs" })),
             "move a.rs -> b.rs"

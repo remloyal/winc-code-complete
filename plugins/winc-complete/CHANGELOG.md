@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.0.15
+
+### Chat, MCP, FIM and Winc protocol completion pass
+- **Chat slash palette & `/help`**: typing `/` updates an inline command palette (built-in + workspace custom commands with descriptions); `/help` shows a help card with commands and mention syntax (`@file`, `@symbol`, `@image`, `@codebase`, `@terminal`, `@clipboard`), clicking a command inserts it into the composer.
+- **Pins, branches and history import**: conversations and individual messages can be pinned/unpinned; pinned conversations sort first in history, pinned messages appear in a **Pinned messages** card; any non-tool message can start a **Branch** conversation from that point; history view can import exported JSON via `winc/chooseFile` (`Import JSON`, supports `{"conversations":[...]}` or an array); history JSON writes now use a cross-process lock file plus temp-file rename.
+- **`@codebase` embeddings & semantic FIM**: new `embeddingModel` / `embeddingBaseUrl` settings build a cached workspace embedding index (OpenAI-compatible `/embeddings` or Ollama `/api/embed`, incremental by file stamp, privacy-filtered, max 2000 chunks); `@codebase` embeds the query and injects top-5 matching chunks as context, and FIM requests append top-4 semantic matches to the completion context when the index is ready.
+- **Terminal & clipboard context**: `@terminal` attaches recent approved `run_command` output or live output from a Winc terminal opened from the composer (new terminal button via `winc/openTerminal` + `winc/listTerminals`/`winc/terminalOutput` polling, terminated by `winc/terminalExited`); `terminalContext` also appends recent terminal output to FIM context. `@clipboard` reads the OS clipboard (max 20k chars) on explicit mention.
+- **Multi-candidate completions**: `candidates` setting (1–4) requests `n` candidates for OpenAI-compatible completions/chat gateways (dropping `n` automatically if a gateway rejects HTTP 400); `Alt+]` / `Alt+[` (actions `next-candidate` / `prev-candidate`) cycle between cleaned candidates while the ghost suggestion is active.
+- **Next Edit**: `Alt+N` (action `next-edit`) asks the chat model for a single `*** Begin Patch` next edit based on the active file, cursor and recent terminal output; the patch is applied to the document text, staged through `winc/writeFile`, and shown in `winc/showDiff` with the normal hunk review card (keep/undo). Stale results are discarded when the document changed.
+- **Winc protocol coverage**:
+  - `winc/openFile`: tool results containing `path:line[:column]` references gain clickable **Open** buttons (new `path_links` parser) that jump to the file/position.
+  - `winc/reveal`: scrolls the chat page to the approval card (`approval_card`) and the `/help` palette (`slash_panel`).
+  - `winc/showPick`: settings view **Pick** button lists common chat models and applies the selected `chatModel`; `winc/chooseFile` powers image attach and history import.
+  - `winc/setDiagnostics`: LSP diagnostics fetched for FIM context are also published to Winc diagnostics (and cleared on document close).
+  - `winc/setDecorations` / `winc/setLineMarks`: active ghost suggestions mark the cursor line (`AI` decoration, cleared when ghost is cleared); staged Agent edits send line marks for added/modified/deleted hunks (cleared on keep/undo/reject and refreshed on hunk undo/redo).
+  - `winc/openTerminal` / `winc/listTerminals` / `winc/terminalOutput` / `winc/terminalExited`: composer terminal button and polling as above.
+  - `winc/runCommand` / `winc/sendKeys`: new approval-gated Agent tools `run_editor_command` and `send_editor_keys`.
+  - `main.formatting` + `winc/format`: new formatting provider (`src/host/format.rs`) runs language-appropriate external formatters (rustfmt, ruff/black, prettier, gofmt, clang-format, or `WINC_COMPLETE_FORMATTER` override) and returns a whole-document replacement edit (empty edits when no formatter is available or text is unchanged).
+  - `winc/completion` `transform: true`: manifest enables completion transform mode; plugin returns `keep` indices filtering out LSP items whose `insertText` duplicates the active ghost suggestion, while automatic triggers keep all LSP items untouched.
+  - Manifest now declares `commands` and `terminals` permissions plus `main.formatting`; **Winc will ask to re-approve the plugin permissions/activation signature after upgrading**.
+- **MCP enhancements**: legacy HTTP+SSE (`type: "sse"`) transport in addition to Streamable HTTP; synthetic `list_resources` / `read_resource` / `list_prompts` / `get_prompt` tools for servers advertising resources/prompts; server-initiated `ping`/`roots/list`/method-not-found replies across stdio/HTTP/SSE; tools/resources `list_changed` polling with reconnect/refresh; OAuth 2.1 for remote MCP servers (`auth: "oauth"` / `oauth: true` / `oauth: {clientId, clientSecret, authorizationUrl, tokenUrl, registrationUrl, scopes, redirectPort}`) with metadata discovery, dynamic client registration, PKCE S256, localhost callback, token exchange/refresh, in-memory + `%APPDATA%/winc-complete/mcp-tokens.json` cache (override `WINC_COMPLETE_MCP_TOKENS`), and 401 retry.
+- **Tests**: 134 unit + 2 ACP + 13 Agent + 15 Chat + 4 protocol e2e passing; new tests cover OAuth/PKCE/token persistence, legacy SSE/resources/prompts, embedding index/search, slash help, pins/branch/import/locked saves, image/Anthropic/parallel/Ollama/editor tools, multi-candidate cycling/transform completion, `@codebase` + Winc terminal polling, next-edit staging, model picker and `winc/format`.
+
 ## 0.0.14
 
 ### Agent protocols, multimodal input, MCP transports and cost hints

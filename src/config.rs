@@ -226,6 +226,14 @@ pub struct PluginConfig {
     pub acp_agent: String,
     /// Custom ACP agent command line when `acp_agent` is `custom`.
     pub acp_command: String,
+    /// Optional embedding model for `@codebase` / semantic FIM retrieval (empty = disabled).
+    pub embedding_model: String,
+    /// Optional embedding endpoint base URL override (defaults to the active provider base).
+    pub embedding_base_url: String,
+    /// Include recent approved terminal output in FIM context.
+    pub terminal_context: bool,
+    /// Number of inline completion candidates to request when supported (1-4).
+    pub candidate_count: usize,
 }
 
 impl Default for PluginConfig {
@@ -247,6 +255,10 @@ impl Default for PluginConfig {
             agent_backend: AgentBackend::Builtin,
             acp_agent: "claude".to_owned(),
             acp_command: String::new(),
+            embedding_model: String::new(),
+            embedding_base_url: String::new(),
+            terminal_context: true,
+            candidate_count: 1,
         }
     }
 }
@@ -316,6 +328,18 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("acpCommand").and_then(Value::as_str) {
             cfg.acp_command = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("embeddingModel").and_then(Value::as_str) {
+            cfg.embedding_model = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("embeddingBaseUrl").and_then(Value::as_str) {
+            cfg.embedding_base_url = v.trim().trim_end_matches('/').to_owned();
+        }
+        if let Some(v) = obj.get("terminalContext").and_then(Value::as_bool) {
+            cfg.terminal_context = v;
+        }
+        if let Some(v) = obj.get("candidates").and_then(Value::as_u64) {
+            cfg.candidate_count = (v as usize).clamp(1, 4);
         }
 
         cfg

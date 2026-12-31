@@ -6,7 +6,7 @@
   "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.0.14",
+  "version": "0.0.15",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -14,6 +14,8 @@
     "file",
     "edit",
     "process",
+    "commands",
+    "terminals",
     {
       "kind": "process",
       "command": "${plugin:dir}/.winc-bin/winc-complete"
@@ -30,6 +32,10 @@
     },
     "documents": ["*"],
     "completion": {
+      "languages": ["*"],
+      "transform": true
+    },
+    "formatting": {
       "languages": ["*"]
     }
   },
@@ -268,6 +274,39 @@
             "agentBackend": ["acp"]
           }
         }
+      },
+      {
+        "key": "embeddingModel",
+        "title": "%setting.embeddingModel.title%",
+        "description": "%setting.embeddingModel.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "text-embedding-3-small / nomic-embed-text"
+      },
+      {
+        "key": "embeddingBaseUrl",
+        "title": "%setting.embeddingBaseUrl.title%",
+        "description": "%setting.embeddingBaseUrl.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://api.example.com/v1"
+      },
+      {
+        "key": "terminalContext",
+        "title": "%setting.terminalContext.title%",
+        "description": "%setting.terminalContext.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "candidates",
+        "title": "%setting.candidates.title%",
+        "description": "%setting.candidates.description%",
+        "type": "number",
+        "default": 1,
+        "min": 1,
+        "max": 4,
+        "integer": true
       }
     ],
     "keybindings": [
@@ -278,6 +317,18 @@
       {
         "key": "alt+shift+i",
         "command": "main:remloyal.winc-complete.toggle"
+      },
+      {
+        "key": "alt+]",
+        "command": "main:remloyal.winc-complete.next-candidate"
+      },
+      {
+        "key": "alt+[",
+        "command": "main:remloyal.winc-complete.prev-candidate"
+      },
+      {
+        "key": "alt+n",
+        "command": "main:remloyal.winc-complete.next-edit"
       },
       {
         "key": "ctrl+alt+c",

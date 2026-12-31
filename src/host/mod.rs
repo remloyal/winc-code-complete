@@ -7,7 +7,9 @@ mod acp_panel;
 pub mod chat_panel;
 pub mod documents;
 pub mod editor;
+pub mod format;
 pub mod ghost;
+pub mod path_links;
 pub mod status;
 
 use std::collections::HashMap;
@@ -135,6 +137,23 @@ enum PendingRpcRequest {
     ChatRename {
         id: u64,
     },
+    ChatPickModel {
+        models: Vec<String>,
+    },
+    EditorCommand {
+        call_id: String,
+        command: String,
+    },
+    EditorKeys {
+        call_id: String,
+        keys: String,
+    },
+    NextEditGetSecret {
+        cfg: crate::chat::llm::ChatModelConfig,
+        document: u64,
+        revision: u64,
+        before: String,
+    },
     /// `winc/chooseFile` reply for attach-image / import-history pickers.
     ChatChooseFile {
         purpose: ChatChooseFilePurpose,
@@ -160,6 +179,7 @@ enum PendingRpcRequest {
     },
     AgentRun {
         call_id: String,
+        command: String,
     },
     AgentReview {
         keep: bool,
@@ -182,6 +202,12 @@ enum PendingRpcRequest {
         kind: AgentLspKind,
     },
     AgentDiff,
+    /// `winc/openTerminal` reply storing the plugin-owned terminal id.
+    TerminalOpen,
+    /// `winc/listTerminals` reply used before polling `winc/terminalOutput`.
+    TerminalList,
+    /// `winc/terminalOutput` reply updating the terminal context buffer.
+    TerminalOutput,
     /// `fs/write_text_file` request from an ACP agent; reply after `winc/writeFile`.
     AcpWrite {
         request_id: Value,
@@ -200,7 +226,6 @@ pub(super) enum AgentLspKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum ChatChooseFilePurpose {
     Image,
     ImportHistory,
@@ -276,6 +301,13 @@ pub struct Engine {
 
     chat: crate::chat::ChatRuntime,
     chat_client: Option<crate::chat::llm::ChatClient>,
+    terminal_history: crate::chat::context_extras::TerminalHistory,
+    embeddings_index: Option<std::sync::Arc<crate::autocomplete::embeddings::EmbeddingIndex>>,
+    embeddings_generation: u64,
+    ghost_candidates: Vec<String>,
+    ghost_candidate_index: usize,
+    terminal_poll_at: Option<Instant>,
+    mcp_poll_at: Option<Instant>,
 
     exit: bool,
 }
@@ -322,6 +354,13 @@ impl Engine {
             next_rpc_id: 0,
             chat: crate::chat::ChatRuntime::default(),
             chat_client: crate::chat::llm::ChatClient::new().ok(),
+            terminal_history: crate::chat::context_extras::TerminalHistory::default(),
+            embeddings_index: None,
+            embeddings_generation: 0,
+            ghost_candidates: Vec::new(),
+            ghost_candidate_index: 0,
+            terminal_poll_at: None,
+            mcp_poll_at: None,
             exit: false,
         }
     }
@@ -357,7 +396,36 @@ impl Engine {
         if let Some(t) = self.chat_next_wake_deadline() {
             consider(t);
         }
+        if let Some(t) = self.terminal_poll_at {
+            consider(t);
+        }
+        if let Some(t) = self.mcp_poll_at {
+            consider(t);
+        }
         next
+    }
+
+    fn poll_winc_terminal(&mut self) {
+        if self.chat.winc_terminal_id.is_none() {
+            return;
+        }
+        if self.pending.values().any(|entry| {
+            matches!(
+                entry.request,
+                PendingRpcRequest::TerminalList | PendingRpcRequest::TerminalOutput
+            )
+        }) {
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::TerminalList,
+            },
+        );
+        self.rpc.request(id, "winc/listTerminals", json!({}));
     }
 
     pub fn on_timer_tick(&mut self) {
@@ -397,6 +465,20 @@ impl Engine {
 
         self.evict_stale_pending_rpc();
         self.chat_on_timer_tick();
+        if self
+            .terminal_poll_at
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.terminal_poll_at = None;
+            self.poll_winc_terminal();
+        }
+        if self
+            .mcp_poll_at
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.mcp_poll_at = None;
+            self.poll_mcp_changes();
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -411,6 +493,24 @@ impl Engine {
                 if let Some(id) = msg.get("id").cloned().filter(|id| !id.is_null()) {
                     let reply = completion_reply(&params, self.active_ghost.as_ref());
                     self.rpc.respond(id, reply);
+                    return;
+                }
+            }
+            if method == "winc/format" {
+                if let Some(id) = msg.get("id").cloned().filter(|id| !id.is_null()) {
+                    let document_id = params.get("document").and_then(Value::as_u64);
+                    let text = document_id
+                        .and_then(|id| self.docs.get(id))
+                        .map(|doc| doc.rope.to_string())
+                        .unwrap_or_default();
+                    let workspace = self
+                        .workspace_root
+                        .clone()
+                        .unwrap_or_else(std::env::temp_dir);
+                    match format::format_reply(&params, &text, &workspace) {
+                        Ok(reply) => self.rpc.respond(id, reply),
+                        Err(err) => self.rpc.respond_error(id, -32603, &err),
+                    }
                     return;
                 }
             }
@@ -442,6 +542,35 @@ impl Engine {
             } => self.chat_mcp_ready(generation, connections, tools),
             WorkerEvent::McpCall { call_id, result } => {
                 self.chat_mcp_call_event(call_id, result);
+            }
+            WorkerEvent::EmbeddingsReady { generation, result } => {
+                if generation == self.embeddings_generation {
+                    match result {
+                        Ok(index) => {
+                            log_debug!(
+                                "embeddings ready: {} chunks for model {}",
+                                index.chunks.len(),
+                                index.model
+                            );
+                            self.embeddings_index = Some(std::sync::Arc::new(index));
+                        }
+                        Err(err) => {
+                            log_warn!("embeddings index failed: {}", err);
+                            self.embeddings_index = None;
+                        }
+                    }
+                }
+            }
+            WorkerEvent::CodebaseReady { input, result } => {
+                self.chat_codebase_event(input, result);
+            }
+            WorkerEvent::NextEdit {
+                document,
+                revision,
+                before,
+                result,
+            } => {
+                self.chat_next_edit_event(document, revision, before, result);
             }
             WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
@@ -477,6 +606,7 @@ impl Engine {
                 suffix,
                 single_line,
                 cache_key,
+                candidates,
                 result,
             } => {
                 if self.in_flight.map(|f| f.seq) != Some(seq) {
@@ -504,22 +634,43 @@ impl Engine {
                         }
                         self.last_error = None;
                         self.update_status();
-                        if let Some(cleaned) = clean_final_completion(
+                        let cleaned = clean_final_completion(
                             &resp.text,
                             &suffix,
                             single_line,
                             self.capabilities.max_ghost_bytes,
                             self.capabilities.max_ghost_lines,
-                        ) {
+                        );
+                        let mut cleaned_candidates: Vec<String> = Vec::new();
+                        if let Some(primary) = &cleaned {
+                            cleaned_candidates.push(primary.clone());
+                            for candidate in &candidates {
+                                if let Some(cleaned_candidate) = clean_final_completion(
+                                    candidate,
+                                    &suffix,
+                                    single_line,
+                                    self.capabilities.max_ghost_bytes,
+                                    self.capabilities.max_ghost_lines,
+                                ) {
+                                    if !cleaned_candidates.contains(&cleaned_candidate) {
+                                        cleaned_candidates.push(cleaned_candidate);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(cleaned) = cleaned {
                             log_debug!(
-                                "done #{}: ghost {} bytes ({} lines) in {}ms",
+                                "done #{}: ghost {} bytes ({} lines, {} candidates) in {}ms",
                                 seq,
                                 cleaned.len(),
                                 cleaned.split('\n').count(),
+                                cleaned_candidates.len(),
                                 resp.total_ms,
                             );
                             self.cache.insert(cache_key, cleaned.clone());
                             if self.is_cursor_still_at(document, revision, position) {
+                                self.ghost_candidates = cleaned_candidates;
+                                self.ghost_candidate_index = 0;
                                 self.publish_ghost(document, revision, position, cleaned);
                             }
                         } else {
@@ -603,6 +754,14 @@ impl Engine {
             "winc/ghostTextDismissed" => self.on_ghost_dismissed(params),
             "winc/action" => self.on_action(params),
             "winc/statusClicked" => self.on_status_clicked(params),
+            "winc/terminalExited" => {
+                if let Some(id) = params.get("id").and_then(Value::as_u64) {
+                    if self.chat.winc_terminal_id == Some(id) {
+                        self.chat.winc_terminal_id = None;
+                        self.terminal_poll_at = None;
+                    }
+                }
+            }
             "winc/exit" => {
                 self.exit = true;
                 self.cancel_in_flight();
@@ -672,6 +831,7 @@ impl Engine {
         self.watch_config_file();
         self.request_api_key(false, None);
         self.refresh_mcp();
+        self.refresh_embeddings_index();
         self.update_status();
 
         if !self.capabilities.ghost_supported {
@@ -738,6 +898,7 @@ impl Engine {
         self.update_status();
         self.chat_reset_acp();
         self.chat_on_settings_changed();
+        self.refresh_embeddings_index();
     }
 
     fn on_files_changed(&mut self, _params: &Value) {
@@ -814,12 +975,102 @@ impl Engine {
             self.request_api_key(false, None);
             self.update_status();
         }
+        self.refresh_embeddings_index();
+    }
+
+    fn embedding_config(&self) -> Option<crate::autocomplete::embeddings::EmbeddingConfig> {
+        let model = self.config.embedding_model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let root = self.workspace_root.as_deref()?;
+        let base = if !self.config.embedding_base_url.trim().is_empty() {
+            self.config
+                .embedding_base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned()
+        } else {
+            if self.config.provider == Provider::Anthropic {
+                return None;
+            }
+            self.config
+                .effective_base_url()?
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        let ollama = self.config.provider == Provider::Ollama
+            && self.config.embedding_base_url.trim().is_empty();
+        let api_key = if ollama {
+            String::new()
+        } else {
+            self.api_key.clone().unwrap_or_default()
+        };
+        let cache_path = if let Some(custom) =
+            std::env::var_os("WINC_COMPLETE_EMBEDDINGS_CACHE").filter(|value| !value.is_empty())
+        {
+            PathBuf::from(custom)
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            root.to_string_lossy().hash(&mut hasher);
+            model.hash(&mut hasher);
+            let base = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .unwrap_or_else(std::env::temp_dir);
+            base.join("winc-complete")
+                .join(format!("embeddings-{:016x}.json", hasher.finish()))
+        };
+        Some(crate::autocomplete::embeddings::EmbeddingConfig {
+            model: model.to_owned(),
+            base_url: base,
+            api_key,
+            ollama,
+            cache_path,
+        })
+    }
+
+    /// Rebuilds the workspace embedding index in the background when `embeddingModel` is set.
+    pub(super) fn refresh_embeddings_index(&mut self) {
+        self.embeddings_generation = self.embeddings_generation.wrapping_add(1);
+        let generation = self.embeddings_generation;
+        let Some(cfg) = self.embedding_config() else {
+            self.embeddings_index = None;
+            return;
+        };
+        let Some(root) = self.workspace_root.clone() else {
+            self.embeddings_index = None;
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .build()
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::EmbeddingsReady {
+                        generation,
+                        result: Err(err.to_string()),
+                    });
+                    return;
+                }
+            };
+            let result =
+                crate::autocomplete::embeddings::index_workspace(&client, &cfg, &root).await;
+            let _ = tx.send(WorkerEvent::EmbeddingsReady { generation, result });
+        });
     }
 
     fn on_workspace_changed(&mut self, params: &Value) {
         self.chat_reset_acp();
         self.workspace_root = extract_workspace_root(params);
         self.refresh_mcp();
+        self.refresh_embeddings_index();
         self.chat_on_settings_changed();
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());
@@ -855,6 +1106,15 @@ impl Engine {
         let Some(doc_id) = params.get("document").and_then(Value::as_u64) else {
             return;
         };
+        if let Some(doc) = self.docs.get(doc_id) {
+            if let Some(path) = doc.path.clone() {
+                let path_ref = self.winc_file_ref(&path);
+                self.rpc.notify(
+                    "winc/setDiagnostics",
+                    json!({ "files": [{ "path": path_ref, "items": [] }] }),
+                );
+            }
+        }
         self.docs.close(doc_id);
         self.lsp.remove(&doc_id);
         self.context.bump_epoch();
@@ -887,6 +1147,8 @@ impl Engine {
             return;
         };
         self.sensitive.refresh();
+        self.ghost_candidates.clear();
+        self.ghost_candidate_index = 0;
 
         let mut single_insert: Option<(Position, String)> = None;
         let mut inserted_any = false;
@@ -1038,6 +1300,10 @@ impl Engine {
             .as_ref()
             .is_none_or(|prev| prev.document != new_cursor.document);
         let same_spot = self.cursor.as_ref().is_some_and(|prev| prev == &new_cursor);
+        if !same_spot {
+            self.ghost_candidates.clear();
+            self.ghost_candidate_index = 0;
+        }
         self.cursor = Some(new_cursor.clone());
 
         if doc_switched {
@@ -1089,6 +1355,8 @@ impl Engine {
 
     fn on_ghost_accepted(&mut self) {
         let accepted = self.active_ghost.take();
+        self.ghost_candidates.clear();
+        self.ghost_candidate_index = 0;
         self.just_accepted = accepted.map(|g| (g.document, g.position, g.text));
         self.pending_trigger = None;
         self.awaiting_selection_for = None;
@@ -1106,6 +1374,8 @@ impl Engine {
         {
             self.active_ghost = None;
         }
+        self.ghost_candidates.clear();
+        self.ghost_candidate_index = 0;
         self.just_accepted = None;
         let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
         if reason == "escape" {
@@ -1134,8 +1404,32 @@ impl Engine {
                 }
             }
             "toggle" => self.toggle_paused(),
+            "next-candidate" | "nextCandidate" => self.cycle_candidate(true),
+            "prev-candidate" | "prevCandidate" => self.cycle_candidate(false),
+            "next-edit" | "nextEdit" => self.start_next_edit(),
             _ => {}
         }
+    }
+
+    fn cycle_candidate(&mut self, forward: bool) {
+        let Some(ghost) = self.active_ghost.clone() else {
+            return;
+        };
+        if self.ghost_candidates.len() <= 1 {
+            return;
+        }
+        if !self.is_cursor_still_at(ghost.document, ghost.revision, ghost.position) {
+            return;
+        }
+        let len = self.ghost_candidates.len();
+        let next = if forward {
+            (self.ghost_candidate_index + 1) % len
+        } else {
+            (self.ghost_candidate_index + len - 1) % len
+        };
+        self.ghost_candidate_index = next;
+        let text = self.ghost_candidates[next].clone();
+        self.publish_ghost(ghost.document, ghost.revision, ghost.position, text);
     }
 
     fn on_status_clicked(&mut self, params: &Value) {
@@ -1182,6 +1476,10 @@ impl Engine {
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
+                | PendingRpcRequest::ChatPickModel { .. }
+                | PendingRpcRequest::EditorCommand { .. }
+                | PendingRpcRequest::EditorKeys { .. }
+                | PendingRpcRequest::NextEditGetSecret { .. }
                 | PendingRpcRequest::ChatChooseFile { .. }
                 | PendingRpcRequest::ChatExportWrite { .. }
                 | PendingRpcRequest::ChatExportKeep { .. }
@@ -1244,11 +1542,52 @@ impl Engine {
             } => self.on_lsp_lookup_response(document, revision, &method, symbol, msg),
             PendingRpcRequest::LspDiagnostics { document } => {
                 let lsp_result = msg.get("result").and_then(|r| r.get("result"));
-                if let Some(result) = lsp_result.filter(|r| !r.is_null()) {
-                    let items = parse_lsp_diagnostics(result);
-                    if !items.is_empty() {
-                        self.context.record_diagnostics(document, items);
+                if let Some(result) = lsp_result {
+                    if !result.is_null() {
+                        let items = parse_lsp_diagnostics(result);
+                        if !items.is_empty() {
+                            self.context.record_diagnostics(document, items);
+                        }
+                        self.publish_lsp_diagnostics(document, result);
                     }
+                }
+            }
+            PendingRpcRequest::TerminalOpen => {
+                if let Some(id) = msg.pointer("/result/id").and_then(Value::as_u64) {
+                    self.chat.winc_terminal_id = Some(id);
+                    self.terminal_history
+                        .push("winc terminal", format!("Opened terminal #{id}"));
+                    self.terminal_poll_at = Some(Instant::now() + Duration::from_millis(300));
+                }
+            }
+            PendingRpcRequest::TerminalList => {
+                if let Some(id) = self.chat.winc_terminal_id {
+                    let request_id = self.alloc_id();
+                    self.pending.insert(
+                        request_id,
+                        PendingRpcEntry {
+                            sent_at: Instant::now(),
+                            request: PendingRpcRequest::TerminalOutput,
+                        },
+                    );
+                    self.rpc.request(
+                        request_id,
+                        "winc/terminalOutput",
+                        json!({ "id": id, "limit": 8192 }),
+                    );
+                }
+            }
+            PendingRpcRequest::TerminalOutput => {
+                if let Some(output) = msg
+                    .pointer("/result/output")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|output| !output.is_empty())
+                {
+                    self.terminal_history.set_latest("winc terminal", output);
+                }
+                if self.chat.winc_terminal_id.is_some() {
+                    self.terminal_poll_at = Some(Instant::now() + Duration::from_millis(1500));
                 }
             }
             PendingRpcRequest::Ignore => {}
@@ -1258,6 +1597,10 @@ impl Engine {
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
+            | PendingRpcRequest::ChatPickModel { .. }
+            | PendingRpcRequest::EditorCommand { .. }
+            | PendingRpcRequest::EditorKeys { .. }
+            | PendingRpcRequest::NextEditGetSecret { .. }
             | PendingRpcRequest::ChatChooseFile { .. }
             | PendingRpcRequest::ChatExportWrite { .. }
             | PendingRpcRequest::ChatExportKeep { .. }
@@ -1719,7 +2062,7 @@ impl Engine {
             return;
         }
 
-        let context_header = if self.config.cross_file_chars() >= 128 {
+        let mut context_header = if self.config.cross_file_chars() >= 128 {
             self.context.build_header(
                 &doc,
                 trigger.position,
@@ -1731,6 +2074,15 @@ impl Engine {
         } else {
             String::new()
         };
+        if self.config.terminal_context {
+            if let Some(terminal) = self.terminal_history.latest_text(1500) {
+                if !context_header.is_empty() {
+                    context_header.push_str("\n\n");
+                }
+                context_header.push_str("// Recent terminal output:\n");
+                context_header.push_str(&terminal);
+            }
+        }
         let file_path = doc
             .path
             .as_deref()
@@ -1771,6 +2123,16 @@ impl Engine {
         let seq = self.in_flight_seq;
         self.in_flight = Some(InFlight { seq });
 
+        let semantic = self
+            .embedding_config()
+            .zip(self.embeddings_index.clone())
+            .map(|(cfg, index)| {
+                let mut query: String = ctx.prefix.chars().rev().take(1500).collect();
+                query = query.chars().rev().collect();
+                query.push('\n');
+                query.extend(ctx.suffix.chars().take(500));
+                (cfg, index, query)
+            });
         let fim_req = FimRequest {
             provider: self.config.provider,
             base_url,
@@ -1786,6 +2148,7 @@ impl Engine {
             single_line: ctx.single_line,
             max_bytes: self.capabilities.max_ghost_bytes,
             max_lines: self.capabilities.max_ghost_lines,
+            candidates: self.config.candidate_count.clamp(1, 4),
         };
 
         self.last_error = None;
@@ -1812,6 +2175,35 @@ impl Engine {
         let single_line = fim_req.single_line;
 
         let handle = tokio::spawn(async move {
+            let mut fim_req = fim_req;
+            if let Some((cfg, index, query)) = semantic {
+                if let Ok(http) = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(20))
+                    .build()
+                {
+                    if let Ok(mut vectors) =
+                        crate::autocomplete::embeddings::fetch_embeddings(&http, &cfg, &[query])
+                            .await
+                    {
+                        if let Some(vector) = vectors.pop() {
+                            let results =
+                                crate::autocomplete::embeddings::search(&index, &vector, 4);
+                            if !results.is_empty() {
+                                if !fim_req.context.is_empty() {
+                                    fim_req.context.push_str("\n\n");
+                                }
+                                fim_req.context.push_str("// Semantic codebase matches:\n");
+                                fim_req.context.push_str(
+                                    &crate::autocomplete::embeddings::format_results(
+                                        &results, 2500,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let partial_tx = worker_tx.clone();
             let partial_suffix = fim_req.suffix.clone();
             let result = client
@@ -1835,6 +2227,10 @@ impl Engine {
                 suffix: fim_req.suffix.clone(),
                 single_line,
                 cache_key,
+                candidates: result
+                    .as_ref()
+                    .map(|response| response.candidates.clone())
+                    .unwrap_or_default(),
                 result,
             });
         });
@@ -1870,17 +2266,130 @@ impl Engine {
             text: text.clone(),
         });
         self.rpc.set_ghost_text(document, revision, position, &text);
+        self.rpc.notify(
+            "winc/setDecorations",
+            json!({
+                "document": document,
+                "revision": revision,
+                "items": [{
+                    "line": position.line,
+                    "text": "AI",
+                    "icon": "winc:generate",
+                    "color": "accent",
+                    "tooltip": "Winc Complete suggestion (Tab to accept, Esc to dismiss)",
+                    "id": "winc-complete-ghost"
+                }]
+            }),
+        );
     }
 
     fn clear_ghost(&mut self, notify_editor: bool) {
+        self.ghost_candidates.clear();
+        self.ghost_candidate_index = 0;
         if let Some(ghost) = self.active_ghost.take() {
             if notify_editor {
                 if let Some(doc) = self.docs.get(ghost.document) {
                     self.rpc
                         .set_ghost_text(ghost.document, doc.revision, ghost.position, "");
+                    self.rpc.notify(
+                        "winc/setDecorations",
+                        json!({
+                            "document": ghost.document,
+                            "revision": doc.revision,
+                            "items": []
+                        }),
+                    );
                 }
             }
         }
+    }
+
+    fn winc_file_ref(&self, path: &std::path::Path) -> String {
+        if let Some(root) = &self.workspace_root {
+            if let Ok(root) = root.canonicalize() {
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    fn publish_lsp_diagnostics(&self, document: u64, result: &Value) {
+        let Some(doc) = self.docs.get(document) else {
+            return;
+        };
+        let Some(path) = doc.path.clone() else {
+            return;
+        };
+        let items = result
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array());
+        let Some(items) = items else {
+            return;
+        };
+        let diag_items: Vec<Value> = items
+            .iter()
+            .take(1000)
+            .filter_map(|item| {
+                let range = item.get("range")?;
+                let start_line = range.pointer("/start/line")?.as_u64()? + 1;
+                let start_col = range
+                    .pointer("/start/character")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                let severity = match item.get("severity").and_then(Value::as_u64) {
+                    Some(1) => "error",
+                    Some(2) => "warning",
+                    Some(3) => "info",
+                    _ => "hint",
+                };
+                let message = item
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut obj = json!({
+                    "start": { "line": start_line, "column": start_col },
+                    "severity": severity,
+                    "message": message,
+                });
+                if let Some(end_line) = range.pointer("/end/line").and_then(Value::as_u64) {
+                    let end_col = range
+                        .pointer("/end/character")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + 1;
+                    obj["end"] = json!({
+                        "line": end_line + 1,
+                        "column": end_col,
+                    });
+                }
+                if let Some(code) = item.get("code") {
+                    let code = code
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| code.to_string());
+                    if !code.is_empty() {
+                        obj["code"] = json!(code);
+                    }
+                }
+                Some(obj)
+            })
+            .collect();
+        let path_ref = self.winc_file_ref(&path);
+        self.rpc.notify(
+            "winc/setDiagnostics",
+            json!({
+                "files": [{
+                    "path": path_ref,
+                    "revision": doc.revision,
+                    "items": diag_items,
+                }]
+            }),
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -2143,7 +2652,7 @@ fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
         .find(|line| !line.is_empty())
         .unwrap_or("Winc Complete");
     let label: String = first_line.chars().take(80).collect();
-    json!({
+    let mut reply = json!({
         "items": [{
             "label": label,
             "kind": 1,
@@ -2152,7 +2661,25 @@ fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
             "snippet": false,
             "range": { "start": ghost.position.to_json(), "end": ghost.position.to_json() }
         }]
-    })
+    });
+    if let Some(items) = params.get("items").and_then(Value::as_array) {
+        let ghost_trimmed = ghost.text.trim();
+        let keep: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let insert = item
+                    .get("insertText")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                insert != ghost_trimmed
+            })
+            .map(|(index, _)| index)
+            .collect();
+        reply["keep"] = json!(keep);
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -2217,5 +2744,36 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn completion_transform_mode_filters_duplicate_lsp_item() {
+        let ghost = ghost();
+        let request = json!({
+            "document": 7,
+            "revision": 3,
+            "position": { "line": 4, "column": 9 },
+            "trigger": "invoked",
+            "items": [
+                { "label": "println!", "insertText": "println!(\"hi\");\n}" },
+                { "label": "print", "insertText": "print" },
+                { "label": "other" }
+            ]
+        });
+        let reply = completion_reply(&request, Some(&ghost));
+        assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["keep"], json!([1, 2]));
+        // Automatic transform requests keep all LSP items and add nothing.
+        let automatic = json!({
+            "document": 7,
+            "revision": 3,
+            "position": { "line": 4, "column": 9 },
+            "trigger": "character",
+            "character": ".",
+            "items": [{ "label": "foo", "insertText": "foo" }]
+        });
+        let reply = completion_reply(&automatic, Some(&ghost));
+        assert!(reply["items"].as_array().unwrap().is_empty());
+        assert!(reply.get("keep").is_none());
     }
 }

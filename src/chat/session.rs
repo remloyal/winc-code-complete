@@ -2,8 +2,9 @@
 //! model message assembly and local JSON persistence.
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,6 +50,9 @@ pub struct ChatMessage {
     /// Model that produced this assistant reply (for cost estimates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Starred/pinned message shown in the pinned-messages summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 impl ChatMessage {
@@ -61,6 +65,7 @@ impl ChatMessage {
             usage: None,
             images: Vec::new(),
             model: None,
+            pinned: false,
         }
     }
 
@@ -73,6 +78,7 @@ impl ChatMessage {
             usage: None,
             images: Vec::new(),
             model: None,
+            pinned: false,
         }
     }
 
@@ -85,6 +91,7 @@ impl ChatMessage {
             usage: None,
             images: Vec::new(),
             model: None,
+            pinned: false,
         }
     }
 
@@ -158,6 +165,9 @@ pub struct Conversation {
     /// Local summary of compacted earlier messages (injected as a system message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Pinned conversations sort first in the history list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +175,43 @@ struct StoredHistory {
     conversations: Vec<Conversation>,
     active: usize,
     next_id: u64,
+}
+
+/// Cross-process lock file around reading/writing the single chat history JSON file.
+struct HistoryLock {
+    path: PathBuf,
+}
+
+impl HistoryLock {
+    fn acquire(history_path: &Path) -> Option<Self> {
+        let mut lock_name = history_path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let path = PathBuf::from(lock_name);
+        for _ in 0..100 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Some(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(10) {
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for HistoryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub struct ChatSession {
@@ -189,6 +236,10 @@ pub struct ChatSession {
     pub history_limit: usize,
     /// Custom slash command names loaded from the workspace (not persisted).
     pub custom_commands: Vec<String>,
+    /// Custom slash command `(name, description)` pairs for the slash help palette.
+    pub custom_command_entries: Vec<(String, String)>,
+    /// Whether the `/help` command card is currently shown in the composer.
+    pub show_help: bool,
     history_path: PathBuf,
 }
 
@@ -216,6 +267,8 @@ impl ChatSession {
             history_query: String::new(),
             history_limit: 8,
             custom_commands: Vec::new(),
+            custom_command_entries: Vec::new(),
+            show_help: false,
             history_path,
         };
         if let Some(file) = session.read_stored() {
@@ -251,6 +304,7 @@ impl ChatSession {
                 messages: Vec::new(),
                 updated_at: now,
                 summary: None,
+                pinned: false,
             },
         );
         self.next_id += 1;
@@ -269,6 +323,7 @@ impl ChatSession {
         self.notice = None;
         self.pending_delete = None;
         self.usage = TokenUsage::default();
+        self.show_help = false;
         self.save();
     }
 
@@ -287,6 +342,7 @@ impl ChatSession {
             self.last_error = None;
             self.notice = None;
             self.pending_delete = None;
+            self.show_help = false;
             self.save();
         }
     }
@@ -305,6 +361,7 @@ impl ChatSession {
         self.notice = None;
         self.pending_delete = None;
         self.usage = TokenUsage::default();
+        self.show_help = false;
         self.save();
     }
 
@@ -412,6 +469,123 @@ impl ChatSession {
         }
     }
 
+    /// Toggles the pinned flag of a conversation; returns the new state.
+    pub fn toggle_pin_conversation(&mut self, conversation_id: u64) -> Option<bool> {
+        if self.streaming {
+            return None;
+        }
+        let conv = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)?;
+        conv.pinned = !conv.pinned;
+        let pinned = conv.pinned;
+        self.notice = None;
+        self.save();
+        Some(pinned)
+    }
+
+    /// Toggles the pinned/starred flag of a message in the current conversation.
+    pub fn toggle_pin_message(&mut self, idx: usize) -> Option<bool> {
+        if self.streaming {
+            return None;
+        }
+        let msg = self.current_mut().messages.get_mut(idx)?;
+        msg.pinned = !msg.pinned;
+        let pinned = msg.pinned;
+        self.current_mut().updated_at = unix_millis();
+        self.notice = None;
+        self.save();
+        Some(pinned)
+    }
+
+    /// Creates a new conversation containing messages `..=idx` of the current conversation.
+    pub fn branch_from_message(&mut self, idx: usize) -> Option<u64> {
+        if self.streaming {
+            return None;
+        }
+        let current = self.current();
+        let message = current.messages.get(idx)?;
+        if message.role == "tool" {
+            return None;
+        }
+        let messages = current.messages[..=idx].to_vec();
+        let summary = current.summary.clone();
+        let title = short_title(&format!("Branch: {}", current.title));
+        let id = self.next_id;
+        self.next_id += 1;
+        self.conversations.insert(
+            0,
+            Conversation {
+                id,
+                title,
+                messages,
+                updated_at: unix_millis(),
+                summary,
+                pinned: false,
+            },
+        );
+        self.active = 0;
+        self.attached.clear();
+        self.attached_images.clear();
+        self.last_error = None;
+        self.notice = None;
+        self.pending_delete = None;
+        self.show_help = false;
+        self.save();
+        Some(id)
+    }
+
+    /// Imports conversations from exported JSON (`{"conversations": [...]}` or an array).
+    /// Returns the number of imported conversations.
+    pub fn import_history_json(&mut self, text: &str) -> Result<usize, String> {
+        let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        let items: Vec<Value> =
+            if let Some(items) = value.get("conversations").and_then(Value::as_array) {
+                items.clone()
+            } else if let Some(items) = value.as_array() {
+                items.clone()
+            } else if value.get("messages").is_some() {
+                vec![value]
+            } else {
+                return Err("no conversations found in file".to_owned());
+            };
+        let mut imported: Vec<Conversation> = Vec::new();
+        for item in items {
+            let Ok(mut conv) = serde_json::from_value::<Conversation>(item) else {
+                continue;
+            };
+            if conv.title.trim().is_empty() {
+                conv.title = "Imported chat".to_owned();
+            }
+            if conv.updated_at == 0 {
+                conv.updated_at = unix_millis();
+            }
+            if conv.messages.len() > MAX_STORED_MESSAGES {
+                let drop = conv.messages.len() - MAX_STORED_MESSAGES;
+                conv.messages.drain(0..drop);
+            }
+            conv.id = self.next_id;
+            self.next_id += 1;
+            conv.pinned = false;
+            imported.push(conv);
+        }
+        if imported.is_empty() {
+            return Err("no valid conversations found in file".to_owned());
+        }
+        let count = imported.len();
+        for conv in imported.into_iter().rev() {
+            self.conversations.insert(0, conv);
+        }
+        self.active += count;
+        self.prune_conversations();
+        self.active = self.active.min(self.conversations.len().saturating_sub(1));
+        self.last_error = None;
+        self.notice = Some(format!("Imported {count} conversation(s)."));
+        self.save();
+        Ok(count)
+    }
+
     /// Attaches usage to the most recent assistant message (after a reply/tool call was pushed).
     #[allow(dead_code)]
     pub fn set_last_usage(&mut self, usage: TokenUsage) {
@@ -511,6 +685,7 @@ impl ChatSession {
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
+        self.show_help = false;
         self.trim_messages();
         self.save();
         Some((expanded, context))
@@ -696,12 +871,26 @@ impl ChatSession {
             active: self.active.min(self.conversations.len().saturating_sub(1)),
             next_id: self.next_id,
         };
-        if let Ok(text) = serde_json::to_string(&stored) {
-            let _ = fs::write(&self.history_path, text);
+        let Ok(text) = serde_json::to_string(&stored) else {
+            return;
+        };
+        let _lock = HistoryLock::acquire(&self.history_path);
+        let temp = self
+            .history_path
+            .with_extension(format!("tmp{}", std::process::id()));
+        if fs::write(&temp, &text).is_ok() {
+            if fs::rename(&temp, &self.history_path).is_err() {
+                // Windows rename cannot replace an existing file; fall back to direct write.
+                let _ = fs::remove_file(&temp);
+                let _ = fs::write(&self.history_path, &text);
+            }
+        } else {
+            let _ = fs::write(&self.history_path, &text);
         }
     }
 
     fn read_stored(&self) -> Option<StoredHistory> {
+        let _lock = HistoryLock::acquire(&self.history_path);
         let text = fs::read_to_string(&self.history_path).ok()?;
         serde_json::from_str(&text).ok()
     }
@@ -1243,6 +1432,69 @@ mod tests {
         assert!(summarized >= 2, "summarized={summarized}");
         assert!(kept <= 8, "kept={kept}");
         assert!(session.current().summary.is_some());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn pins_branch_import_and_locked_saves() {
+        let (path, mut session) = temp_session("pins");
+        session.prepare_user_turn("first question").unwrap();
+        session.finish_stream(Ok("first answer".into()));
+        assert_eq!(session.toggle_pin_message(1), Some(true));
+        assert_eq!(session.toggle_pin_message(1), Some(false));
+        assert_eq!(session.toggle_pin_message(0), Some(true));
+        let first_id = session.current().id;
+        assert_eq!(session.toggle_pin_conversation(first_id), Some(true));
+        let reloaded = ChatSession::load(path.clone());
+        assert!(reloaded.current().messages[0].pinned);
+        assert!(reloaded.current().pinned);
+
+        let branch_id = session.branch_from_message(1).unwrap();
+        assert_eq!(session.current().id, branch_id);
+        assert_eq!(session.current().messages.len(), 2);
+        assert!(session.current().title.starts_with("Branch"));
+        assert_eq!(session.conversations.len(), 2);
+
+        let imported = json!({
+            "conversations": [{
+                "id": 77,
+                "title": "Imported history",
+                "messages": [
+                    { "role": "user", "content": "from file" },
+                    { "role": "assistant", "content": "imported answer" }
+                ],
+                "updated_at": 123
+            }]
+        })
+        .to_string();
+        let count = session.import_history_json(&imported).unwrap();
+        assert_eq!(count, 1);
+        assert!(session
+            .conversations
+            .iter()
+            .any(|conv| conv.title == "Imported history"));
+        assert_eq!(session.current().id, branch_id);
+        assert!(session.import_history_json("not json").is_err());
+
+        // Concurrent saves through the lock keep the history JSON valid and remove the lock.
+        let save_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            for index in 0..5 {
+                let mut other = ChatSession::load(save_path.clone());
+                other
+                    .prepare_user_turn(&format!("thread question {index}"))
+                    .unwrap();
+                other.save();
+            }
+        });
+        session.save();
+        handle.join().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed.get("conversations").is_some());
+        let mut lock_name = path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        assert!(!PathBuf::from(lock_name).exists());
         let _ = fs::remove_file(path);
     }
 }

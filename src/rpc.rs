@@ -139,6 +139,15 @@ impl RpcSender {
         }));
     }
 
+    /// Replies with a JSON-RPC error to a host-initiated request (e.g. `winc/format`).
+    pub fn respond_error(&self, id: Value, code: i64, message: &str) {
+        let _ = self.tx.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }));
+    }
+
     pub fn watch_selection(&self, enabled: bool) {
         self.notify("winc/watchSelection", json!({ "enabled": enabled }));
     }

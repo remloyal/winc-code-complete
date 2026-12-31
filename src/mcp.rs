@@ -17,10 +17,13 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::acp::{launch_for_program, Launch};
+pub use crate::mcp_oauth::McpOAuthConfig;
+use crate::mcp_oauth::{oauth_config_from_entry, OAuthSession};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const OAUTH_WAIT_GRACE: Duration = Duration::from_secs(185);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_TAIL: usize = 8 * 1024;
 
@@ -48,6 +51,8 @@ pub struct McpServerConfig {
     /// Selected transport; parsed from `type`/`transport` in config JSON (`"sse"` selects
     /// legacy HTTP+SSE, `"http"` or a bare `url` selects Streamable HTTP).
     pub transport: McpTransport,
+    /// Optional OAuth 2.1 settings for HTTP/SSE servers (`auth`/`oauth` in config JSON).
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 impl McpServerConfig {
@@ -355,12 +360,24 @@ impl McpConnection {
         StdioConnection::spawn(launch, cwd).map(|conn| Arc::new(Self::Stdio(conn)))
     }
 
-    fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
-        HttpConnection::connect(url, headers).map(|conn| Arc::new(Self::Http(conn)))
+    fn connect_http(
+        url: &str,
+        headers: &[(String, String)],
+        server_name: &str,
+        oauth: Option<&McpOAuthConfig>,
+    ) -> Result<Arc<Self>, String> {
+        HttpConnection::connect(url, headers, server_name, oauth)
+            .map(|conn| Arc::new(Self::Http(conn)))
     }
 
-    fn connect_sse(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
-        SseConnection::connect(url, headers).map(|conn| Arc::new(Self::Sse(conn)))
+    fn connect_sse(
+        url: &str,
+        headers: &[(String, String)],
+        server_name: &str,
+        oauth: Option<&McpOAuthConfig>,
+    ) -> Result<Arc<Self>, String> {
+        SseConnection::connect(url, headers, server_name, oauth)
+            .map(|conn| Arc::new(Self::Sse(conn)))
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -557,6 +574,7 @@ pub struct HttpConnection {
     #[allow(dead_code)]
     changes: ChangeFlags,
     capabilities: Mutex<Value>,
+    oauth_enabled: bool,
 }
 
 impl std::fmt::Debug for HttpConnection {
@@ -568,7 +586,12 @@ impl std::fmt::Debug for HttpConnection {
 }
 
 impl HttpConnection {
-    fn connect(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+    fn connect(
+        url: &str,
+        headers: &[(String, String)],
+        server_name: &str,
+        oauth_config: Option<&McpOAuthConfig>,
+    ) -> Result<Arc<Self>, String> {
         let parsed =
             reqwest::Url::parse(url).map_err(|e| format!("invalid MCP URL `{url}`: {e}"))?;
         match parsed.scheme() {
@@ -579,6 +602,15 @@ impl HttpConnection {
                 ))
             }
         }
+        let oauth_config = oauth_config
+            .filter(|_| {
+                !headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+            })
+            .cloned();
+        let oauth_enabled = oauth_config.is_some();
+        let server_name = server_name.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HttpCommand>();
         let url = url.to_owned();
@@ -611,11 +643,15 @@ impl HttpConnection {
                             return;
                         }
                     };
+                    let oauth = oauth_config
+                        .as_ref()
+                        .map(|config| OAuthSession::new(&server_name, &url, config));
                     let _ = ready_tx.send(Ok(()));
                     let endpoint = HttpEndpoint {
                         client: &client,
                         url: &url,
                         headers: &headers,
+                        oauth,
                     };
                     let mut state = HttpState::default();
                     while let Some(command) = cmd_rx.recv().await {
@@ -682,6 +718,7 @@ impl HttpConnection {
             errors,
             changes,
             capabilities: Mutex::new(Value::Null),
+            oauth_enabled,
         }))
     }
 
@@ -706,7 +743,14 @@ impl HttpConnection {
             timeout: HANDSHAKE_TIMEOUT,
             reply,
         })?;
-        match rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
+        let wait = HANDSHAKE_TIMEOUT
+            + Duration::from_secs(2)
+            + if self.oauth_enabled {
+                OAUTH_WAIT_GRACE
+            } else {
+                Duration::ZERO
+            };
+        match rx.recv_timeout(wait) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
                 "MCP request `{method}` timed out after {}s",
@@ -726,7 +770,14 @@ impl HttpConnection {
             timeout,
             reply,
         })?;
-        match rx.recv_timeout(timeout + Duration::from_secs(2)) {
+        let wait = timeout
+            + Duration::from_secs(2)
+            + if self.oauth_enabled {
+                OAUTH_WAIT_GRACE
+            } else {
+                Duration::ZERO
+            };
+        match rx.recv_timeout(wait) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
                 "MCP request `{method}` timed out after {}s",
@@ -784,6 +835,7 @@ pub struct SseConnection {
     changes: ChangeFlags,
     capabilities: Mutex<Value>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    oauth_enabled: bool,
 }
 
 impl std::fmt::Debug for SseConnection {
@@ -795,7 +847,12 @@ impl std::fmt::Debug for SseConnection {
 }
 
 impl SseConnection {
-    fn connect(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+    fn connect(
+        url: &str,
+        headers: &[(String, String)],
+        server_name: &str,
+        oauth_config: Option<&McpOAuthConfig>,
+    ) -> Result<Arc<Self>, String> {
         let parsed =
             reqwest::Url::parse(url).map_err(|e| format!("invalid MCP URL `{url}`: {e}"))?;
         match parsed.scheme() {
@@ -806,6 +863,21 @@ impl SseConnection {
                 ))
             }
         }
+        let oauth_config = oauth_config
+            .filter(|_| {
+                !headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+            })
+            .cloned();
+        let oauth_enabled = oauth_config.is_some();
+        let handshake_timeout = if oauth_enabled {
+            HANDSHAKE_TIMEOUT + OAUTH_WAIT_GRACE
+        } else {
+            HANDSHAKE_TIMEOUT
+        };
+        let ready_timeout = handshake_timeout + Duration::from_secs(5);
+        let server_name = server_name.to_owned();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SseCommand>();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -848,6 +920,9 @@ impl SseConnection {
                             return;
                         }
                     };
+                    let oauth = oauth_config
+                        .as_ref()
+                        .map(|config| OAuthSession::new(&server_name, &url, config));
                     let pending: SsePending = Arc::new(Mutex::new(HashMap::new()));
                     let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel();
                     let reader_pending = pending.clone();
@@ -855,11 +930,13 @@ impl SseConnection {
                     let reader_client = client.clone();
                     let reader_url = base_url.clone();
                     let reader_headers = headers.clone();
+                    let reader_oauth = oauth.clone();
                     let reader_handle = runtime_handle.spawn(async move {
                         let result = run_sse_stream(
                             reader_client,
                             reader_url,
                             reader_headers,
+                            reader_oauth,
                             reader_pending.clone(),
                             reader_changes,
                             endpoint_tx,
@@ -876,12 +953,12 @@ impl SseConnection {
                     });
                     let endpoint = tokio::select! {
                         _ = shutdown_rx.changed() => Err("MCP server stopped".to_owned()),
-                        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, endpoint_rx) => match res {
+                        res = tokio::time::timeout(handshake_timeout, endpoint_rx) => match res {
                             Ok(Ok(result)) => result,
                             Ok(Err(_)) => Err("MCP SSE stream closed before endpoint event".to_owned()),
                             Err(_) => Err(format!(
                                 "MCP SSE handshake timed out after {}s",
-                                HANDSHAKE_TIMEOUT.as_secs()
+                                handshake_timeout.as_secs()
                             )),
                         },
                     };
@@ -915,6 +992,7 @@ impl SseConnection {
                                     &client,
                                     &endpoint,
                                     &headers,
+                                    oauth.as_deref(),
                                     &pending,
                                     &mut shutdown_rx,
                                     id,
@@ -938,6 +1016,7 @@ impl SseConnection {
                                     &client,
                                     &endpoint,
                                     &headers,
+                                    oauth.as_deref(),
                                     &mut shutdown_rx,
                                     &method,
                                     params,
@@ -959,7 +1038,7 @@ impl SseConnection {
                 });
             })
             .map_err(|e| format!("spawn MCP SSE worker: {e}"))?;
-        match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(5)) {
+        match ready_rx.recv_timeout(ready_timeout) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
             Err(_) => {
@@ -975,6 +1054,7 @@ impl SseConnection {
             changes,
             capabilities: Mutex::new(Value::Null),
             shutdown: shutdown_tx,
+            oauth_enabled,
         }))
     }
 
@@ -999,7 +1079,14 @@ impl SseConnection {
             timeout: HANDSHAKE_TIMEOUT,
             reply,
         })?;
-        match rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
+        let wait = HANDSHAKE_TIMEOUT
+            + Duration::from_secs(2)
+            + if self.oauth_enabled {
+                OAUTH_WAIT_GRACE
+            } else {
+                Duration::ZERO
+            };
+        match rx.recv_timeout(wait) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
                 "MCP request `{method}` timed out after {}s",
@@ -1019,7 +1106,14 @@ impl SseConnection {
             timeout,
             reply,
         })?;
-        match rx.recv_timeout(timeout + Duration::from_secs(2)) {
+        let wait = timeout
+            + Duration::from_secs(2)
+            + if self.oauth_enabled {
+                OAUTH_WAIT_GRACE
+            } else {
+                Duration::ZERO
+            };
+        match rx.recv_timeout(wait) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
                 "MCP request `{method}` timed out after {}s",
@@ -1054,6 +1148,7 @@ async fn sse_request(
     client: &reqwest::Client,
     endpoint: &reqwest::Url,
     headers: &[(String, String)],
+    oauth: Option<&OAuthSession>,
     pending: &SsePending,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     id: u64,
@@ -1068,14 +1163,14 @@ async fn sse_request(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, tx);
-    let deadline = tokio::time::Instant::now() + timeout;
     if let Err(error) = sse_post(
         client,
         endpoint,
         headers,
+        oauth,
         body,
         method,
-        deadline,
+        timeout,
         shutdown_rx,
     )
     .await
@@ -1086,6 +1181,7 @@ async fn sse_request(
             .remove(&id);
         return Err(error);
     }
+    let deadline = tokio::time::Instant::now() + timeout;
     let result = tokio::select! {
         _ = shutdown_rx.changed() => Err("MCP server stopped".to_owned()),
         res = tokio::time::timeout_at(deadline, rx) => match res {
@@ -1104,10 +1200,12 @@ async fn sse_request(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sse_notify(
     client: &reqwest::Client,
     endpoint: &reqwest::Url,
     headers: &[(String, String)],
+    oauth: Option<&OAuthSession>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     method: &str,
     params: Value,
@@ -1115,54 +1213,89 @@ async fn sse_notify(
 ) -> Result<(), String> {
     let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
     let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-    let deadline = tokio::time::Instant::now() + timeout;
     sse_post(
         client,
         endpoint,
         headers,
+        oauth,
         body,
         method,
-        deadline,
+        timeout,
         shutdown_rx,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sse_post(
     client: &reqwest::Client,
     endpoint: &reqwest::Url,
     headers: &[(String, String)],
+    oauth: Option<&OAuthSession>,
     body: String,
     method: &str,
-    deadline: tokio::time::Instant,
+    timeout: Duration,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut builder = client
-        .post(endpoint.as_str())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json")
-        .body(body);
-    for (key, value) in headers {
-        if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
-            builder = builder.header(key, value);
-        }
-    }
-    let response = tokio::select! {
-        _ = shutdown_rx.changed() => return Err("MCP server stopped".to_owned()),
-        res = tokio::time::timeout_at(deadline, builder.send()) => match res {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                return Err(format!("MCP SSE request `{method}` failed: {error}"))
+    let has_config_auth = headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+    let mut auth_header = oauth.and_then(|oauth| oauth.authorization_header());
+    let mut attempts = 0;
+    loop {
+        let mut builder = client
+            .post(endpoint.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .body(body.clone());
+        for (key, value) in headers {
+            if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
+                builder = builder.header(key, value);
             }
-            Err(_) => return Err(format!("MCP SSE request `{method}` timed out")),
-        },
-    };
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("MCP SSE {status}: {}", clip_text(body.trim(), 500)));
+        }
+        if let Some(auth) = auth_header.as_deref() {
+            if !has_config_auth {
+                builder = builder.header(reqwest::header::AUTHORIZATION, auth);
+            }
+        }
+        let response = tokio::select! {
+            _ = shutdown_rx.changed() => return Err("MCP server stopped".to_owned()),
+            res = tokio::time::timeout(timeout, builder.send()) => match res {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    return Err(format!("MCP SSE request `{method}` failed: {error}"))
+                }
+                Err(_) => return Err(format!("MCP SSE request `{method}` timed out")),
+            },
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && attempts == 0 {
+            if let Some(oauth) = oauth {
+                let www_authenticate = response
+                    .headers()
+                    .get(reqwest::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                auth_header = Some(
+                    oauth
+                        .handle_unauthorized(
+                            client,
+                            www_authenticate.as_deref(),
+                            auth_header.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| format!("MCP SSE `{method}` OAuth failed: {error}"))?,
+                );
+                attempts += 1;
+                continue;
+            }
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("MCP SSE {status}: {}", clip_text(body.trim(), 500)));
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -1198,6 +1331,7 @@ async fn run_sse_stream(
     client: reqwest::Client,
     base_url: reqwest::Url,
     headers: Vec<(String, String)>,
+    oauth: Option<Arc<OAuthSession>>,
     pending: SsePending,
     changes: ChangeFlags,
     endpoint_tx: tokio::sync::oneshot::Sender<Result<reqwest::Url, String>>,
@@ -1207,6 +1341,8 @@ async fn run_sse_stream(
         &client,
         &base_url,
         &headers,
+        oauth.as_deref(),
+        &oauth,
         &pending,
         &changes,
         &mut endpoint_tx,
@@ -1220,26 +1356,63 @@ async fn run_sse_stream(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sse_stream_inner(
     client: &reqwest::Client,
     base_url: &reqwest::Url,
     headers: &[(String, String)],
+    oauth_session: Option<&OAuthSession>,
+    oauth: &Option<Arc<OAuthSession>>,
     pending: &SsePending,
     changes: &ChangeFlags,
     endpoint_tx: &mut Option<tokio::sync::oneshot::Sender<Result<reqwest::Url, String>>>,
 ) -> Result<(), String> {
-    let mut builder = client
-        .get(base_url.as_str())
-        .header(reqwest::header::ACCEPT, "text/event-stream");
-    for (key, value) in headers {
-        if !key.eq_ignore_ascii_case("accept") {
-            builder = builder.header(key, value);
+    let has_config_auth = headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+    let mut auth_header = oauth_session.and_then(|oauth| oauth.authorization_header());
+    let mut attempts = 0;
+    let response = loop {
+        let mut builder = client
+            .get(base_url.as_str())
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        for (key, value) in headers {
+            if !key.eq_ignore_ascii_case("accept") {
+                builder = builder.header(key, value);
+            }
         }
-    }
-    let response = builder
-        .send()
-        .await
-        .map_err(|error| format!("MCP SSE connect failed: {error}"))?;
+        if let Some(auth) = auth_header.as_deref() {
+            if !has_config_auth {
+                builder = builder.header(reqwest::header::AUTHORIZATION, auth);
+            }
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| format!("MCP SSE connect failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempts == 0 {
+            if let Some(session) = oauth_session {
+                let www_authenticate = response
+                    .headers()
+                    .get(reqwest::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                auth_header = Some(
+                    session
+                        .handle_unauthorized(
+                            client,
+                            www_authenticate.as_deref(),
+                            auth_header.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| format!("MCP SSE OAuth failed: {error}"))?,
+                );
+                attempts += 1;
+                continue;
+            }
+        }
+        break response;
+    };
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1271,6 +1444,7 @@ async fn sse_stream_inner(
                             &mut reply_target,
                             client,
                             headers,
+                            oauth,
                             pending,
                             changes,
                         )?;
@@ -1287,6 +1461,7 @@ async fn sse_stream_inner(
                         &mut reply_target,
                         client,
                         headers,
+                        oauth,
                         pending,
                         changes,
                     )?;
@@ -1312,6 +1487,7 @@ async fn sse_stream_inner(
                     &mut reply_target,
                     client,
                     headers,
+                    oauth,
                     pending,
                     changes,
                 )?;
@@ -1330,6 +1506,7 @@ fn handle_sse_event(
     reply_target: &mut Option<ReplyTarget>,
     client: &reqwest::Client,
     headers: &[(String, String)],
+    oauth: &Option<Arc<OAuthSession>>,
     pending: &SsePending,
     changes: &ChangeFlags,
 ) -> Result<(), String> {
@@ -1347,6 +1524,7 @@ fn handle_sse_event(
             headers: headers.to_vec(),
             session_id: None,
             protocol_version: None,
+            oauth: oauth.clone(),
         });
         *endpoint = Some(url);
         return Ok(());
@@ -1447,6 +1625,7 @@ struct HttpEndpoint<'a> {
     client: &'a reqwest::Client,
     url: &'a str,
     headers: &'a [(String, String)],
+    oauth: Option<Arc<OAuthSession>>,
 }
 
 /// Destination for JSON-RPC responses to server-initiated requests.
@@ -1457,6 +1636,7 @@ struct ReplyTarget {
     headers: Vec<(String, String)>,
     session_id: Option<String>,
     protocol_version: Option<String>,
+    oauth: Option<Arc<OAuthSession>>,
 }
 
 impl ReplyTarget {
@@ -1469,27 +1649,63 @@ impl ReplyTarget {
 
     async fn post(&self, message: Value) -> Result<(), String> {
         let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-        let mut builder = self
-            .client
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(10))
-            .body(body);
-        if let Some(session) = &self.session_id {
-            builder = builder.header("Mcp-Session-Id", session);
-        }
-        if let Some(version) = &self.protocol_version {
-            builder = builder.header("MCP-Protocol-Version", version);
-        }
-        for (key, value) in &self.headers {
-            if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
-                builder = builder.header(key, value);
+        let has_config_auth = self
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+        let mut auth_header = self
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.authorization_header());
+        let mut attempts = 0;
+        loop {
+            let mut builder = self
+                .client
+                .post(&self.url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(Duration::from_secs(10))
+                .body(body.clone());
+            if let Some(session) = &self.session_id {
+                builder = builder.header("Mcp-Session-Id", session);
             }
+            if let Some(version) = &self.protocol_version {
+                builder = builder.header("MCP-Protocol-Version", version);
+            }
+            for (key, value) in &self.headers {
+                if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept")
+                {
+                    builder = builder.header(key, value);
+                }
+            }
+            if let Some(auth) = auth_header.as_deref() {
+                if !has_config_auth {
+                    builder = builder.header(reqwest::header::AUTHORIZATION, auth);
+                }
+            }
+            let response = builder.send().await.map_err(|e| e.to_string())?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempts == 0 {
+                if let Some(oauth) = self.oauth.as_deref() {
+                    let www_authenticate = response
+                        .headers()
+                        .get(reqwest::header::WWW_AUTHENTICATE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    auth_header = Some(
+                        oauth
+                            .handle_unauthorized(
+                                &self.client,
+                                www_authenticate.as_deref(),
+                                auth_header.as_deref(),
+                            )
+                            .await?,
+                    );
+                    attempts += 1;
+                    continue;
+                }
+            }
+            return Ok(());
         }
-        let response = builder.send().await.map_err(|e| e.to_string())?;
-        let _ = response.status();
-        Ok(())
     }
 }
 
@@ -1533,31 +1749,71 @@ async fn http_rpc(
         message["id"] = json!(id);
     }
     let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-    let mut builder = endpoint
-        .client
-        .post(endpoint.url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(
-            reqwest::header::ACCEPT,
-            "application/json, text/event-stream",
-        )
-        .timeout(timeout)
-        .body(body);
-    if let Some(session) = &state.session_id {
-        builder = builder.header("Mcp-Session-Id", session);
-    }
-    if let Some(version) = &state.protocol_version {
-        builder = builder.header("MCP-Protocol-Version", version);
-    }
-    for (key, value) in endpoint.headers {
-        if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
-            builder = builder.header(key, value);
+    let session_id = state.session_id.clone();
+    let protocol_version = state.protocol_version.clone();
+    let has_config_auth = endpoint
+        .headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+    let mut auth_header = endpoint
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.authorization_header());
+    let mut attempts = 0;
+    let response = loop {
+        let mut builder = endpoint
+            .client
+            .post(endpoint.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .timeout(timeout)
+            .body(body.clone());
+        if let Some(session) = &session_id {
+            builder = builder.header("Mcp-Session-Id", session);
         }
-    }
-    let response = builder
-        .send()
-        .await
-        .map_err(|e| format!("MCP HTTP request `{method}` failed: {e}"))?;
+        if let Some(version) = &protocol_version {
+            builder = builder.header("MCP-Protocol-Version", version);
+        }
+        for (key, value) in endpoint.headers {
+            if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
+                builder = builder.header(key, value);
+            }
+        }
+        if let Some(auth) = auth_header.as_deref() {
+            if !has_config_auth {
+                builder = builder.header(reqwest::header::AUTHORIZATION, auth);
+            }
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| format!("MCP HTTP request `{method}` failed: {e}"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempts == 0 {
+            if let Some(oauth) = endpoint.oauth.as_deref() {
+                let www_authenticate = response
+                    .headers()
+                    .get(reqwest::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                auth_header = Some(
+                    oauth
+                        .handle_unauthorized(
+                            endpoint.client,
+                            www_authenticate.as_deref(),
+                            auth_header.as_deref(),
+                        )
+                        .await
+                        .map_err(|error| format!("MCP HTTP `{method}` OAuth failed: {error}"))?,
+                );
+                attempts += 1;
+                continue;
+            }
+        }
+        break response;
+    };
     let status = response.status();
     if let Some(session) = response
         .headers()
@@ -1591,6 +1847,7 @@ async fn http_rpc(
             headers: endpoint.headers.to_vec(),
             session_id: state.session_id.clone(),
             protocol_version: state.protocol_version.clone(),
+            oauth: endpoint.oauth.clone(),
         };
         read_sse_response(response, id, method, timeout, &reply_target, changes).await?
     } else {
@@ -1798,6 +2055,7 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
                 headers
             })
             .unwrap_or_default();
+        let oauth = oauth_config_from_entry(obj);
         let is_sse_kind = kind.contains("sse");
         let explicit_http = kind.contains("http") || is_sse_kind;
         if let Some(url) = url.filter(|_| command.is_none() || explicit_http) {
@@ -1815,6 +2073,7 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
                     url: Some(url),
                     headers,
                     transport,
+                    oauth,
                 });
             }
             continue;
@@ -1850,6 +2109,7 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
             url: None,
             headers: Vec::new(),
             transport: McpTransport::Stdio,
+            oauth: None,
         });
     }
     Ok(out)
@@ -2156,9 +2416,9 @@ fn connect_inner(
 ) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
     let connection = if let Some(url) = &config.url {
         if config.transport == McpTransport::Sse {
-            McpConnection::connect_sse(url, &config.headers)?
+            McpConnection::connect_sse(url, &config.headers, &config.name, config.oauth.as_ref())?
         } else {
-            McpConnection::connect_http(url, &config.headers)?
+            McpConnection::connect_http(url, &config.headers, &config.name, config.oauth.as_ref())?
         }
     } else {
         let launch = launch_for_program(&config.command, &config.args, config.env.clone())?;
@@ -2687,6 +2947,7 @@ mod tests {
             url: Some(format!("http://{addr}/mcp")),
             headers: vec![("Authorization".into(), "Bearer test".into())],
             transport: McpTransport::Http,
+            oauth: None,
         };
         let (connections, tools) =
             tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
@@ -2732,6 +2993,89 @@ mod tests {
             call.2.pointer("/params/name").and_then(Value::as_str),
             Some("echo")
         );
+    }
+
+    fn form_params(body: &str) -> HashMap<String, String> {
+        body.split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (
+                    crate::mcp_oauth::percent_decode(key),
+                    crate::mcp_oauth::percent_decode(value),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parses_oauth_server_config_variants() {
+        let root = std::env::temp_dir().join(format!(
+            "winc_complete_mcp_oauth_cfg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mcp.json");
+        fs::write(
+            &path,
+            r#"{
+              "mcpServers": {
+                "auth-string": { "url": "https://example.com/mcp", "auth": "oauth" },
+                "oauth-bool": { "url": "https://example.com/mcp", "oauth": true },
+                "oauth-object": {
+                  "type": "sse",
+                  "url": "https://example.com/sse",
+                  "oauth": {
+                    "clientId": "cid",
+                    "clientSecret": "sec",
+                    "authorizationUrl": "https://auth.example/authorize",
+                    "tokenUrl": "https://auth.example/token",
+                    "registrationUrl": "https://auth.example/register",
+                    "scopes": "read write",
+                    "redirectPort": 43123
+                  }
+                },
+                "oauth-scopes-array": { "url": "https://example.com/mcp", "oauth": { "scopes": ["a", "b"] } },
+                "plain": { "url": "https://example.com/mcp" },
+                "local": { "command": "node", "oauth": true }
+              }
+            }"#,
+        )
+        .unwrap();
+        let configs = parse_config_file(&path).unwrap();
+        let by_name = |name: &str| configs.iter().find(|config| config.name == name).unwrap();
+        assert_eq!(
+            by_name("auth-string").oauth,
+            Some(McpOAuthConfig::default())
+        );
+        assert_eq!(by_name("oauth-bool").oauth, Some(McpOAuthConfig::default()));
+        let object = by_name("oauth-object");
+        assert_eq!(object.transport, McpTransport::Sse);
+        let oauth = object.oauth.as_ref().unwrap();
+        assert_eq!(oauth.client_id.as_deref(), Some("cid"));
+        assert_eq!(oauth.client_secret.as_deref(), Some("sec"));
+        assert_eq!(
+            oauth.authorization_url.as_deref(),
+            Some("https://auth.example/authorize")
+        );
+        assert_eq!(
+            oauth.token_url.as_deref(),
+            Some("https://auth.example/token")
+        );
+        assert_eq!(
+            oauth.registration_url.as_deref(),
+            Some("https://auth.example/register")
+        );
+        assert_eq!(oauth.scopes, vec!["read".to_owned(), "write".to_owned()]);
+        assert_eq!(oauth.redirect_port, Some(43123));
+        assert_eq!(
+            by_name("oauth-scopes-array").oauth.as_ref().unwrap().scopes,
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(by_name("plain").oauth, None);
+        assert_eq!(by_name("local").oauth, None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2992,6 +3336,7 @@ mod tests {
             url: Some(format!("http://{addr}/sse")),
             headers: vec![("Authorization".into(), "Bearer sse-secret".into())],
             transport: McpTransport::Sse,
+            oauth: None,
         };
         let connect_config = config.clone();
         let (connections, tools) = tokio::task::spawn_blocking(move || {
@@ -3256,6 +3601,7 @@ mod tests {
             url: Some(format!("http://{addr}/mcp")),
             headers: vec![("Authorization".into(), "Bearer test".into())],
             transport: McpTransport::Http,
+            oauth: None,
         };
         let (connections, tools) =
             tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
@@ -3293,6 +3639,443 @@ mod tests {
         assert_eq!(reply_for(73).pointer("/error/code"), Some(&json!(-32601)));
         connection.stop();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_oauth_flow_discovers_registers_pkce_refreshes_and_persists_tokens() {
+        use tokio::io::AsyncWriteExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "winc_complete_mcp_oauth_flow_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let tokens_path = root.join("mcp-tokens.json");
+        let auth_url_path = root.join("auth-url.txt");
+        std::env::set_var("WINC_COMPLETE_MCP_OAUTH_NO_BROWSER", "1");
+        std::env::set_var("WINC_COMPLETE_MCP_TOKENS", &tokens_path);
+        std::env::set_var("WINC_COMPLETE_MCP_OAUTH_AUTH_URL_FILE", &auth_url_path);
+
+        let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let register_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let token_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let expected_challenge: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let access1_valid = Arc::new(AtomicBool::new(true));
+
+        let auth_task = tokio::spawn({
+            let register_bodies = register_bodies.clone();
+            let token_bodies = token_bodies.clone();
+            let expected_challenge = expected_challenge.clone();
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = auth_listener.accept().await else {
+                        break;
+                    };
+                    let register_bodies = register_bodies.clone();
+                    let token_bodies = token_bodies.clone();
+                    let expected_challenge = expected_challenge.clone();
+                    tokio::spawn(async move {
+                        let Some((headers, body)) = read_http_request(&mut socket).await else {
+                            return;
+                        };
+                        let request_line = headers.lines().next().unwrap_or("").to_owned();
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let respond = |value: &Value, status: &str| {
+                            let body = value.to_string();
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let response = match (method, path) {
+                            ("GET", "/.well-known/oauth-protected-resource") => respond(
+                                &json!({
+                                    "authorization_servers": [format!("http://{auth_addr}")],
+                                    "resource": format!("http://{mcp_addr}/mcp")
+                                }),
+                                "200 OK",
+                            ),
+                            ("GET", "/.well-known/oauth-authorization-server") => respond(
+                                &json!({
+                                    "authorization_endpoint": format!("http://{auth_addr}/authorize"),
+                                    "token_endpoint": format!("http://{auth_addr}/token"),
+                                    "registration_endpoint": format!("http://{auth_addr}/register"),
+                                    "scopes_supported": ["mcp:tools"],
+                                    "code_challenge_methods_supported": ["S256"]
+                                }),
+                                "200 OK",
+                            ),
+                            ("POST", "/register") => {
+                                if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                                    register_bodies.lock().unwrap().push(value);
+                                }
+                                respond(&json!({ "client_id": "dyn-client" }), "200 OK")
+                            }
+                            ("POST", "/token") => {
+                                token_bodies.lock().unwrap().push(body.clone());
+                                let params = form_params(&body);
+                                match params.get("grant_type").map(String::as_str) {
+                                    Some("authorization_code") => {
+                                        let challenge = expected_challenge.lock().unwrap().clone();
+                                        let verifier = params
+                                            .get("code_verifier")
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let computed = crate::mcp_oauth::pkce_challenge(&verifier);
+                                        let valid = params.get("code").map(String::as_str)
+                                            == Some("auth-code-1")
+                                            && params.get("client_id").map(String::as_str)
+                                                == Some("dyn-client")
+                                            && params.contains_key("redirect_uri")
+                                            && verifier.len() >= 43
+                                            && challenge.as_deref() == Some(computed.as_str());
+                                        if valid {
+                                            respond(
+                                                &json!({
+                                                    "access_token": "access-1",
+                                                    "token_type": "Bearer",
+                                                    "expires_in": 3600,
+                                                    "refresh_token": "refresh-1"
+                                                }),
+                                                "200 OK",
+                                            )
+                                        } else {
+                                            respond(
+                                                &json!({
+                                                    "error": "invalid_grant",
+                                                    "error_description": "pkce or code mismatch"
+                                                }),
+                                                "400 Bad Request",
+                                            )
+                                        }
+                                    }
+                                    Some("refresh_token") => {
+                                        let valid = params.get("refresh_token").map(String::as_str)
+                                            == Some("refresh-1")
+                                            && params.get("client_id").map(String::as_str)
+                                                == Some("dyn-client");
+                                        if valid {
+                                            respond(
+                                                &json!({
+                                                    "access_token": "access-2",
+                                                    "token_type": "Bearer",
+                                                    "expires_in": 3600,
+                                                    "refresh_token": "refresh-2"
+                                                }),
+                                                "200 OK",
+                                            )
+                                        } else {
+                                            respond(
+                                                &json!({ "error": "invalid_grant" }),
+                                                "400 Bad Request",
+                                            )
+                                        }
+                                    }
+                                    _ => respond(
+                                        &json!({ "error": "unsupported_grant_type" }),
+                                        "400 Bad Request",
+                                    ),
+                                }
+                            }
+                            _ => respond(&json!({ "error": "not_found" }), "404 Not Found"),
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        });
+
+        let mcp_task = tokio::spawn({
+            let access1_valid = access1_valid.clone();
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = mcp_listener.accept().await else {
+                        break;
+                    };
+                    let access1_valid = access1_valid.clone();
+                    tokio::spawn(async move {
+                        let Some((headers, body)) = read_http_request(&mut socket).await else {
+                            return;
+                        };
+                        let authorization = headers.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.trim().eq_ignore_ascii_case("authorization") {
+                                Some(value.trim().to_owned())
+                            } else {
+                                None
+                            }
+                        });
+                        let authorized = match authorization.as_deref() {
+                            Some("Bearer access-1") => access1_valid.load(Ordering::Acquire),
+                            Some("Bearer access-2") => true,
+                            _ => false,
+                        };
+                        if !authorized {
+                            let body = json!({ "error": "unauthorized" }).to_string();
+                            let response = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"http://{auth_addr}/.well-known/oauth-protected-resource\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
+                        let Ok(message) = serde_json::from_str::<Value>(&body) else {
+                            return;
+                        };
+                        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = message.get("id").cloned().unwrap_or(Value::Null);
+                        let response = match method {
+                            "initialize" => {
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": { "name": "oauth-mock", "version": "1.0.0" }
+                                    }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "notifications/initialized" => {
+                                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                            "tools/list" => {
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "echo",
+                                            "description": "Echo supplied text.",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "text": { "type": "string" } }
+                                            }
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "tools/call" => {
+                                let text = format!(
+                                    "echo: {}",
+                                    message
+                                        .pointer("/params/arguments/text")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                );
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "content": [{ "type": "text", "text": text }] }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            _ => {
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        });
+
+        let config = McpServerConfig {
+            name: "remote".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(format!("http://{mcp_addr}/mcp")),
+            headers: Vec::new(),
+            transport: McpTransport::Http,
+            oauth: Some(McpOAuthConfig::default()),
+        };
+        let connect_task = tokio::task::spawn_blocking({
+            let config = config.clone();
+            move || connect_servers(&[config], &std::env::temp_dir())
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let auth_url = loop {
+            if let Ok(text) = fs::read_to_string(&auth_url_path) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    break trimmed.to_owned();
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "OAuth authorization URL was not produced"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let parsed = reqwest::Url::parse(&auth_url).unwrap();
+        assert_eq!(parsed.path(), "/authorize");
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("dyn-client")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(params.get("scope").map(String::as_str), Some("mcp:tools"));
+        let state = params.get("state").cloned().unwrap();
+        let challenge = params.get("code_challenge").cloned().unwrap();
+        assert_eq!(challenge.len(), 43);
+        let redirect_uri = params.get("redirect_uri").cloned().unwrap();
+        assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+        assert!(redirect_uri.ends_with("/callback"));
+        *expected_challenge.lock().unwrap() = Some(challenge.clone());
+        let redirect = reqwest::Url::parse(&redirect_uri).unwrap();
+        let callback_addr = format!(
+            "{}:{}",
+            redirect.host_str().unwrap(),
+            redirect.port_or_known_default().unwrap()
+        );
+        let callback_target = format!("/callback?code=auth-code-1&state={state}");
+        let callback_response = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(callback_addr).unwrap();
+            let request = format!(
+                "GET {callback_target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        })
+        .await
+        .unwrap();
+        assert!(callback_response.contains("200 OK"));
+        assert!(callback_response.contains("Authorization complete. You can close this window."));
+
+        let (connections, tools) = connect_task.await.unwrap();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(tools.len(), 1);
+
+        let registrations = register_bodies.lock().unwrap().clone();
+        assert_eq!(registrations.len(), 1);
+        let registration = &registrations[0];
+        assert_eq!(registration["client_name"], "winc-complete");
+        assert_eq!(
+            registration["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+        assert_eq!(registration["response_types"], json!(["code"]));
+        assert_eq!(registration["token_endpoint_auth_method"], "none");
+        assert!(registration["redirect_uris"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("/callback"));
+        let requests = token_bodies.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let first = form_params(&requests[0]);
+        assert_eq!(
+            first.get("grant_type").map(String::as_str),
+            Some("authorization_code")
+        );
+        assert_eq!(first.get("code").map(String::as_str), Some("auth-code-1"));
+        assert_eq!(
+            first.get("client_id").map(String::as_str),
+            Some("dyn-client")
+        );
+        assert_eq!(
+            first.get("redirect_uri").map(String::as_str),
+            Some(redirect_uri.as_str())
+        );
+        let verifier = first.get("code_verifier").cloned().unwrap();
+        assert!(verifier.len() >= 43 && verifier.len() <= 128);
+        assert_eq!(crate::mcp_oauth::pkce_challenge(&verifier), challenge);
+
+        access1_valid.store(false, Ordering::Release);
+        let connection = connections[0].1.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            connection.call_tool("echo", json!({ "text": "hi" }))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(format_tool_result(&result).unwrap(), "echo: hi");
+        let requests = token_bodies.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let refresh = form_params(&requests[1]);
+        assert_eq!(
+            refresh.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            refresh.get("refresh_token").map(String::as_str),
+            Some("refresh-1")
+        );
+        assert_eq!(
+            refresh.get("client_id").map(String::as_str),
+            Some("dyn-client")
+        );
+
+        let saved = fs::read_to_string(&tokens_path).unwrap();
+        assert!(saved.contains("access-2"));
+        assert!(saved.contains("refresh-2"));
+        assert!(!saved.contains("client_secret"));
+        let saved_json: Value = serde_json::from_str(&saved).unwrap();
+        let entry = saved_json["tokens"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(entry["access_token"], json!("access-2"));
+        assert_eq!(entry["client_id"], json!("dyn-client"));
+        connections[0].1.stop();
+
+        let second_config = config.clone();
+        let (second_connections, second_tools) = tokio::task::spawn_blocking(move || {
+            connect_servers(&[second_config], &std::env::temp_dir())
+        })
+        .await
+        .unwrap();
+        assert_eq!(second_connections.len(), 1);
+        assert_eq!(second_tools.len(), 1);
+        assert_eq!(register_bodies.lock().unwrap().len(), 1);
+        assert_eq!(token_bodies.lock().unwrap().len(), 2);
+        second_connections[0].1.stop();
+
+        auth_task.abort();
+        mcp_task.abort();
+        std::env::remove_var("WINC_COMPLETE_MCP_OAUTH_NO_BROWSER");
+        std::env::remove_var("WINC_COMPLETE_MCP_TOKENS");
+        std::env::remove_var("WINC_COMPLETE_MCP_OAUTH_AUTH_URL_FILE");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

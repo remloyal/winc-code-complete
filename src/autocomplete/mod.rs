@@ -34,6 +34,7 @@ pub enum WorkerEvent {
         suffix: String,
         single_line: bool,
         cache_key: u64,
+        candidates: Vec<String>,
         result: Result<FimResponse, FimError>,
     },
     ChatDelta {
@@ -59,6 +60,23 @@ pub enum WorkerEvent {
     },
     McpCall {
         call_id: String,
+        result: Result<String, String>,
+    },
+    /// Background workspace embedding index build finished.
+    EmbeddingsReady {
+        generation: u64,
+        result: Result<crate::autocomplete::embeddings::EmbeddingIndex, String>,
+    },
+    /// `@codebase` semantic lookup finished.
+    CodebaseReady {
+        input: String,
+        result: Result<String, String>,
+    },
+    /// Next-edit prediction finished.
+    NextEdit {
+        document: u64,
+        revision: u64,
+        before: String,
         result: Result<String, String>,
     },
     Acp {

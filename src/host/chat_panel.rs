@@ -167,10 +167,13 @@ impl Engine {
     }
 
     fn refresh_chat_commands(&mut self) {
-        self.chat.session.custom_commands = commands::load_commands(self.workspace_root.as_deref())
-            .into_iter()
-            .map(|command| command.name)
+        let loaded = commands::load_commands(self.workspace_root.as_deref());
+        self.chat.session.custom_command_entries = loaded
+            .iter()
+            .map(|command| (command.name.clone(), command.description.clone()))
             .collect();
+        self.chat.session.custom_commands =
+            loaded.into_iter().map(|command| command.name).collect();
     }
 
     /// Handles chat-related Winc notifications; returns `true` if the message was consumed.
@@ -205,6 +208,16 @@ impl Engine {
                         .to_owned();
                     if id == Some(page::INPUT_ID) {
                         self.chat.session.draft = value;
+                        if self.chat.open {
+                            self.rpc.notify(
+                                "winc/update",
+                                json!({
+                                    "page": page::PAGE_ID,
+                                    "id": "slash_panel",
+                                    "node": page::slash_panel_node(&self.chat.session, self.locale)
+                                }),
+                            );
+                        }
                     } else if id == Some(page::HISTORY_SEARCH_ID) {
                         self.chat.session.history_query = value;
                         self.chat.session.history_limit = 8;
@@ -354,6 +367,79 @@ impl Engine {
             PendingRpcRequest::ChatGetEditor { purpose } => {
                 self.handle_chat_editor_result(purpose, msg);
             }
+            PendingRpcRequest::ChatPickModel { models } => {
+                if let Some(model) = msg
+                    .pointer("/result/index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| models.get(index as usize))
+                {
+                    self.chat.settings_draft.chat_model = model.clone();
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => format!("Chat model set to {model}."),
+                        UiLocale::Zh => format!("对话模型已设为 {model}。"),
+                    });
+                    self.render_chat_full();
+                }
+            }
+            PendingRpcRequest::EditorCommand { call_id, command } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let text = if let Some(err) = msg.get("error") {
+                    format!(
+                        "Error: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("command failed")
+                    )
+                } else {
+                    let ran = msg
+                        .pointer("/result/ran")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    format!("Editor command `{command}` ran: {ran}")
+                };
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
+            PendingRpcRequest::EditorKeys { call_id, keys } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let text = if let Some(err) = msg.get("error") {
+                    format!(
+                        "Error: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("sendKeys failed")
+                    )
+                } else {
+                    format!("Sent editor keys: {keys}")
+                };
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
+            PendingRpcRequest::NextEditGetSecret {
+                cfg,
+                document,
+                revision,
+                before,
+            } => {
+                let key = msg
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                    self.chat.next_edit_pending = false;
+                    self.next_edit_notice(match self.locale {
+                        UiLocale::En => "Next edit: missing API key for the chat model.",
+                        UiLocale::Zh => "下一处编辑：缺少对话模型的 API Key。",
+                    });
+                } else {
+                    self.spawn_next_edit(cfg, key, document, revision, before);
+                }
+            }
             PendingRpcRequest::ChatChooseFile { purpose } => {
                 self.handle_chat_choose_file(purpose, msg);
             }
@@ -397,7 +483,9 @@ impl Engine {
                 (before, after),
                 msg,
             ),
-            PendingRpcRequest::AgentRun { call_id } => self.on_agent_run_response(&call_id, msg),
+            PendingRpcRequest::AgentRun { call_id, command } => {
+                self.on_agent_run_response(&call_id, &command, msg)
+            }
             PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
             PendingRpcRequest::AgentHunkWrite {
                 abs,
@@ -674,6 +762,16 @@ impl Engine {
                     self.start_chat_export(id);
                 }
             }
+            "import_history" => {
+                if !busy {
+                    self.choose_history_file();
+                }
+            }
+            "pick_model" => {
+                if !busy {
+                    self.pick_chat_model();
+                }
+            }
             "todo_clear" => {
                 self.chat.todo_items.clear();
                 self.render_chat_full();
@@ -702,6 +800,11 @@ impl Engine {
             "attach_image" => {
                 if !busy {
                     self.choose_image_file();
+                }
+            }
+            "open_terminal" => {
+                if !busy {
+                    self.open_winc_terminal();
                 }
             }
             "send" => self.start_chat_turn(),
@@ -784,6 +887,50 @@ impl Engine {
                     if let Ok(i) = i_str.parse::<usize>() {
                         self.chat.session.remove_image(i);
                         self.render_chat_full();
+                    }
+                } else if let Some(rest) = id.strip_prefix("openpath:") {
+                    let mut parts = rest.splitn(3, ':');
+                    if let (Some(line), Some(column), Some(path)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        if let (Ok(line), Ok(column)) = (line.parse::<u64>(), column.parse::<u64>())
+                        {
+                            self.rpc.notify(
+                                "winc/openFile",
+                                json!({
+                                    "path": path,
+                                    "line": line.max(1),
+                                    "column": column.max(1),
+                                    "view": "text"
+                                }),
+                            );
+                        }
+                    }
+                } else if let Some(name) = id.strip_prefix("insertcmd:") {
+                    let text = format!("/{name} ");
+                    self.chat.session.show_help = false;
+                    self.chat.session.draft = text.clone();
+                    self.set_chat_input(&text);
+                    self.render_chat_full();
+                    self.focus_chat_input();
+                } else if id == "help_close" {
+                    self.chat.session.show_help = false;
+                    self.render_chat_full();
+                } else if let Some(conv_str) = id.strip_prefix("pinconv:") {
+                    if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        self.chat.session.toggle_pin_conversation(conv_id);
+                        self.render_chat_full();
+                    }
+                } else if let Some(idx_str) = id.strip_prefix("pinmsg:") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        self.chat.session.toggle_pin_message(idx);
+                        self.render_chat_full();
+                    }
+                } else if let Some(idx_str) = id.strip_prefix("branch:") {
+                    if !busy {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            self.branch_chat_at(idx);
+                        }
                     }
                 } else if let Some(idx_str) = id.strip_prefix("retry:") {
                     if let Ok(idx) = idx_str.parse::<usize>() {
@@ -937,6 +1084,39 @@ impl Engine {
 
     /// Exports the current conversation (or all conversations in history view) to a workspace
     /// file via `winc/writeFile` + `winc/keepChanges`.
+    fn open_winc_terminal(&mut self) {
+        if self.chat.winc_terminal_id.is_some() {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "A Winc terminal from this panel is already being tracked.",
+                UiLocale::Zh => "已在跟踪本面板打开的 Winc 终端。",
+            });
+            return;
+        }
+        let argv = if cfg!(windows) {
+            vec!["powershell.exe".to_owned()]
+        } else {
+            vec![std::env::var("SHELL").unwrap_or_else(|_| "bash".to_owned())]
+        };
+        let mut params = json!({
+            "argv": argv,
+            "title": "Winc Complete",
+            "show": true,
+            "save": "none"
+        });
+        if let Some(root) = &self.workspace_root {
+            params["cwd"] = json!({ "path": root.to_string_lossy().replace('\\', "/") });
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::TerminalOpen,
+            },
+        );
+        self.rpc.request(id, "winc/openTerminal", params);
+    }
+
     fn choose_image_file(&mut self) {
         let id = self.alloc_id();
         self.pending.insert(
@@ -960,6 +1140,49 @@ impl Engine {
                 "multiple": false
             }),
         );
+    }
+
+    fn choose_history_file(&mut self) {
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatChooseFile {
+                    purpose: super::ChatChooseFilePurpose::ImportHistory,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/chooseFile",
+            json!({
+                "title": match self.locale {
+                    UiLocale::En => "Import chat history JSON",
+                    UiLocale::Zh => "导入聊天历史 JSON",
+                },
+                "extensions": ["json"],
+                "multiple": false
+            }),
+        );
+    }
+
+    fn branch_chat_at(&mut self, idx: usize) {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
+            return;
+        }
+        if self.chat.session.branch_from_message(idx).is_some() {
+            self.chat_reset_acp();
+            self.chat.agent_always_allow.clear();
+            self.chat.history_mode = false;
+            self.chat.settings_mode = false;
+            self.set_chat_input("");
+            self.render_chat_full();
+            self.focus_chat_input();
+        }
     }
 
     fn handle_chat_choose_file(&mut self, purpose: super::ChatChooseFilePurpose, msg: &Value) {
@@ -1007,7 +1230,458 @@ impl Engine {
                     self.render_chat_full();
                 }
             }
-            super::ChatChooseFilePurpose::ImportHistory => {}
+            super::ChatChooseFilePurpose::ImportHistory => {
+                let path = msg
+                    .pointer("/result/paths/0")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match path {
+                    Some(path) => {
+                        let result = std::fs::metadata(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|meta| {
+                                if meta.len() > 10 * 1024 * 1024 {
+                                    Err("file is too large (max 10 MB)".to_owned())
+                                } else {
+                                    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                                }
+                            })
+                            .and_then(|text| self.chat.session.import_history_json(&text));
+                        match result {
+                            Ok(count) => {
+                                self.chat.session.last_error = None;
+                                self.chat.session.notice = Some(match self.locale {
+                                    UiLocale::En => {
+                                        format!("Imported {count} conversation(s).")
+                                    }
+                                    UiLocale::Zh => format!("已导入 {count} 个会话。"),
+                                });
+                            }
+                            Err(err) => {
+                                self.chat.session.last_error = Some(match self.locale {
+                                    UiLocale::En => format!("Import failed: {err}"),
+                                    UiLocale::Zh => format!("导入失败：{err}"),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(err) = msg.get("error") {
+                            let detail = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("file picker unavailable");
+                            self.chat.session.notice = Some(match self.locale {
+                                UiLocale::En => format!("Could not choose a file: {detail}"),
+                                UiLocale::Zh => format!("无法选择文件：{detail}"),
+                            });
+                        }
+                    }
+                }
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+        }
+    }
+
+    fn pick_chat_model(&mut self) {
+        let mut models: Vec<String> = Vec::new();
+        let current = self.chat.settings_draft.chat_model.trim().to_owned();
+        if !current.is_empty() {
+            models.push(current.clone());
+        }
+        for model in [
+            "deepseek-flash",
+            "deepseek-chat",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "claude-3-5-haiku-latest",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "codestral-latest",
+            "qwen2.5-coder:7b",
+        ] {
+            if !models.iter().any(|existing| existing == model) {
+                models.push(model.to_owned());
+            }
+        }
+        let selected = models
+            .iter()
+            .position(|model| model == &current)
+            .unwrap_or(0);
+        let items: Vec<Value> = models
+            .iter()
+            .map(|model| json!({ "label": model, "detail": "chat model" }))
+            .collect();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatPickModel {
+                    models: models.clone(),
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/showPick",
+            json!({
+                "title": match self.locale {
+                    UiLocale::En => "Choose chat model",
+                    UiLocale::Zh => "选择对话模型",
+                },
+                "items": items,
+                "placeholder": match self.locale {
+                    UiLocale::En => "Filter models…",
+                    UiLocale::Zh => "筛选模型…",
+                },
+                "selected": selected
+            }),
+        );
+    }
+
+    fn reveal_chat_node(&mut self, id: &str) {
+        let request_id = self.alloc_id();
+        self.pending.insert(
+            request_id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::Ignore,
+            },
+        );
+        self.rpc.request(
+            request_id,
+            "winc/reveal",
+            json!({ "page": page::PAGE_ID, "id": id, "place": "top" }),
+        );
+    }
+
+    fn document_for_abs_path(&self, abs_path: &str) -> Option<(u64, u64)> {
+        let target = abs_path.replace('\\', "/");
+        self.docs.iter().find_map(|(id, doc)| {
+            let path = doc.path.as_ref()?.to_string_lossy().replace('\\', "/");
+            if path.eq_ignore_ascii_case(&target) {
+                Some((*id, doc.revision))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn send_line_marks_for_path(&mut self, abs_path: &str, marks: Vec<Value>) {
+        let Some((document, revision)) = self.document_for_abs_path(abs_path) else {
+            return;
+        };
+        self.rpc.notify(
+            "winc/setLineMarks",
+            json!({
+                "document": document,
+                "revision": revision,
+                "marks": marks
+            }),
+        );
+    }
+
+    fn refresh_edited_line_marks(&mut self, abs_path: &str) {
+        let marks = self
+            .chat
+            .edited_paths
+            .iter()
+            .find(|file| file.abs == abs_path)
+            .map(|file| {
+                let mut marks = Vec::new();
+                for hunk in file.hunks.iter().filter(|hunk| hunk.active) {
+                    if hunk.orig_len == 0 && !hunk.new_lines.is_empty() {
+                        let start = hunk.orig_start + 1;
+                        let end = (start + hunk.new_lines.len()).max(start + 1);
+                        marks.push(json!({ "kind": "added", "start": start, "end": end }));
+                    } else if hunk.new_lines.is_empty() && hunk.orig_len > 0 {
+                        marks.push(json!({ "kind": "deleted", "start": hunk.orig_start + 1 }));
+                    } else {
+                        let start = hunk.orig_start + 1;
+                        let end = (start + hunk.new_lines.len().max(1)).max(start + 1);
+                        marks.push(json!({ "kind": "modified", "start": start, "end": end }));
+                    }
+                }
+                marks
+            })
+            .unwrap_or_default();
+        self.send_line_marks_for_path(abs_path, marks);
+    }
+
+    fn clear_all_edited_marks(&mut self) {
+        let paths: Vec<String> = self
+            .chat
+            .edited_paths
+            .iter()
+            .map(|file| file.abs.clone())
+            .collect();
+        for path in paths {
+            self.send_line_marks_for_path(&path, Vec::new());
+        }
+    }
+
+    fn next_edit_notice(&mut self, message: &str) {
+        self.rpc.show_notice(message);
+        if self.chat.open {
+            self.chat.session.notice = Some(message.to_owned());
+            self.render_chat_full();
+        }
+    }
+
+    pub(super) fn start_next_edit(&mut self) {
+        if self.chat.next_edit_pending {
+            return;
+        }
+        let Some(cursor) = self.cursor.clone() else {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: place the cursor in a text editor first.",
+                UiLocale::Zh => "下一处编辑：请先把光标放到文本编辑器中。",
+            });
+            return;
+        };
+        if cursor.has_selection || cursor.multi_cursor {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: place a single cursor (clear the selection) first.",
+                UiLocale::Zh => "下一处编辑：请先取消选区，只保留单个光标。",
+            });
+            return;
+        }
+        let Some(doc) = self.docs.get(cursor.document) else {
+            return;
+        };
+        if doc.read_only || doc.desynced {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: the file is read-only or out of sync.",
+                UiLocale::Zh => "下一处编辑：文件只读或文档未同步。",
+            });
+            return;
+        }
+        if doc.path.is_none() || self.workspace_root.is_none() {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: save the file inside a workspace folder first.",
+                UiLocale::Zh => "下一处编辑：请先把文件保存到工作区目录内。",
+            });
+            return;
+        }
+        let before = doc.rope.to_string();
+        if before.chars().count() > 60_000 {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: file is too large (max 60000 chars).",
+                UiLocale::Zh => "下一处编辑：文件过大（最多 6 万字符）。",
+            });
+            return;
+        }
+        let cfg = ChatModelConfig::resolve(&self.config);
+        if cfg.model.trim().is_empty() {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: configure a chat model first.",
+                UiLocale::Zh => "下一处编辑：请先配置对话模型。",
+            });
+            return;
+        }
+        let document = doc.id;
+        let revision = doc.revision;
+        self.chat.next_edit_pending = true;
+        match cfg.api_key_secret.clone() {
+            Some(key_name) => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::NextEditGetSecret {
+                            cfg,
+                            document,
+                            revision,
+                            before,
+                        },
+                    },
+                );
+                self.rpc.get_secret(id, &key_name);
+            }
+            None => self.spawn_next_edit(cfg, String::new(), document, revision, before),
+        }
+    }
+
+    fn spawn_next_edit(
+        &mut self,
+        cfg: ChatModelConfig,
+        api_key: String,
+        document: u64,
+        revision: u64,
+        before: String,
+    ) {
+        let Some(doc) = self.docs.get(document) else {
+            self.chat.next_edit_pending = false;
+            return;
+        };
+        if doc.revision != revision {
+            self.chat.next_edit_pending = false;
+            return;
+        }
+        let Some(path) = doc.path.clone() else {
+            self.chat.next_edit_pending = false;
+            return;
+        };
+        let Some(root) = self.workspace_root.clone() else {
+            self.chat.next_edit_pending = false;
+            return;
+        };
+        let display = path
+            .strip_prefix(&root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                crate::autocomplete::lsp_context::format_display_path(&path, Some(&root))
+            });
+        let (line, column) = self
+            .cursor
+            .as_ref()
+            .filter(|c| c.document == document)
+            .map(|c| (c.position.line, c.position.column))
+            .unwrap_or((1, 1));
+        let mut user = format!(
+            "File: {display}\nCursor: line {line}, column {column}\n\nCurrent file:\n```\n{before}\n```\n"
+        );
+        if let Some(terminal) = self.terminal_history.latest_text(800) {
+            user.push_str("\nRecent terminal output:\n");
+            user.push_str(&terminal);
+            user.push('\n');
+        }
+        let system = "You are a next-edit prediction engine inside the Winc editor. Given the current file and cursor position, propose the single most likely next edit. Return ONLY a patch in this exact format:\n*** Begin Patch\n*** Update File: <path>\n@@\n-old line\n+new line\n*** End Patch\nIf no edit is needed, reply exactly NO_EDIT.";
+        let messages = vec![
+            ChatMessage::new("system", system),
+            ChatMessage::new("user", user),
+        ];
+        let Some(client) = self.chat_client.clone() else {
+            self.chat.next_edit_pending = false;
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: HTTP client unavailable.",
+                UiLocale::Zh => "下一处编辑：HTTP 客户端不可用。",
+            });
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .chat_stream(&cfg, &api_key, &messages, None, |_| {})
+                .await
+                .map(|turn| turn.content)
+                .map_err(|err| format!("{}: {}", err.short_label(), err.detail()));
+            let _ = tx.send(WorkerEvent::NextEdit {
+                document,
+                revision,
+                before,
+                result,
+            });
+        });
+        self.next_edit_notice(match self.locale {
+            UiLocale::En => "Predicting next edit…",
+            UiLocale::Zh => "正在预测下一处编辑…",
+        });
+    }
+
+    pub(super) fn chat_next_edit_event(
+        &mut self,
+        document: u64,
+        revision: u64,
+        before: String,
+        result: Result<String, String>,
+    ) {
+        self.chat.next_edit_pending = false;
+        let Some(doc) = self.docs.get(document).cloned() else {
+            return;
+        };
+        if doc.revision != revision || doc.rope.chars().ne(before.chars()) {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit discarded: the document changed.",
+                UiLocale::Zh => "文档已变化，已丢弃下一处编辑建议。",
+            });
+            return;
+        }
+        let Some(path) = doc.path.clone() else {
+            return;
+        };
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            return;
+        };
+        let resolved = path.canonicalize().unwrap_or(path);
+        if !resolved.starts_with(&root_canon) {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: file is outside the workspace.",
+                UiLocale::Zh => "下一处编辑：文件不在工作区内。",
+            });
+            return;
+        }
+        let display = tools::display_rel(&root, &resolved);
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => {
+                self.next_edit_notice(&match self.locale {
+                    UiLocale::En => format!("Next edit failed: {err}"),
+                    UiLocale::Zh => format!("下一处编辑失败：{err}"),
+                });
+                return;
+            }
+        };
+        if text.trim().eq_ignore_ascii_case("NO_EDIT") {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "No next edit suggested.",
+                UiLocale::Zh => "模型认为暂不需要下一处编辑。",
+            });
+            return;
+        }
+        let Some(patch) = extract_patch_block(&text) else {
+            self.next_edit_notice(match self.locale {
+                UiLocale::En => "Next edit: the model did not return a patch block.",
+                UiLocale::Zh => "下一处编辑：模型没有返回补丁块。",
+            });
+            return;
+        };
+        let hunks = match tools::parse_apply_patch(patch) {
+            Ok((_, tools::PatchAction::Update { hunks, .. })) => hunks,
+            Ok(_) => {
+                self.next_edit_notice(match self.locale {
+                    UiLocale::En => "Next edit: only Update File patches are supported.",
+                    UiLocale::Zh => "下一处编辑：仅支持 Update File 补丁。",
+                });
+                return;
+            }
+            Err(err) => {
+                self.next_edit_notice(&match self.locale {
+                    UiLocale::En => format!("Next edit patch is invalid: {err}"),
+                    UiLocale::Zh => format!("下一处编辑补丁无效：{err}"),
+                });
+                return;
+            }
+        };
+        match tools::apply_patch_hunks(&before, &hunks) {
+            Ok(after) if after != before => {
+                let call = ToolCall {
+                    id: "next_edit".to_owned(),
+                    name: "next_edit".to_owned(),
+                    arguments: String::new(),
+                };
+                self.stage_write(call, &resolved, &display, Some(before), after);
+            }
+            Ok(_) => {
+                self.next_edit_notice(match self.locale {
+                    UiLocale::En => "Next edit proposed no changes.",
+                    UiLocale::Zh => "下一处编辑没有产生变更。",
+                });
+            }
+            Err(err) => {
+                self.next_edit_notice(&match self.locale {
+                    UiLocale::En => format!("Next edit patch did not apply: {err}"),
+                    UiLocale::Zh => format!("下一处编辑补丁无法应用：{err}"),
+                });
+            }
         }
     }
 
@@ -1358,6 +2032,17 @@ impl Engine {
             self.render_chat_full();
             return;
         }
+        if input.eq_ignore_ascii_case("/help") {
+            self.chat.session.show_help = true;
+            self.chat.session.draft.clear();
+            self.chat.session.last_error = None;
+            self.chat.session.notice = None;
+            self.set_chat_input("");
+            self.chat.history_mode = false;
+            self.render_chat_full();
+            self.reveal_chat_node("slash_panel");
+            return;
+        }
         if input.eq_ignore_ascii_case("/compact") {
             let result = self.chat.session.compact_current(2);
             self.chat.history_mode = false;
@@ -1381,6 +2066,75 @@ impl Engine {
             });
             self.render_chat_full();
             return;
+        }
+
+        if mentions::parse_mentions(&input)
+            .iter()
+            .any(|mention| matches!(mention, Mention::Codebase))
+        {
+            if let Some(pending) = &self.chat.codebase_lookup {
+                if pending.created.elapsed() < Duration::from_secs(20) {
+                    return;
+                }
+                self.chat.codebase_lookup = None;
+            }
+            if let (Some(cfg), Some(index)) =
+                (self.embedding_config(), self.embeddings_index.clone())
+            {
+                let query = input
+                    .split_whitespace()
+                    .filter(|token| !token.eq_ignore_ascii_case("@codebase"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let query = if query.trim().is_empty() {
+                    input.clone()
+                } else {
+                    query
+                };
+                self.chat.codebase_lookup = Some(crate::chat::PendingCodebaseLookup {
+                    input: input.clone(),
+                    created: Instant::now(),
+                });
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Searching codebase…".to_owned(),
+                    UiLocale::Zh => "正在检索代码库…".to_owned(),
+                });
+                let tx = self.worker_tx.clone();
+                let event_input = input.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = reqwest::Client::builder()
+                            .connect_timeout(Duration::from_secs(10))
+                            .timeout(Duration::from_secs(30))
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        let mut vectors = crate::autocomplete::embeddings::fetch_embeddings(
+                            &client,
+                            &cfg,
+                            &[query],
+                        )
+                        .await?;
+                        let vector = vectors
+                            .pop()
+                            .ok_or_else(|| "embedding response was empty".to_owned())?;
+                        let results = crate::autocomplete::embeddings::search(&index, &vector, 5);
+                        if results.is_empty() {
+                            Err("no matching codebase chunks found".to_owned())
+                        } else {
+                            Ok(crate::autocomplete::embeddings::format_results(
+                                &results, 9000,
+                            ))
+                        }
+                    }
+                    .await;
+                    let _ = tx.send(WorkerEvent::CodebaseReady {
+                        input: event_input,
+                        result,
+                    });
+                });
+                self.render_chat_full();
+                return;
+            }
         }
 
         if let Some(lookup) = &self.chat.symbol_lookup {
@@ -1509,6 +2263,38 @@ impl Engine {
         }
         self.chat.session.notice = None;
         self.begin_chat_turn(lookup.input, resolved);
+    }
+
+    pub(super) fn chat_codebase_event(&mut self, input: String, result: Result<String, String>) {
+        if !self
+            .chat
+            .codebase_lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.input == input)
+        {
+            return;
+        }
+        self.chat.codebase_lookup = None;
+        if self.chat.session.streaming || self.chat.agent_turn_active {
+            return;
+        }
+        let mut error = None;
+        match result {
+            Ok(code) => self.chat.session.attach_context(ContextItem {
+                label: "codebase".to_owned(),
+                code,
+                target: None,
+            }),
+            Err(err) => error = Some(err),
+        }
+        self.begin_chat_turn(input, Vec::new());
+        if let Some(err) = error {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!("@codebase: {err}"),
+                UiLocale::Zh => format!("@codebase：{err}"),
+            });
+            self.render_chat_full();
+        }
     }
 
     fn begin_chat_turn(&mut self, input: String, resolved_symbols: Vec<(String, ContextItem)>) {
@@ -1690,6 +2476,57 @@ impl Engine {
                         }
                     }
                 }
+                Mention::Codebase => {
+                    if self
+                        .chat
+                        .session
+                        .attached
+                        .iter()
+                        .any(|item| item.label == "codebase")
+                    {
+                        continue;
+                    }
+                    if self.config.embedding_model.trim().is_empty() {
+                        self.chat.session.notice = Some(match self.locale {
+                            UiLocale::En => {
+                                "Configure embeddingModel to enable semantic @codebase search."
+                                    .to_owned()
+                            }
+                            UiLocale::Zh => {
+                                "请先在设置中配置 embeddingModel 以启用 @codebase 语义检索。"
+                                    .to_owned()
+                            }
+                        });
+                    }
+                    continue;
+                }
+                Mention::Terminal => {
+                    let Some(text) = self.terminal_history.latest_text(12_000) else {
+                        self.chat.session.notice = Some(match self.locale {
+                            UiLocale::En => {
+                                "@terminal: no recent command output available.".to_owned()
+                            }
+                            UiLocale::Zh => "@terminal：暂无可用的命令输出。".to_owned(),
+                        });
+                        continue;
+                    };
+                    ContextItem {
+                        label: "terminal".to_owned(),
+                        code: text,
+                        target: None,
+                    }
+                }
+                Mention::Clipboard => match crate::chat::context_extras::read_clipboard_text() {
+                    Ok(text) => ContextItem {
+                        label: "clipboard".to_owned(),
+                        code: text,
+                        target: None,
+                    },
+                    Err(err) => {
+                        self.chat.session.notice = Some(format!("@clipboard: {err}"));
+                        continue;
+                    }
+                },
                 Mention::Image(path) => {
                     let resolved = match tools::resolve_path(&root, &path) {
                         Ok(path) => path,
@@ -2072,6 +2909,7 @@ impl Engine {
                     summary,
                 });
                 self.render_chat_full();
+                self.reveal_chat_node("approval_card");
                 return;
             }
             self.execute_tool_call(call, args);
@@ -2127,6 +2965,8 @@ impl Engine {
             "edit_file" | "create_file" => self.execute_write_tool(call, args),
             "apply_patch" => self.execute_patch_tool(call, args),
             "delete_file" | "move_file" => self.execute_delete_move_tool(call, args),
+            "run_editor_command" => self.execute_editor_command_tool(call, args),
+            "send_editor_keys" => self.execute_editor_keys_tool(call, args),
             "get_diagnostics" | "get_symbols" | "find_references" => {
                 self.execute_lsp_tool(call, args)
             }
@@ -2180,9 +3020,24 @@ impl Engine {
 
     pub(super) fn stop_mcp(&mut self) {
         self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
+        self.mcp_poll_at = None;
         self.chat.mcp_tools.clear();
         for (_, connection) in self.chat.mcp_connections.drain(..) {
             connection.stop();
+        }
+    }
+
+    pub(super) fn poll_mcp_changes(&mut self) {
+        let changed = self.chat.mcp_connections.iter().any(|(_, connection)| {
+            connection.take_tools_changed() || connection.take_resources_changed()
+        });
+        if changed {
+            log_debug!("mcp list_changed notification; reconnecting servers");
+            self.refresh_mcp();
+            return;
+        }
+        if !self.chat.mcp_connections.is_empty() {
+            self.mcp_poll_at = Some(Instant::now() + Duration::from_secs(2));
         }
     }
 
@@ -2200,6 +3055,8 @@ impl Engine {
         }
         self.chat.mcp_connections = connections;
         self.chat.mcp_tools = tools;
+        self.mcp_poll_at = (!self.chat.mcp_connections.is_empty())
+            .then(|| Instant::now() + Duration::from_secs(2));
         log_debug!(
             "mcp ready: {} servers, {} tools",
             self.chat.mcp_connections.len(),
@@ -2251,11 +3108,23 @@ impl Engine {
         if !self.chat.agent_turn_active {
             return;
         }
+        let connection_lost = result.as_ref().err().is_some_and(|err| {
+            let lower = err.to_ascii_lowercase();
+            lower.contains("closed")
+                || lower.contains("disconnected")
+                || lower.contains("ended")
+                || lower.contains("stopped")
+                || lower.contains("timed out")
+        });
         let text = match result {
             Ok(text) => text,
             Err(err) => format!("Error: {err}"),
         };
         self.append_agent_tool_result(&call_id, &text);
+        if connection_lost {
+            log_warn!("mcp connection lost during tool call; reconnecting");
+            self.refresh_mcp();
+        }
         self.process_next_tool_call();
     }
 
@@ -2507,6 +3376,65 @@ impl Engine {
             "winc/writeFile",
             json!({ "path": abs_path, "text": after }),
         );
+    }
+
+    fn execute_editor_command_tool(&mut self, call: ToolCall, args: Value) {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if command.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: command is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::EditorCommand {
+                    call_id: call.id.clone(),
+                    command: command.clone(),
+                },
+            },
+        );
+        self.rpc
+            .request(id, "winc/runCommand", json!({ "command": command }));
+    }
+
+    fn execute_editor_keys_tool(&mut self, call: ToolCall, args: Value) {
+        let keys = args
+            .get("keys")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if keys.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: keys is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        if keys.len() > 256 {
+            self.append_agent_tool_result(&call.id, "Error: keys is too long (max 256 bytes).");
+            self.process_next_tool_call();
+            return;
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::EditorKeys {
+                    call_id: call.id.clone(),
+                    keys: keys.clone(),
+                },
+            },
+        );
+        self.rpc
+            .request(id, "winc/sendKeys", json!({ "keys": keys }));
     }
 
     fn execute_delete_move_tool(&mut self, call: ToolCall, args: Value) {
@@ -2835,6 +3763,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 request: PendingRpcRequest::AgentRun {
                     call_id: call.id.clone(),
+                    command: command.clone(),
                 },
             },
         );
@@ -2880,9 +3809,29 @@ impl Engine {
             match tool {
                 "create_file" => format!("Created {display_path}"),
                 "apply_patch" => format!("Patched {display_path}"),
+                "next_edit" => format!("Applied next edit to {display_path}"),
                 _ => format!("Edited {display_path}"),
             }
         };
+        if msg.get("error").is_none() {
+            self.refresh_edited_line_marks(abs_path);
+        }
+        if tool == "next_edit" && msg.get("error").is_none() {
+            if let Some(idx) = self
+                .chat
+                .edited_paths
+                .iter()
+                .position(|file| file.abs == abs_path)
+            {
+                self.show_edited_diff(idx);
+            }
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Next edit staged — review the diff and keep or undo it.".to_owned()
+                }
+                UiLocale::Zh => "下一处编辑已暂存——请查看差异并选择保留或撤销。".to_owned(),
+            });
+        }
         if !self.chat.agent_turn_active {
             self.render_chat_full();
             return;
@@ -2891,10 +3840,7 @@ impl Engine {
         self.process_next_tool_call();
     }
 
-    fn on_agent_run_response(&mut self, call_id: &str, msg: &Value) {
-        if !self.chat.agent_turn_active {
-            return;
-        }
+    fn on_agent_run_response(&mut self, call_id: &str, command: &str, msg: &Value) {
         let text = if let Some(err) = msg.get("error") {
             format!(
                 "Error: {}",
@@ -2905,6 +3851,10 @@ impl Engine {
         } else {
             tools::format_run_result(msg.get("result").unwrap_or(&Value::Null))
         };
+        self.terminal_history.push(command, text.clone());
+        if !self.chat.agent_turn_active {
+            return;
+        }
         self.append_agent_tool_result(call_id, &text);
         self.process_next_tool_call();
     }
@@ -3049,6 +3999,7 @@ impl Engine {
                 (false, UiLocale::En) => "Reapplied one hunk in the staged file.".to_owned(),
                 (false, UiLocale::Zh) => "已恢复暂存文件中的一块修改。".to_owned(),
             });
+            self.refresh_edited_line_marks(abs);
         }
         self.render_chat_full();
     }
@@ -3070,6 +4021,7 @@ impl Engine {
             });
         } else {
             self.chat.edited_paths.retain(|file| file.abs != abs);
+            self.send_line_marks_for_path(abs, Vec::new());
             self.chat.session.last_error = None;
             self.chat.session.notice = Some(match self.locale {
                 UiLocale::En => "Reverted all changes to the file.".to_owned(),
@@ -3116,6 +4068,7 @@ impl Engine {
                 UiLocale::Zh => format!("保留/撤销修改失败：{detail}"),
             });
         } else {
+            self.clear_all_edited_marks();
             self.chat.edited_paths.clear();
             self.chat.session.last_error = None;
             self.chat.session.notice = Some(match (keep, self.locale) {
@@ -3376,6 +4329,13 @@ fn export_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn extract_patch_block(text: &str) -> Option<&str> {
+    let start = text.find("*** Begin Patch")?;
+    let rest = &text[start..];
+    let end = rest.find("*** End Patch")? + "*** End Patch".len();
+    Some(&rest[..end])
 }
 
 fn approval_policy_label(locale: UiLocale, policy: &str) -> &'static str {

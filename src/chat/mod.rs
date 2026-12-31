@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod commands;
+pub mod context_extras;
 pub mod cost;
 pub mod export;
 pub mod fetch;
@@ -91,6 +92,13 @@ pub struct PendingSymbolLookup {
     pub created: Instant,
 }
 
+/// Pending `@codebase` semantic retrieval lookup.
+#[derive(Debug)]
+pub struct PendingCodebaseLookup {
+    pub input: String,
+    pub created: Instant,
+}
+
 /// Result of an in-page "Test connection" request.
 #[derive(Debug, Clone)]
 pub enum ConnectionTest {
@@ -144,6 +152,12 @@ pub struct ChatRuntime {
     pub export_pending: bool,
     /// Pending LSP lookup for `@symbol:` mentions in the next user turn.
     pub symbol_lookup: Option<PendingSymbolLookup>,
+    /// Pending embedding retrieval for `@codebase` mentions in the next user turn.
+    pub codebase_lookup: Option<PendingCodebaseLookup>,
+    /// True while a next-edit prediction request is running.
+    pub next_edit_pending: bool,
+    /// Winc terminal id opened from the chat composer (for live `@terminal` context).
+    pub winc_terminal_id: Option<u64>,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -192,6 +206,9 @@ impl Default for ChatRuntime {
             connection_test_seq: 0,
             export_pending: false,
             symbol_lookup: None,
+            codebase_lookup: None,
+            next_edit_pending: false,
+            winc_terminal_id: None,
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,

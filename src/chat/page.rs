@@ -320,13 +320,18 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Export JSON",
         UiLocale::Zh => "导出 JSON",
     };
+    let import_json = match locale {
+        UiLocale::En => "Import JSON",
+        UiLocale::Zh => "导入 JSON",
+    };
     let export_row = json!({
         "type": "box",
         "direction": "row",
         "gap": 4,
         "children": [
             button("export_all_md", export_md, false, true, true, export_md),
-            button("export_json", export_json, false, true, true, export_json)
+            button("export_json", export_json, false, true, true, export_json),
+            button("import_history", import_json, false, true, true, import_json)
         ]
     });
     json!({
@@ -360,13 +365,18 @@ fn conversation_preview(conv: &crate::chat::session::Conversation, locale: UiLoc
 
 pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
     let mut children = Vec::new();
-    let filtered: Vec<_> = session
+    let mut filtered: Vec<_> = session
         .conversations
         .iter()
         .filter(|conv| {
             crate::chat::session::conversation_matches_query(conv, &session.history_query)
         })
         .collect();
+    filtered.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
     if session.conversations.is_empty() {
         children.push(muted_text(match locale {
             UiLocale::En => "No conversations",
@@ -390,16 +400,33 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Confirm delete",
         UiLocale::Zh => "确认删除",
     };
+    let pin_label = match locale {
+        UiLocale::En => "Pin",
+        UiLocale::Zh => "置顶",
+    };
+    let unpin_label = match locale {
+        UiLocale::En => "Unpin",
+        UiLocale::Zh => "取消置顶",
+    };
     let now = now_ms();
     let total = filtered.len();
     let limit = session.history_limit.max(1);
     for conv in filtered.into_iter().take(limit) {
         let current = conv.id == session.current().id;
         let marker = if current { "● " } else { "" };
+        let pin_marker = if conv.pinned { "📌 " } else { "" };
         let title = conv.title.clone();
         let preview = conversation_preview(conv, locale);
         let time = format_relative_time(conv.updated_at, now, locale);
         let mut actions = Vec::new();
+        actions.push(button(
+            &format!("pinconv:{}", conv.id),
+            if conv.pinned { unpin_label } else { pin_label },
+            false,
+            true,
+            true,
+            if conv.pinned { unpin_label } else { pin_label },
+        ));
         if session.pending_delete == Some(conv.id) {
             actions.push(button(
                 &format!("confirmdelconv:{}", conv.id),
@@ -439,7 +466,7 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
                     "children": [
                         button(
                             &format!("conv:{}", conv.id),
-                            &format!("{marker}{title}"),
+                            &format!("{marker}{pin_marker}{title}"),
                             current,
                             !current,
                             true,
@@ -626,7 +653,28 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             UiLocale::En => "Chat model (chatModel)",
             UiLocale::Zh => "对话模型（chatModel）",
         },
-        text_input("set_chat_model", &draft.chat_model, "deepseek-flash"),
+        json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                text_input("set_chat_model", &draft.chat_model, "deepseek-flash"),
+                button(
+                    "pick_model",
+                    match locale {
+                        UiLocale::En => "Pick",
+                        UiLocale::Zh => "选择",
+                    },
+                    false,
+                    true,
+                    true,
+                    match locale {
+                        UiLocale::En => "Pick a chat model from a list",
+                        UiLocale::Zh => "从列表中选择对话模型",
+                    }
+                )
+            ]
+        }),
         Some(match locale {
             UiLocale::En => "Empty uses the provider default.",
             UiLocale::Zh => "留空使用提供方默认模型。",
@@ -880,20 +928,42 @@ fn tool_call_card(call: &ToolCall) -> Value {
 
 fn tool_result_card(name: &str, content: &str) -> Value {
     let preview = clip_chars(content.trim_end(), 1200);
+    let mut children = vec![
+        json!({
+            "type": "text",
+            "spans": [
+                { "text": "result ", "dim": true },
+                { "text": name, "bold": true }
+            ]
+        }),
+        json!({ "type": "text", "mono": true, "muted": true, "text": preview }),
+    ];
+    let links = crate::host::path_links::extract_path_links(content, 4);
+    if !links.is_empty() {
+        let mut row = vec![muted_text("Open:")];
+        for link in links {
+            let id = format!("openpath:{}:{}:{}", link.line, link.column, link.path);
+            row.push(button(
+                &id,
+                &clip_chars(&link.label, 80),
+                false,
+                true,
+                true,
+                &link.label,
+            ));
+        }
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": row
+        }));
+    }
     json!({
         "type": "box",
         "style": "rail",
         "gap": 2,
-        "children": [
-            {
-                "type": "text",
-                "spans": [
-                    { "text": "result ", "dim": true },
-                    { "text": name, "bold": true }
-                ]
-            },
-            { "type": "text", "mono": true, "muted": true, "text": preview }
-        ]
+        "children": children
     })
 }
 
@@ -1013,6 +1083,60 @@ fn build_chat(
     {
         children.push(summary_card(summary, locale));
     }
+    let pinned_messages: Vec<(usize, &ChatMessage)> = current
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.pinned)
+        .collect();
+    if !pinned_messages.is_empty() {
+        let pin_title = match locale {
+            UiLocale::En => "Pinned messages",
+            UiLocale::Zh => "置顶消息",
+        };
+        let unpin_label = match locale {
+            UiLocale::En => "Unpin",
+            UiLocale::Zh => "取消置顶",
+        };
+        let mut rows = vec![muted_text(pin_title)];
+        for (idx, message) in pinned_messages.iter().take(6) {
+            let role = match message.role.as_str() {
+                "user" => match locale {
+                    UiLocale::En => "You",
+                    UiLocale::Zh => "你",
+                },
+                _ => "Winc Complete",
+            };
+            let preview = message
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            rows.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    muted_text(&format!("📌 {role}: {}", clip_chars(&preview, 60))),
+                    button(
+                        &format!("pinmsg:{idx}"),
+                        unpin_label,
+                        false,
+                        true,
+                        true,
+                        unpin_label
+                    )
+                ]
+            }));
+        }
+        children.push(json!({
+            "type": "box",
+            "id": "pinned_card",
+            "style": "card",
+            "gap": 4,
+            "children": rows
+        }));
+    }
     if current.messages.is_empty() && !session.streaming {
         children.push(muted_text(match (agent_mode, locale) {
             (false, UiLocale::En) => {
@@ -1059,6 +1183,22 @@ fn build_chat(
         UiLocale::En => "Regenerate from this reply",
         UiLocale::Zh => "从这条回复重新生成",
     };
+    let pin_msg_label = match locale {
+        UiLocale::En => "Pin",
+        UiLocale::Zh => "置顶",
+    };
+    let unpin_msg_label = match locale {
+        UiLocale::En => "Unpin",
+        UiLocale::Zh => "取消置顶",
+    };
+    let branch_label = match locale {
+        UiLocale::En => "Branch",
+        UiLocale::Zh => "分支",
+    };
+    let branch_tip = match locale {
+        UiLocale::En => "Start a new conversation from this message",
+        UiLocale::Zh => "从这条消息创建新对话分支",
+    };
 
     for (idx, msg) in current.messages.iter().enumerate() {
         match msg.role.as_str() {
@@ -1077,7 +1217,23 @@ fn build_chat(
                                     UiLocale::En => "You",
                                     UiLocale::Zh => "你",
                                 }),
-                                button(&format!("edit:{idx}"), edit_label, false, true, true, edit_tip)
+                                button(&format!("edit:{idx}"), edit_label, false, true, true, edit_tip),
+                                button(
+                                    &format!("pinmsg:{idx}"),
+                                    if msg.pinned { unpin_msg_label } else { pin_msg_label },
+                                    false,
+                                    true,
+                                    true,
+                                    if msg.pinned { unpin_msg_label } else { pin_msg_label }
+                                ),
+                                button(
+                                    &format!("branch:{idx}"),
+                                    branch_label,
+                                    false,
+                                    true,
+                                    true,
+                                    branch_tip
+                                )
                             ]
                         },
                         markdown(&format!("u{idx}"), &msg.content)
@@ -1104,6 +1260,30 @@ fn build_chat(
                         retry_msg_tip,
                     ));
                 }
+                header.push(button(
+                    &format!("pinmsg:{idx}"),
+                    if msg.pinned {
+                        unpin_msg_label
+                    } else {
+                        pin_msg_label
+                    },
+                    false,
+                    true,
+                    true,
+                    if msg.pinned {
+                        unpin_msg_label
+                    } else {
+                        pin_msg_label
+                    },
+                ));
+                header.push(button(
+                    &format!("branch:{idx}"),
+                    branch_label,
+                    false,
+                    true,
+                    true,
+                    branch_tip,
+                ));
                 let mut inner = vec![json!({
                     "type": "box",
                     "direction": "row",
@@ -1194,6 +1374,7 @@ fn build_chat(
         };
         children.push(json!({
             "type": "box",
+            "id": "approval_card",
             "style": "card",
             "gap": 8,
             "children": [
@@ -1335,6 +1516,193 @@ fn build_chat(
     })
 }
 
+fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static str)> {
+    match locale {
+        UiLocale::En => vec![
+            ("explain", "Explain attached code"),
+            ("fix", "Fix bugs in attached code"),
+            ("test", "Write unit tests for attached code"),
+            ("doc", "Add doc comments"),
+            ("refactor", "Refactor attached code"),
+            ("compact", "Summarize older messages locally"),
+            ("clear", "Clear the current conversation"),
+            ("help", "Show commands and mention syntax"),
+        ],
+        UiLocale::Zh => vec![
+            ("explain", "解释附加的代码"),
+            ("fix", "修复附加代码中的问题"),
+            ("test", "为附加代码编写单元测试"),
+            ("doc", "补充文档注释"),
+            ("refactor", "重构附加代码"),
+            ("compact", "本地压缩较早对话为摘要"),
+            ("clear", "清空当前对话"),
+            ("help", "显示可用命令与引用语法"),
+        ],
+    }
+}
+
+/// Command palette / `/help` card shown above the composer. The node always exists (with id
+/// `slash_panel`) so `winc/update` can refresh it on each input event.
+pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
+    let empty = json!({
+        "type": "box",
+        "id": "slash_panel",
+        "children": []
+    });
+    if session.streaming {
+        return empty;
+    }
+    let draft = session.draft.trim_start();
+    let show_help = session.show_help && draft.is_empty();
+    let command_fragment = draft.starts_with('/') && !draft.contains(char::is_whitespace);
+    if !show_help && !command_fragment {
+        return empty;
+    }
+    let mut children = Vec::new();
+    let builtins = builtin_command_descriptions(locale);
+    let close_label = match locale {
+        UiLocale::En => "Close",
+        UiLocale::Zh => "关闭",
+    };
+    if show_help {
+        children.push(bold_text(match locale {
+            UiLocale::En => "Slash commands",
+            UiLocale::Zh => "斜杠命令",
+        }));
+        for (name, description) in &builtins {
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &format!("/{name}"),
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
+        for (name, description) in &session.custom_command_entries {
+            let label = if description.trim().is_empty() {
+                format!("/{name}")
+            } else {
+                format!("/{name} — {}", clip_chars(description, 60))
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &format!("/{name}"),
+                        false,
+                        true,
+                        true,
+                        &label
+                    ),
+                    muted_text(&label)
+                ]
+            }));
+        }
+        children.push(muted_text(match locale {
+            UiLocale::En => {
+                "Mentions: @file:path[:start-end], @symbol:name, @image:path, @codebase, @terminal, @clipboard. Type / to filter commands."
+            }
+            UiLocale::Zh => {
+                "引用：@file:路径[:起-止]、@symbol:名称、@image:路径、@codebase、@terminal、@clipboard。输入 / 可筛选命令。"
+            }
+        }));
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [button("help_close", close_label, false, true, true, close_label)]
+        }));
+    } else {
+        let query = draft.to_ascii_lowercase();
+        let mut shown = 0usize;
+        for (name, description) in &builtins {
+            let full = format!("/{name}");
+            if !full.starts_with(&query) {
+                continue;
+            }
+            if shown >= 8 {
+                break;
+            }
+            shown += 1;
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
+        for (name, description) in &session.custom_command_entries {
+            let full = format!("/{name}");
+            if !full.starts_with(&query) {
+                continue;
+            }
+            if shown >= 8 {
+                break;
+            }
+            shown += 1;
+            let description = if description.trim().is_empty() {
+                match locale {
+                    UiLocale::En => "Custom command",
+                    UiLocale::Zh => "自定义命令",
+                }
+            } else {
+                description.as_str()
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{name}"),
+                        &full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
+        if shown == 0 {
+            children.push(muted_text(match locale {
+                UiLocale::En => "No matching commands",
+                UiLocale::Zh => "没有匹配的命令",
+            }));
+        }
+    }
+    json!({
+        "type": "box",
+        "id": "slash_panel",
+        "style": "card",
+        "gap": 2,
+        "children": children
+    })
+}
+
 fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
@@ -1383,15 +1751,17 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "gap": 2,
         "children": [muted_text(match locale {
             UiLocale::En => {
-                "Tip: /explain /fix …, @file:path or @file:path:10-20 references code, @image:path attaches an image, /clear resets."
+                "Tip: /help lists commands, @file:path[:lines] and @image:path add context, /clear resets."
             }
             UiLocale::Zh => {
-                "提示：/explain、/fix 等命令，@file:路径 或 @file:路径:10-20 引用代码，@image:路径 附加图片，/clear 清空。"
+                "提示：/help 查看命令，@file:路径[:行范围] 与 @image:路径 添加上下文，/clear 清空。"
             }
         })]
     }));
 
-    let mut command_list = "/explain /fix /test /doc /refactor /compact /clear".to_owned();
+    children.push(slash_panel_node(session, locale));
+
+    let mut command_list = "/explain /fix /test /doc /refactor /compact /clear /help".to_owned();
     if !session.custom_commands.is_empty() {
         let extra = session
             .custom_commands
@@ -1459,6 +1829,18 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             match locale {
                 UiLocale::En => "Attach an image (png/jpg/gif/webp) for the model",
                 UiLocale::Zh => "附加图片（png/jpg/gif/webp）发送给模型",
+            },
+        ),
+        icon_button(
+            "open_terminal",
+            "winc:terminal",
+            "",
+            false,
+            true,
+            true,
+            match locale {
+                UiLocale::En => "Open a Winc terminal and include its output with @terminal",
+                UiLocale::Zh => "打开 Winc 终端，其输出可通过 @terminal 引用",
             },
         ),
     ];

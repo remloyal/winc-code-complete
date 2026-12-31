@@ -30,14 +30,17 @@ async fn spawn_plugin() -> Plugin {
     ));
     let panel = base.with_extension("panel.json");
     let history = base.with_extension("history.json");
+    let embeddings = base.with_extension("embeddings.json");
     let _ = std::fs::remove_file(&panel);
     let _ = std::fs::remove_file(&history);
+    let _ = std::fs::remove_file(&embeddings);
     let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("WINC_COMPLETE_PANEL_SETTINGS", &panel)
         .env("WINC_COMPLETE_CHAT_HISTORY", &history)
+        .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings)
         .spawn()
         .expect("spawn plugin");
     let stdin = child.stdin.take().unwrap();
@@ -771,5 +774,165 @@ async fn e2e_custom_chat_only_gateway_falls_back_to_chat_completions() {
         .await;
     let _ = timeout(Duration::from_secs(5), plugin.child.wait()).await;
     plugin.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_multi_candidate_cycling_and_transform_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push(body);
+            let sse = concat!(
+                "data: {\"choices\":[{\"index\":0,\"text\":\"alpha()\"},{\"index\":1,\"text\":\"beta()\"}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"text\":\"\"},{\"index\":1,\"text\":\"\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut plugin = spawn_plugin().await;
+    let mut requests = Vec::new();
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/initialize",
+            "params": initialize_params(json!({
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "qwen2.5-coder:7b",
+                "template": "qwen-coder",
+                "contextSize": "compact",
+                "multiline": "auto",
+                "debounceMs": 50,
+                "candidates": 2,
+                "disabledLanguages": "markdown,plaintext",
+                "customApiKey": ""
+            }))
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "name": "main.rs",
+                "path": "C:\\tmp\\proj\\main.rs",
+                "language": "rust",
+                "readOnly": false,
+                "modified": false,
+                "text": "fn main() {\n    "
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "selections": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 2 }
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "trigger" }
+        }))
+        .await;
+    let first = plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"] == "alpha()"
+            },
+            &mut requests,
+        )
+        .await;
+    assert_eq!(first["params"]["text"], "alpha()");
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies[0]["n"], 2);
+    }
+
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "nextCandidate" }
+        }))
+        .await;
+    plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"] == "beta()"
+            },
+            &mut requests,
+        )
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "prevCandidate" }
+        }))
+        .await;
+    plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"] == "alpha()"
+            },
+            &mut requests,
+        )
+        .await;
+
+    // Transform-mode completion keeps LSP items except exact duplicate insertText.
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 910,
+            "method": "winc/completion",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "position": { "line": 2, "column": 5 },
+                "trigger": "invoked",
+                "items": [
+                    { "label": "alpha", "insertText": "alpha()" },
+                    { "label": "beta", "insertText": "beta" }
+                ]
+            }
+        }))
+        .await;
+    let reply = plugin.wait_response(910, &mut requests).await;
+    assert_eq!(reply["result"]["keep"], json!([1]));
+    assert_eq!(reply["result"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["result"]["items"][0]["insertText"], "alpha()");
+
+    let _ = plugin.shutdown().await;
     server.abort();
 }

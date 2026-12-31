@@ -6,6 +6,7 @@ mod host;
 mod i18n;
 mod logging;
 mod mcp;
+mod mcp_oauth;
 mod privacy;
 mod rpc;
 

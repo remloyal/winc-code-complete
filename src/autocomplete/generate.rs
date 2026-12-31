@@ -31,6 +31,8 @@ pub struct FimRequest {
     pub single_line: bool,
     pub max_bytes: usize,
     pub max_lines: usize,
+    /// Number of inline completion candidates to request (1-4).
+    pub candidates: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub struct TokenUsage {
 #[derive(Debug, Clone, Default)]
 pub struct FimResponse {
     pub text: String,
+    /// Additional completion candidates (when `candidates > 1` and supported).
+    pub candidates: Vec<String>,
     pub usage: Option<TokenUsage>,
     pub ttft_ms: Option<u64>,
     pub total_ms: u64,
@@ -228,6 +232,9 @@ impl FimClient {
             if let Some(s) = suffix.as_deref().filter(|s| !s.is_empty()) {
                 body["suffix"] = json!(s);
             }
+            if req.candidates > 1 {
+                body["n"] = json!(req.candidates.clamp(1, 4));
+            }
             body
         };
 
@@ -300,7 +307,8 @@ impl FimClient {
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ]);
-        let make_body = |with_reasoning_effort: bool| {
+        let want_candidates = req.candidates > 1;
+        let make_body = |with_reasoning_effort: bool, with_candidates: bool| {
             let mut body = json!({
                 "model": req.model,
                 "messages": &messages,
@@ -312,21 +320,31 @@ impl FimClient {
             if with_reasoning_effort {
                 body["reasoning_effort"] = json!("low");
             }
+            if with_candidates {
+                body["n"] = json!(req.candidates.clamp(1, 4));
+            }
             body
         };
-        let body = make_body(true);
-        match self
-            .post_and_parse(req, &endpoint, false, &body, started, on_partial)
-            .await
-        {
-            // Some strict gateways reject `reasoning_effort`; retry once without it.
-            Err(FimError::HttpStatus(400, _)) => {
-                let body = make_body(false);
-                self.post_and_parse(req, &endpoint, false, &body, started, on_partial)
-                    .await
-            }
-            other => other,
+        // Strict gateways may reject `reasoning_effort` or `n`; retry dropping them.
+        let mut attempts = vec![(true, want_candidates), (false, want_candidates)];
+        if want_candidates {
+            attempts.push((false, false));
+        } else {
+            attempts.dedup();
         }
+        let mut last_error = None;
+        for (reasoning, with_candidates) in attempts {
+            let body = make_body(reasoning, with_candidates);
+            match self
+                .post_and_parse(req, &endpoint, false, &body, started, on_partial)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error @ FimError::HttpStatus(400, _)) => last_error = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| FimError::Network("chat request failed".to_owned())))
     }
 
     /// Inline completion through Anthropic Messages: asks the chat model to continue the code
@@ -384,6 +402,7 @@ impl FimClient {
         .await?;
         Ok(FimResponse {
             text: accumulated,
+            candidates: Vec::new(),
             usage: turn.usage,
             ttft_ms,
             total_ms: started.elapsed().as_millis() as u64,
@@ -450,8 +469,14 @@ impl FimClient {
                 serde_json::from_str(&text).map_err(|e| FimError::Network(e.to_string()))?;
             let (parsed, usage) = extract_text_and_usage(&value);
             let total_ms = started.elapsed().as_millis() as u64;
+            let texts = extract_variant_texts(&value, req.candidates);
+            let primary = parsed
+                .or_else(|| texts.first().cloned())
+                .unwrap_or_default();
+            let candidates = texts.into_iter().skip(1).collect();
             return Ok(FimResponse {
-                text: parsed.unwrap_or_default(),
+                text: primary,
+                candidates,
                 usage,
                 ttft_ms: Some(total_ms),
                 total_ms,
@@ -462,6 +487,7 @@ impl FimClient {
         let mut stream = response.bytes_stream();
         let mut line_buf = Vec::<u8>::new();
         let mut accumulated = String::new();
+        let mut variant_bufs: Vec<String> = vec![String::new(); req.candidates.clamp(1, 4)];
         let mut usage: Option<TokenUsage> = None;
         let mut ttft_ms: Option<u64> = None;
         let mut emitted_partial = false;
@@ -519,9 +545,15 @@ impl FimClient {
                         StreamEvent::Done => break 'outer,
                         StreamEvent::Chunk {
                             delta,
+                            variant_deltas,
                             usage: chunk_usage,
                             done,
                         } => {
+                            for (index, text) in variant_deltas {
+                                if index > 0 && index < variant_bufs.len() {
+                                    variant_bufs[index].push_str(&text);
+                                }
+                            }
                             let now_stopped = push(delta, chunk_usage, on_partial);
                             if now_stopped {
                                 stopped_by_limit = true;
@@ -547,16 +579,28 @@ impl FimClient {
             let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
             if let StreamEvent::Chunk {
                 delta,
+                variant_deltas,
                 usage: chunk_usage,
                 ..
             } = parse_stream_line(&line, is_ollama_native)
             {
+                for (index, text) in variant_deltas {
+                    if index > 0 && index < variant_bufs.len() {
+                        variant_bufs[index].push_str(&text);
+                    }
+                }
                 let _ = push(delta, chunk_usage, on_partial);
             }
         }
 
+        let candidates = variant_bufs
+            .into_iter()
+            .skip(1)
+            .filter(|text| !text.trim().is_empty())
+            .collect();
         Ok(FimResponse {
             text: accumulated,
+            candidates,
             usage,
             ttft_ms,
             total_ms: started.elapsed().as_millis() as u64,
@@ -567,6 +611,7 @@ impl FimClient {
 enum StreamEvent {
     Chunk {
         delta: Option<String>,
+        variant_deltas: Vec<(usize, String)>,
         usage: Option<TokenUsage>,
         done: bool,
     },
@@ -588,7 +633,12 @@ fn parse_stream_line(line: &str, is_ollama: bool) -> StreamEvent {
             .map(str::to_owned);
         let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
         let usage = parse_ollama_usage(&val);
-        return StreamEvent::Chunk { delta, usage, done };
+        return StreamEvent::Chunk {
+            delta,
+            variant_deltas: Vec::new(),
+            usage,
+            done,
+        };
     }
 
     let Some(payload) = line.strip_prefix("data:") else {
@@ -605,11 +655,54 @@ fn parse_stream_line(line: &str, is_ollama: bool) -> StreamEvent {
         return StreamEvent::Ignore;
     };
     let (delta, usage) = extract_text_and_usage(&val);
+    let mut variant_deltas = Vec::new();
+    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
+        for (pos, choice) in choices.iter().enumerate() {
+            let index = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(pos as u64) as usize;
+            let text = choice
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| choice.pointer("/delta/content").and_then(Value::as_str))
+                .or_else(|| choice.pointer("/message/content").and_then(Value::as_str));
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                variant_deltas.push((index, text.to_owned()));
+            }
+        }
+    }
     StreamEvent::Chunk {
         delta,
+        variant_deltas,
         usage,
         done: false,
     }
+}
+
+fn extract_variant_texts(val: &Value, count: usize) -> Vec<String> {
+    let mut out = vec![String::new(); count.clamp(1, 4)];
+    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
+        for (pos, choice) in choices.iter().enumerate() {
+            let index = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(pos as u64) as usize;
+            if index >= out.len() {
+                continue;
+            }
+            let text = choice
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| choice.pointer("/delta/content").and_then(Value::as_str))
+                .or_else(|| choice.pointer("/message/content").and_then(Value::as_str))
+                .unwrap_or("");
+            if !text.is_empty() {
+                out[index].push_str(text);
+            }
+        }
+    }
+    out
 }
 
 fn extract_text_and_usage(val: &Value) -> (Option<String>, Option<TokenUsage>) {
@@ -625,7 +718,13 @@ fn extract_text_and_usage(val: &Value) -> (Option<String>, Option<TokenUsage>) {
                 .and_then(Value::as_str)
         })
         .or_else(|| val.get("response").and_then(Value::as_str))
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            extract_variant_texts(val, 1)
+                .into_iter()
+                .next()
+                .filter(|text| !text.is_empty())
+        });
     let usage = parse_openai_usage(val.get("usage")).or_else(|| parse_ollama_usage(val));
     (delta, usage)
 }
