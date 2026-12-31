@@ -894,6 +894,7 @@ impl Engine {
                 } else {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
+                    self.chat.settings_tab = 0;
                     self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                     self.chat.connection_test = None;
                     self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
@@ -1078,6 +1079,11 @@ impl Engine {
                                 }),
                             );
                         }
+                    }
+                } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
+                    if let Ok(tab) = tab_str.parse::<usize>() {
+                        self.chat.settings_tab = tab.min(4);
+                        self.render_chat_full();
                     }
                 } else if let Some(name) = id.strip_prefix("insertcmd:") {
                     let text = format!("/{name} ");
@@ -2565,6 +2571,7 @@ impl Engine {
             pending_approval: pending,
             edited_paths: &self.chat.edited_paths,
             settings_draft,
+            settings_tab: self.chat.settings_tab,
             has_overrides: self
                 .panel_settings
                 .as_ref()

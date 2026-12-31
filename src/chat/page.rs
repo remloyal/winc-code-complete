@@ -309,6 +309,8 @@ pub struct ChatViewOptions<'a> {
     pub pending_approval: Option<(&'a str, &'a str)>,
     pub edited_paths: &'a [EditedFile],
     pub settings_draft: Option<&'a SettingsDraft>,
+    /// Active category tab in the in-page settings view (0..=4).
+    pub settings_tab: usize,
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
@@ -543,30 +545,11 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "children": top_children
     })];
     if !opts.history_mode && !opts.settings_mode {
-        let mode_label = match (opts.agent_mode, locale) {
-            (true, UiLocale::En) => "Mode: Agent",
-            (false, UiLocale::En) => "Mode: Chat",
-            (true, UiLocale::Zh) => "模式：Agent",
-            (false, UiLocale::Zh) => "模式：Chat",
-        };
-        let mode_tip = match locale {
-            UiLocale::En => "Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals)",
-            UiLocale::Zh => "Chat：纯对话，不调用工具；Agent：可读写文件、运行命令、使用 MCP（需审批）",
-        };
-        let mut mode_button = button(
-            "mode",
-            mode_label,
-            opts.agent_mode,
-            !opts.agent_mode,
-            true,
-            mode_tip,
-        );
-        mode_button["disabled"] = json!(disabled);
         children.push(json!({
             "type": "box",
             "direction": "row",
             "gap": 4,
-            "children": [mode_button, muted_text(opts.model_label)]
+            "children": [muted_text(opts.model_label)]
         }));
         let search = chat_search();
         if search.open {
@@ -937,6 +920,25 @@ fn settings_section(title: &str, body: Vec<Value>) -> Value {
     })
 }
 
+fn settings_tab_titles(locale: UiLocale) -> [&'static str; 5] {
+    match locale {
+        UiLocale::En => [
+            "Model & service",
+            "Inline completion",
+            "Embeddings",
+            "Agent & context",
+            "Project rules",
+        ],
+        UiLocale::Zh => [
+            "模型与服务",
+            "行内补全",
+            "嵌入检索",
+            "Agent 与上下文",
+            "项目规则",
+        ],
+    }
+}
+
 fn text_input(id: &str, value: &str, placeholder: &str) -> Value {
     json!({
         "type": "input",
@@ -1006,6 +1008,7 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
     }));
 
     // 1. Model & service
+    let tab_titles = settings_tab_titles(locale);
     let mut model = Vec::new();
     model.push(field_group(
         match locale {
@@ -1162,14 +1165,6 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             button("api_key_help", key_label, false, true, true, key_label)
         ]
     }));
-    children.push(settings_section(
-        match locale {
-            UiLocale::En => "Model & service",
-            UiLocale::Zh => "模型与服务",
-        },
-        model,
-    ));
-
     // 2. Inline completion (FIM)
     let mut fim = Vec::new();
     fim.push(field_group(
@@ -1288,14 +1283,6 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             UiLocale::Zh => "默认关闭，因为剪贴板可能含敏感内容",
         }
     }));
-    children.push(settings_section(
-        match locale {
-            UiLocale::En => "Inline completion (FIM)",
-            UiLocale::Zh => "行内补全（FIM）",
-        },
-        fim,
-    ));
-
     // 3. Embeddings & semantic search
     let embeddings = vec![
         field_group(
@@ -1328,14 +1315,6 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             None,
         ),
     ];
-    children.push(settings_section(
-        match locale {
-            UiLocale::En => "Embeddings & semantic search",
-            UiLocale::Zh => "嵌入与语义检索",
-        },
-        embeddings,
-    ));
-
     // 4. Agent & context
     let mut agent = Vec::new();
     agent.push(field_group(
@@ -1445,32 +1424,51 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             UiLocale::Zh => "0 表示按模型名启发式判断；同时用于裁剪过旧历史以适配预算。",
         }),
     ));
-    children.push(settings_section(
-        match locale {
-            UiLocale::En => "Agent & context",
-            UiLocale::Zh => "Agent 与上下文",
-        },
-        agent,
-    ));
-
     // 5. Rules
-    children.push(settings_section(
+    let rules = vec![field_group(
         match locale {
-            UiLocale::En => "Project rules",
-            UiLocale::Zh => "项目规则",
+            UiLocale::En => "Rules file (rulesFile)",
+            UiLocale::Zh => "规则文件（rulesFile）",
         },
-        vec![field_group(
-            match locale {
-                UiLocale::En => "Rules file (rulesFile)",
-                UiLocale::Zh => "规则文件（rulesFile）",
-            },
-            text_input("set_rules_file", &draft.rules_file, "AGENTS.md"),
-            Some(match locale {
-                UiLocale::En => "Empty auto-loads AGENTS.md and .winc-complete/rules/*.md (frontmatter globs supported).",
-                UiLocale::Zh => "留空自动读取 AGENTS.md 与 .winc-complete/rules/*.md（支持 frontmatter globs）。",
-            }),
-        )],
-    ));
+        text_input("set_rules_file", &draft.rules_file, "AGENTS.md"),
+        Some(match locale {
+            UiLocale::En => "Empty auto-loads AGENTS.md and .winc-complete/rules/*.md (frontmatter globs supported).",
+            UiLocale::Zh => "留空自动读取 AGENTS.md 与 .winc-complete/rules/*.md（支持 frontmatter globs）。",
+        }),
+    )];
+
+    let active_tab = opts.settings_tab.min(tab_titles.len() - 1);
+    let mut tab_buttons = Vec::new();
+    for (index, title) in tab_titles.iter().enumerate() {
+        let active = index == active_tab;
+        tab_buttons.push(button(
+            &format!("settings_tab:{index}"),
+            title,
+            active,
+            !active,
+            true,
+            title,
+        ));
+    }
+    children.push(json!({
+        "type": "box",
+        "id": "settings_tabs",
+        "direction": "row",
+        "gap": 4,
+        "children": tab_buttons
+    }));
+    let sections = [
+        (tab_titles[0], model),
+        (tab_titles[1], fim),
+        (tab_titles[2], embeddings),
+        (tab_titles[3], agent),
+        (tab_titles[4], rules),
+    ];
+    let (title, body) = sections
+        .into_iter()
+        .nth(active_tab)
+        .unwrap_or_else(|| (tab_titles[0], Vec::new()));
+    children.push(settings_section(title, body));
 
     children.push(muted_text(match locale {
         UiLocale::En => "All non-secret settings are saved locally in panel-settings.json. API keys stay in the Winc credential store — set them in Winc → Settings → Plugins → Winc Complete.",
@@ -2841,8 +2839,8 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         (false, UiLocale::Zh) => "模式：Chat",
     };
     let mode_tip = match locale {
-        UiLocale::En => "Switch between Chat and Agent (tool calling)",
-        UiLocale::Zh => "在 Chat 与 Agent（工具调用）之间切换",
+        UiLocale::En => "Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals)",
+        UiLocale::Zh => "Chat：纯对话，不调用工具；Agent：可读写文件、运行命令、使用 MCP（需审批）",
     };
     let mut mode_button = button(
         "mode",
@@ -3084,6 +3082,7 @@ mod tests {
             pending_approval: None,
             edited_paths: &[],
             settings_draft: None,
+            settings_tab: 0,
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
@@ -3186,18 +3185,33 @@ mod tests {
             serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
         };
         assert!(text.contains("settings_form"));
+        assert!(text.contains("settings_tabs"));
+        assert!(text.contains("settings_tab:0"));
         assert!(text.contains("set_provider"));
         assert!(text.contains("set_chat_model"));
-        assert!(text.contains("set_auto_context"));
-        assert!(text.contains("set_backend"));
         assert!(text.contains("save_settings"));
         assert!(text.contains("reset_settings"));
         assert!(text.contains("api_key_help"));
         assert!(text.contains("\"id\":\"test_connection\""));
         assert!(!text.contains("\"id\":\"input\""));
+        assert!(!text.contains("set_auto_context"));
         assert!(!text.contains("set_acp_command"));
 
         draft.agent_backend = "acp".into();
+        let text = {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.settings_mode = true;
+            opts.settings_tab = 3;
+            opts.settings_draft = Some(&draft);
+            opts.has_overrides = true;
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("set_backend"));
+        assert!(text.contains("set_auto_context"));
+        assert!(text.contains("set_acp_agent"));
+        assert!(text.contains("set_acp_command"));
+        assert!(text.contains("正在使用页面设置"));
+
         let error = ConnectionTest::Error("HTTP 401: bad key".into());
         let text = {
             let mut opts = base_opts("m", UiLocale::Zh);
@@ -3207,8 +3221,6 @@ mod tests {
             opts.connection_test = Some(&error);
             serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
         };
-        assert!(text.contains("set_acp_agent"));
-        assert!(text.contains("set_acp_command"));
         assert!(text.contains("正在使用页面设置"));
         assert!(text.contains("连接失败：HTTP 401: bad key"), "{text}");
         assert!(text.contains("\"tone\":\"error\""), "{text}");

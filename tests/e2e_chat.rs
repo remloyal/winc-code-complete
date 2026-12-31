@@ -1538,15 +1538,30 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
         })
         .await;
     let text = settings.to_string();
+    assert!(text.contains("settings_tabs"), "{text}");
+    assert!(text.contains("settings_tab:0"), "{text}");
     assert!(text.contains("set_provider"), "{text}");
     assert!(text.contains("set_chat_model"), "{text}");
-    assert!(text.contains("set_auto_context"), "{text}");
-    assert!(text.contains("set_backend"), "{text}");
     assert!(text.contains("save_settings"), "{text}");
     assert!(text.contains("reset_settings"), "{text}");
     assert!(text.contains("api_key_help"), "{text}");
     assert!(!text.contains("\"id\":\"input\""), "{text}");
+    assert!(!text.contains("set_auto_context"), "{text}");
     assert!(!text.contains("set_acp_command"), "{text}");
+
+    // Switch to the Agent tab: backend/approval/auto-context controls live there.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("set_auto_context")
+            && msg.to_string().contains("set_backend")
+    })
+    .await;
 
     // Changing backend to ACP reveals the ACP agent fields.
     host.send(json!({
@@ -1625,7 +1640,18 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     let text = reopened.to_string();
     assert!(text.contains("Using page settings"), "{text}");
     assert!(text.contains("page-model"), "{text}");
-    assert!(text.contains("set_acp_command"), "{text}");
+    assert!(!text.contains("set_acp_command"), "{text}");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("set_acp_command")
+    })
+    .await;
 
     host.send(json!({
         "jsonrpc": "2.0",
@@ -3525,14 +3551,55 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         })
         .await;
     let settings_text = settings.to_string();
+    assert!(settings_text.contains("settings_tabs"), "{settings_text}");
+    assert!(settings_text.contains("settings_tab:0"), "{settings_text}");
+    assert!(settings_text.contains("Model & service"), "{settings_text}");
     for id in [
         "set_provider",
         "set_chat_model",
         "set_base_url",
         "set_model",
         "set_config_file",
+        "test_connection",
+        "api_key_help",
+    ] {
+        assert!(settings_text.contains(id), "missing {id}: {settings_text}");
+    }
+    for id in [
         "set_embedding_model",
-        "set_embedding_base_url",
+        "set_template",
+        "set_backend",
+        "set_rules_file",
+    ] {
+        assert!(!settings_text.contains(id), "unexpected off-tab {id}");
+    }
+    for (id, value) in [
+        ("set_model", "fim-model"),
+        ("set_config_file", ".winc-complete/config.json"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+
+    // Tab 1: inline completion (FIM).
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:1" }
+    }))
+    .await;
+    let fim_tab = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Inline completion")
+        })
+        .await;
+    let fim_text = fim_tab.to_string();
+    for id in [
         "set_template",
         "set_context_size",
         "set_multiline",
@@ -3541,25 +3608,9 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         "set_disabled_languages",
         "set_terminal_context",
         "set_clipboard_context",
-        "set_context_window",
-        "set_always_allow_tools",
-        "set_approval",
-        "set_auto_context",
-        "set_backend",
-        "set_rules_file",
     ] {
-        assert!(settings_text.contains(id), "missing {id}: {settings_text}");
+        assert!(fim_text.contains(id), "missing {id}: {fim_text}");
     }
-    for heading in [
-        "Model & service",
-        "Inline completion (FIM)",
-        "Embeddings & semantic search",
-        "Agent & context",
-        "Project rules",
-    ] {
-        assert!(settings_text.contains(heading), "missing section {heading}");
-    }
-
     for (id, value) in [
         ("set_template", json!(2)),
         ("set_context_size", json!(2)),
@@ -3577,14 +3628,74 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
             .await;
     }
     for (id, value) in [
-        ("set_model", "fim-model"),
         ("set_debounce_ms", "120"),
         ("set_candidates", "3"),
-        ("set_context_window", "32000"),
         ("set_disabled_languages", "markdown, plaintext, toml"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+
+    // Tab 2: embeddings.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
+    }))
+    .await;
+    let embed_tab = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Embeddings")
+        })
+        .await;
+    let embed_text = embed_tab.to_string();
+    assert!(embed_text.contains("set_embedding_model"), "{embed_text}");
+    assert!(
+        embed_text.contains("set_embedding_base_url"),
+        "{embed_text}"
+    );
+    for (id, value) in [
         ("set_embedding_model", "text-embed"),
         ("set_embedding_base_url", "http://127.0.0.1:9/v1"),
-        ("set_config_file", ".winc-complete/config.json"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+
+    // Tab 3: Agent & context.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+    }))
+    .await;
+    let agent_tab = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Agent & context")
+        })
+        .await;
+    let agent_text = agent_tab.to_string();
+    for id in [
+        "set_backend",
+        "set_approval",
+        "set_always_allow_tools",
+        "set_auto_context",
+        "set_context_window",
+    ] {
+        assert!(agent_text.contains(id), "missing {id}: {agent_text}");
+    }
+    for (id, value) in [
+        ("set_context_window", "32000"),
         ("set_always_allow_tools", "edit_file, run_command"),
     ] {
         host.send(json!({
@@ -3594,6 +3705,20 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         }))
         .await;
     }
+
+    // Tab 4: project rules.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:4" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Project rules")
+            && msg.to_string().contains("set_rules_file")
+    })
+    .await;
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",

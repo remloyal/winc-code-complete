@@ -232,6 +232,8 @@ pub struct ChatRuntime {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
+    /// Active category tab in the in-page settings view (0..=4).
+    pub settings_tab: usize,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
@@ -294,6 +296,7 @@ impl Default for ChatRuntime {
             settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
                 &crate::config::PluginConfig::default(),
             ),
+            settings_tab: 0,
             connection_test: None,
             connection_test_seq: 0,
             export_pending: false,
