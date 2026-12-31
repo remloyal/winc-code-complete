@@ -298,11 +298,9 @@ impl Engine {
                     });
                     self.rpc.show_notice(match self.locale {
                         UiLocale::En => {
-                            "Winc Complete: could not open the panel automatically — use the tab bar chat button."
+                            "Could not open the panel automatically — use the tab bar chat button."
                         }
-                        UiLocale::Zh => {
-                            "Winc Complete：无法自动打开面板，请点击标签栏的对话按钮。"
-                        }
+                        UiLocale::Zh => "无法自动打开面板，请点击标签栏的对话按钮。",
                     });
                     if self.chat.open {
                         self.render_chat_full();
@@ -524,10 +522,8 @@ impl Engine {
             // Winc 0.4.0 has no `winc/showPage`: the action still attaches context / starts the
             // turn, but the user has to open the panel from the tab bar button.
             self.rpc.show_notice(match self.locale {
-                UiLocale::En => {
-                    "Winc Complete: open the panel with the chat button on the tab bar."
-                }
-                UiLocale::Zh => "Winc Complete：请点击标签栏的对话按钮打开面板。",
+                UiLocale::En => "Open the panel with the chat button on the tab bar.",
+                UiLocale::Zh => "请点击标签栏的对话按钮打开面板。",
             });
             return;
         }

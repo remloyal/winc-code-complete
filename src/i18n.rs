@@ -54,25 +54,23 @@ impl UiLocale {
 
     pub fn notice_protected_file(self) -> &'static str {
         match self {
-            Self::En => "Winc Complete: this file is protected and is not sent to the model",
-            Self::Zh => "Winc Complete：该文件受保护，不会发送给模型",
+            Self::En => "This file is protected and is not sent to the model",
+            Self::Zh => "该文件受保护，不会发送给模型",
         }
     }
 
     pub fn notice_upgrade(self) -> &'static str {
         match self {
-            Self::En => "Winc Complete needs a newer Winc with inline ghost-text support",
-            Self::Zh => "Winc Complete 需要支持行内补全的新版 Winc",
+            Self::En => "Needs a newer Winc with inline ghost-text support",
+            Self::Zh => "需要支持行内补全的新版 Winc",
         }
     }
 
     pub fn notice_missing_key(self, provider: &str) -> String {
         match self {
-            Self::En => format!(
-                "Winc Complete: add the {provider} API key in Settings → Plugins → Winc Complete"
-            ),
+            Self::En => format!("Add the {provider} API key in Settings → Plugins → Winc Complete"),
             Self::Zh => {
-                format!("Winc Complete：请在 设置 → 插件 → Winc Complete 中填写 {provider} API Key")
+                format!("请在 设置 → 插件 → Winc Complete 中填写 {provider} API Key")
             }
         }
     }
@@ -93,12 +91,8 @@ impl UiLocale {
             },
         };
         match self {
-            Self::En => format!(
-                "Winc Complete: set {what} for {provider} in Settings → Plugins → Winc Complete"
-            ),
-            Self::Zh => format!(
-                "Winc Complete：请在 设置 → 插件 → Winc Complete 中设置 {provider} 的 {what}"
-            ),
+            Self::En => format!("Set {what} for {provider} in Settings → Plugins → Winc Complete"),
+            Self::Zh => format!("请在 设置 → 插件 → Winc Complete 中设置 {provider} 的 {what}"),
         }
     }
 }
