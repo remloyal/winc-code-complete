@@ -398,13 +398,20 @@ fn build_chat(
             UiLocale::En => "Undo changes",
             UiLocale::Zh => "撤销修改",
         };
+        let diff_label = match locale {
+            UiLocale::En => "Diff",
+            UiLocale::Zh => "差异",
+        };
         let mut inner = vec![muted_text(title)];
-        for file in edited_paths {
+        for (i, file) in edited_paths.iter().enumerate() {
             inner.push(json!({
-                "type": "text",
-                "mono": true,
-                "muted": true,
-                "text": clip_chars(&file.display, 120)
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    { "type": "text", "mono": true, "muted": true, "text": clip_chars(&file.display, 120) },
+                    button(&format!("diff:{i}"), diff_label, false, true, true, diff_label)
+                ]
             }));
         }
         inner.push(json!({
@@ -653,6 +660,8 @@ mod tests {
         let edited = vec![EditedFile {
             abs: "C:/repo/src/a.rs".into(),
             display: "src/a.rs".into(),
+            before: Some("fn a() {}".into()),
+            after: "fn a() { return 1; }".into(),
         }];
         let nodes = build_nodes(
             &s,
@@ -672,6 +681,7 @@ mod tests {
         assert!(text.contains("tool_deny"));
         assert!(text.contains("agent_keep"));
         assert!(text.contains("agent_reject"));
+        assert!(text.contains("diff:0"));
         assert!(text.contains("src/a.rs"));
     }
 }

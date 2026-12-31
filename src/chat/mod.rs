@@ -31,6 +31,10 @@ pub struct EditedFile {
     pub abs: String,
     /// Workspace-relative display path.
     pub display: String,
+    /// Original file text (None for newly created files).
+    pub before: Option<String>,
+    /// Staged text sent to `winc/writeFile`.
+    pub after: String,
 }
 
 #[derive(Debug)]

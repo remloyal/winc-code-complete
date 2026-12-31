@@ -127,6 +127,8 @@ enum PendingRpcRequest {
         abs_path: String,
         display_path: String,
         tool: String,
+        before: Option<String>,
+        after: String,
     },
     AgentRun {
         call_id: String,
@@ -134,6 +136,20 @@ enum PendingRpcRequest {
     AgentReview {
         keep: bool,
     },
+    AgentSymbols {
+        call_id: String,
+    },
+    AgentLsp {
+        call_id: String,
+        kind: AgentLspKind,
+    },
+    AgentDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentLspKind {
+    Diagnostics,
+    References,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1032,6 +1048,9 @@ impl Engine {
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
+                | PendingRpcRequest::AgentSymbols { .. }
+                | PendingRpcRequest::AgentLsp { .. }
+                | PendingRpcRequest::AgentDiff
         ) {
             self.chat_handle_response(entry.request, msg);
             return;
@@ -1086,7 +1105,10 @@ impl Engine {
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
-            | PendingRpcRequest::AgentReview { .. } => unreachable!("handled above"),
+            | PendingRpcRequest::AgentReview { .. }
+            | PendingRpcRequest::AgentSymbols { .. }
+            | PendingRpcRequest::AgentLsp { .. }
+            | PendingRpcRequest::AgentDiff => unreachable!("handled above"),
         }
     }
 

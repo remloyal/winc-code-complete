@@ -49,10 +49,14 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 | `edit_file` | **yes** | Replace a unique `old_string` with `new_string` (`replace_all` supported) |
 | `create_file` | **yes** | Create a new file with content (fails if it exists) |
 | `run_command` | **yes** | Run a shell command in the workspace root (`winc/run`, timeout 1–120 s) |
+| `apply_patch` | **yes** | Apply a single-file `*** Begin Patch` block (`*** Update File:` / `*** Add File:`) with unique context |
+| `get_diagnostics` | auto | Read language-server diagnostics (errors/warnings) for an open file or active editor |
+| `get_symbols` | auto | List symbols with line numbers for an open file or active editor |
+| `find_references` | auto | Find language-server references at a 1-based line/column in an open file |
 
 - Write/command tools pause with an approval card showing a readable preview (old/new lines for edits, content for new files, command + timeout for shell calls); choose **Allow once**, **Always allow** (auto-approve that tool for the rest of the conversation; reset by New/Clear/mode switch), or **Deny**. Denied calls are reported back to the model.
 - **Approval policy** (`approvalPolicy` setting): `ask` asks for every write/command (default); `edits` auto-approves `edit_file` and `create_file` while `run_command` still asks; `auto` auto-approves everything including shell commands. Policy-allowed calls run without an approval card; **Always allow** and **Deny** remain available on cards for calls that still ask.
-- File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
+- File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with a **Diff** button per file (`winc/showDiff`, before/after staged text), plus **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
 - Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
 - This adds broad `process` permission so approved `run_command` calls can run; commands only execute after your approval.

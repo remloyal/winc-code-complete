@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Agent tools & diff review
+- `apply_patch` tool: single-file `*** Begin Patch` blocks (`*** Update File:` / `*** Add File:`) with unique context matching, CRLF preservation, and approval preview; staged through `winc/writeFile` like other writes.
+- LSP-backed read-only tools: `get_diagnostics` (`textDocument/diagnostic`), `get_symbols` (`winc/getSymbols`), and `find_references` (`textDocument/references`), all workspace-bounded and privacy-checked.
+- **Diff button** per modified file in the review card, opening Winc's native diff view via `winc/showDiff` (before/after staged text) so each edit can be inspected before Keep/Undo.
+- Tests: patch parsing/applying, diagnostics/symbols formatting, full e2e flow with patch + LSP tools + showDiff.
+
 ## 0.6.0
 
 ### Quick actions & config compatibility

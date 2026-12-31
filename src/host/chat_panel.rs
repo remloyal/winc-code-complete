@@ -5,6 +5,9 @@
 use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
+use crate::autocomplete::lsp_context::{
+    file_uri_from_path, parse_lsp_locations, to_lsp_position, LspEncoding,
+};
 use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
 use crate::chat::page;
@@ -18,7 +21,7 @@ use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
 
-use super::{Engine, PendingRpcEntry, PendingRpcRequest};
+use super::{AgentLspKind, Engine, PendingRpcEntry, PendingRpcRequest};
 
 impl Engine {
     pub fn chat_worker_event(
@@ -278,9 +281,81 @@ impl Engine {
                 abs_path,
                 display_path,
                 tool,
-            } => self.on_agent_write_response(&call_id, &abs_path, &display_path, &tool, msg),
+                before,
+                after,
+            } => self.on_agent_write_response(
+                &call_id,
+                &abs_path,
+                &display_path,
+                &tool,
+                (before, after),
+                msg,
+            ),
             PendingRpcRequest::AgentRun { call_id } => self.on_agent_run_response(&call_id, msg),
             PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
+            PendingRpcRequest::AgentSymbols { call_id } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let text = match msg.get("result") {
+                    Some(result) => tools::format_lsp_symbols(result),
+                    None => "Error: getSymbols request failed".to_owned(),
+                };
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
+            PendingRpcRequest::AgentLsp { call_id, kind } => {
+                if !self.chat.agent_turn_active {
+                    return;
+                }
+                let lsp_result = msg.get("result").and_then(|r| r.get("result"));
+                let text = match lsp_result {
+                    Some(result) if !result.is_null() => match kind {
+                        AgentLspKind::Diagnostics => {
+                            tools::format_lsp_diagnostics(&self.active_display_path(), result)
+                        }
+                        AgentLspKind::References => {
+                            let locations = parse_lsp_locations(result);
+                            if locations.is_empty() {
+                                "No references found.".to_owned()
+                            } else {
+                                let mut out = Vec::new();
+                                for loc in locations.iter().take(100) {
+                                    let display =
+                                        crate::autocomplete::lsp_context::format_display_path(
+                                            &loc.path,
+                                            self.workspace_root.as_deref(),
+                                        );
+                                    out.push(format!("{}:{}", display, loc.start_line));
+                                }
+                                tools::truncate_output(
+                                    &out.join("\n"),
+                                    tools::MAX_TOOL_RESULT_CHARS,
+                                )
+                            }
+                        }
+                    },
+                    _ => match kind {
+                        AgentLspKind::Diagnostics => "No diagnostics available.".to_owned(),
+                        AgentLspKind::References => "No references found.".to_owned(),
+                    },
+                };
+                self.append_agent_tool_result(&call_id, &text);
+                self.process_next_tool_call();
+            }
+            PendingRpcRequest::AgentDiff => {
+                if let Some(err) = msg.get("error") {
+                    let detail = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("request refused");
+                    log_warn!("chat showDiff failed: {}", detail);
+                    self.rpc.show_notice(match self.locale {
+                        UiLocale::En => "Could not open the diff view.",
+                        UiLocale::Zh => "无法打开差异视图。",
+                    });
+                }
+            }
             PendingRpcRequest::ChatShowPage => {
                 if let Some(err) = msg.get("error") {
                     let detail = err
@@ -413,6 +488,10 @@ impl Engine {
                 if let Some(idx_str) = id.strip_prefix("apply:") {
                     if let Ok(idx) = idx_str.parse::<usize>() {
                         self.start_apply_code(idx);
+                    }
+                } else if let Some(idx_str) = id.strip_prefix("diff:") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        self.show_edited_diff(idx);
                     }
                 } else if let Some(i_str) = id.strip_prefix("rmctx:") {
                     if let Ok(i) = i_str.parse::<usize>() {
@@ -818,6 +897,10 @@ impl Engine {
                 self.process_next_tool_call();
             }
             "edit_file" | "create_file" => self.execute_write_tool(call, args),
+            "apply_patch" => self.execute_patch_tool(call, args),
+            "get_diagnostics" | "get_symbols" | "find_references" => {
+                self.execute_lsp_tool(call, args)
+            }
             "run_command" => self.execute_run_tool(call, args),
             other => {
                 self.append_agent_tool_result(&call.id, &format!("Unknown tool: {other}"));
@@ -859,7 +942,7 @@ impl Engine {
             self.process_next_tool_call();
             return;
         }
-        let new_text = match call.name.as_str() {
+        let (before, new_text) = match call.name.as_str() {
             "edit_file" => {
                 if !resolved.exists() {
                     self.append_agent_tool_result(
@@ -884,7 +967,7 @@ impl Engine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 match tools::apply_edit_text(&current, old, new, replace_all) {
-                    Ok(text) => text,
+                    Ok(text) => (Some(current), text),
                     Err(err) => {
                         self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
                         self.process_next_tool_call();
@@ -901,13 +984,110 @@ impl Engine {
                     self.process_next_tool_call();
                     return;
                 }
-                args.get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
+                (
+                    None,
+                    args.get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                )
             }
         };
 
+        self.stage_write(call, &resolved, &display, before, new_text);
+    }
+
+    fn execute_patch_tool(&mut self, call: ToolCall, args: Value) {
+        self.sensitive.refresh();
+        let Some(root) = self.workspace_root.clone() else {
+            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+            self.process_next_tool_call();
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let patch = args.get("patch").and_then(Value::as_str).unwrap_or("");
+        let (input_path, action) = match tools::parse_apply_patch(patch) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                self.process_next_tool_call();
+                return;
+            }
+        };
+        let resolved = match tools::resolve_path(&root, &input_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                self.process_next_tool_call();
+                return;
+            }
+        };
+        let display = tools::display_rel(&root, &resolved);
+        let rel = resolved.strip_prefix(&root_canon).unwrap_or(&resolved);
+        let check_path = root.join(rel);
+        let name = check_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if self.sensitive.is_sensitive(Some(&check_path), name) {
+            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
+            self.process_next_tool_call();
+            return;
+        }
+        let (before, after) = match action {
+            tools::PatchAction::Update { hunks, .. } => {
+                if !resolved.exists() {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: file does not exist (use *** Add File: to create it).",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+                let current = match tools::read_file_text(&root, &resolved, &self.docs) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                        self.process_next_tool_call();
+                        return;
+                    }
+                };
+                match tools::apply_patch_hunks(&current, &hunks) {
+                    Ok(text) => (Some(current), text),
+                    Err(err) => {
+                        self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                        self.process_next_tool_call();
+                        return;
+                    }
+                }
+            }
+            tools::PatchAction::Add { content, .. } => {
+                if resolved.exists() {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: file already exists (use *** Update File: to modify it).",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+                (None, content)
+            }
+        };
+        self.stage_write(call, &resolved, &display, before, after);
+    }
+
+    fn stage_write(
+        &mut self,
+        call: ToolCall,
+        resolved: &std::path::Path,
+        display: &str,
+        before: Option<String>,
+        after: String,
+    ) {
         let abs_path = resolved.to_string_lossy().replace('\\', "/");
         let id = self.alloc_id();
         self.pending.insert(
@@ -917,15 +1097,218 @@ impl Engine {
                 request: PendingRpcRequest::AgentWrite {
                     call_id: call.id.clone(),
                     abs_path: abs_path.clone(),
-                    display_path: display,
+                    display_path: display.to_owned(),
                     tool: call.name.clone(),
+                    before,
+                    after: after.clone(),
                 },
             },
         );
         self.rpc.request(
             id,
             "winc/writeFile",
-            json!({ "path": abs_path, "text": new_text }),
+            json!({ "path": abs_path, "text": after }),
+        );
+    }
+
+    fn execute_lsp_tool(&mut self, call: ToolCall, args: Value) {
+        self.sensitive.refresh();
+        let (Some(root), Ok(root_canon)) = (
+            self.workspace_root.clone(),
+            self.workspace_root
+                .as_ref()
+                .map(|p| p.canonicalize())
+                .unwrap_or(Err(std::io::Error::other("no workspace"))),
+        ) else {
+            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let Some((document, doc_path)) = self.resolve_agent_document(&root, &root_canon, &args)
+        else {
+            self.append_agent_tool_result(
+                &call.id,
+                "Error: file is not open in the editor (LSP tools require an open document).",
+            );
+            self.process_next_tool_call();
+            return;
+        };
+        let revision = self.docs.get(document).map(|d| d.revision).unwrap_or(0);
+        let uri = file_uri_from_path(&doc_path);
+        match call.name.as_str() {
+            "get_symbols" => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::AgentSymbols {
+                            call_id: call.id.clone(),
+                        },
+                    },
+                );
+                self.rpc.request(
+                    id,
+                    "winc/getSymbols",
+                    json!({ "document": document, "revision": revision }),
+                );
+            }
+            "get_diagnostics" | "find_references" => {
+                if !self.has_attached_lsp(document) {
+                    self.append_agent_tool_result(
+                        &call.id,
+                        "Error: no language server is attached to this document.",
+                    );
+                    self.process_next_tool_call();
+                    return;
+                }
+                let kind = if call.name == "get_diagnostics" {
+                    AgentLspKind::Diagnostics
+                } else {
+                    AgentLspKind::References
+                };
+                let params = if kind == AgentLspKind::Diagnostics {
+                    json!({ "textDocument": { "uri": uri } })
+                } else {
+                    let line = args.get("line").and_then(Value::as_u64).unwrap_or(0);
+                    let column = args.get("column").and_then(Value::as_u64).unwrap_or(0);
+                    let Some(doc) = self.docs.get(document) else {
+                        self.append_agent_tool_result(&call.id, "Error: document unavailable.");
+                        self.process_next_tool_call();
+                        return;
+                    };
+                    let encoding = self
+                        .lsp
+                        .get(&document)
+                        .and_then(|v| v.as_ref().copied())
+                        .unwrap_or(LspEncoding::Utf16);
+                    let Some((lsp_line, lsp_char)) = to_lsp_position(
+                        doc,
+                        Position {
+                            line: line.min(usize::MAX as u64) as usize,
+                            column: column.min(usize::MAX as u64) as usize,
+                        },
+                        encoding,
+                    ) else {
+                        self.append_agent_tool_result(&call.id, "Error: invalid line/column.");
+                        self.process_next_tool_call();
+                        return;
+                    };
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": lsp_line, "character": lsp_char },
+                        "context": {
+                            "includeDeclaration": args.get("include_declaration")
+                                .and_then(Value::as_bool).unwrap_or(false)
+                        }
+                    })
+                };
+                let method = if kind == AgentLspKind::Diagnostics {
+                    "textDocument/diagnostic"
+                } else {
+                    "textDocument/references"
+                };
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::AgentLsp {
+                            call_id: call.id.clone(),
+                            kind,
+                        },
+                    },
+                );
+                self.rpc.lsp_request(id, document, revision, method, params);
+            }
+            other => {
+                self.append_agent_tool_result(&call.id, &format!("Unknown tool: {other}"));
+                self.process_next_tool_call();
+            }
+        }
+    }
+
+    /// Resolves the open editor document targeted by an LSP-backed agent tool.
+    fn resolve_agent_document(
+        &self,
+        root: &std::path::Path,
+        root_canon: &std::path::Path,
+        args: &Value,
+    ) -> Option<(u64, std::path::PathBuf)> {
+        let input = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if input.is_empty() {
+            let document = self
+                .cursor
+                .as_ref()
+                .map(|c| c.document)
+                .or_else(|| self.docs.iter().next().map(|(id, _)| *id))?;
+            let path = self.docs.get(document)?.path.clone()?;
+            return Some((document, path));
+        }
+        let resolved = tools::resolve_path(root, input).ok()?;
+        let rel = resolved.strip_prefix(root_canon).unwrap_or(&resolved);
+        let check_path = root.join(rel);
+        let name = check_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if self.sensitive.is_sensitive(Some(&check_path), name) {
+            return None;
+        }
+        let (id, doc) = self.docs.iter().find(|(_, d)| {
+            d.path
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p == resolved)
+        })?;
+        Some((*id, doc.path.clone()?))
+    }
+
+    fn active_display_path(&self) -> String {
+        self.cursor
+            .as_ref()
+            .map(|c| c.document)
+            .or_else(|| self.docs.iter().next().map(|(id, _)| *id))
+            .and_then(|id| self.docs.get(id))
+            .and_then(|d| d.path.as_deref())
+            .map(|p| {
+                crate::autocomplete::lsp_context::format_display_path(
+                    p,
+                    self.workspace_root.as_deref(),
+                )
+            })
+            .unwrap_or_else(|| "editor".to_owned())
+    }
+
+    fn show_edited_diff(&mut self, idx: usize) {
+        let Some(file) = self.chat.edited_paths.get(idx).cloned() else {
+            return;
+        };
+        let (left_title, right_title) = match self.locale {
+            UiLocale::En => ("Before", "After"),
+            UiLocale::Zh => ("修改前", "修改后"),
+        };
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentDiff,
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/showDiff",
+            json!({
+                "title": file.display,
+                "id": format!("winc-complete-diff-{idx}"),
+                "left": { "title": left_title, "text": file.before.unwrap_or_default() },
+                "right": { "title": right_title, "text": file.after }
+            }),
         );
     }
 
@@ -972,8 +1355,10 @@ impl Engine {
         abs_path: &str,
         display_path: &str,
         tool: &str,
+        staged: (Option<String>, String),
         msg: &Value,
     ) {
+        let (before, after) = staged;
         let result = if let Some(err) = msg.get("error") {
             let detail = err
                 .get("message")
@@ -982,15 +1367,26 @@ impl Engine {
             format!("Error: failed to write {display_path}: {detail}")
         } else {
             // Record the staged edit even if the turn was stopped while the write was in
-            // flight, so the user can still keep or undo it.
-            if !self.chat.edited_paths.iter().any(|e| e.abs == abs_path) {
+            // flight, so the user can still keep or undo it (and inspect its diff).
+            if let Some(existing) = self
+                .chat
+                .edited_paths
+                .iter_mut()
+                .find(|e| e.abs == abs_path)
+            {
+                existing.before = before;
+                existing.after = after;
+            } else {
                 self.chat.edited_paths.push(EditedFile {
                     abs: abs_path.to_owned(),
                     display: display_path.to_owned(),
+                    before,
+                    after,
                 });
             }
             match tool {
                 "create_file" => format!("Created {display_path}"),
+                "apply_patch" => format!("Patched {display_path}"),
                 _ => format!("Edited {display_path}"),
             }
         };

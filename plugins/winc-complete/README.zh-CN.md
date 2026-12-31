@@ -49,10 +49,14 @@
 | `edit_file` | **需批准** | 将唯一的 `old_string` 替换为 `new_string`（支持 `replace_all`） |
 | `create_file` | **需批准** | 新建文件（已存在则失败） |
 | `run_command` | **需批准** | 在工作区根目录运行 shell 命令（`winc/run`，超时 1–120 秒） |
+| `apply_patch` | **需批准** | 应用单文件 `*** Begin Patch` 补丁（`*** Update File:` / `*** Add File:`），要求上下文唯一 |
+| `get_diagnostics` | 自动 | 读取已打开文件或当前编辑器的语言服务器诊断（错误/警告） |
+| `get_symbols` | 自动 | 列出已打开文件或当前编辑器的符号及行号 |
+| `find_references` | 自动 | 按 1 起始的行/列查找语言服务器引用 |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（本对话内自动允许该工具，新建/清空/切换对话或切换模式后重置）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
-- 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，可点 **保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`）。
+- 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/暂存后的对比），并可点 **保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`）。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
 - 为允许已批准的 `run_command` 通过 `winc/run` 执行，插件新增了广泛的 `process` 权限；命令只有在您批准后才会执行。

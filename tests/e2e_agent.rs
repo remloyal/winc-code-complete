@@ -98,21 +98,7 @@ impl HostClient {
                 if has_id {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         self.requests.push(msg.clone());
-                        let result = match method {
-                            "winc/getSecret" => json!({ "value": null }),
-                            "winc/lspServers" => json!({ "servers": [] }),
-                            "winc/writeFile" => Value::Null,
-                            "winc/run" => json!({
-                                "code": 0,
-                                "stdout": "ok\n",
-                                "stderr": "",
-                                "stdoutTruncated": false,
-                                "stderrTruncated": false,
-                                "timedOut": false
-                            }),
-                            "winc/keepChanges" | "winc/rejectChanges" => Value::Null,
-                            _ => Value::Null,
-                        };
+                        let result = Self::reply_for(method, &msg);
                         let id = msg["id"].clone();
                         self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
                             .await;
@@ -126,6 +112,69 @@ impl HostClient {
         })
         .await;
         result.unwrap_or_else(|_| panic!("timed out waiting; recent: {recent:#?}"))
+    }
+
+    fn reply_for(method: &str, msg: &Value) -> Value {
+        match method {
+            "winc/getSecret" => json!({ "value": null }),
+            "winc/lspServers" => json!({
+                "servers": [{ "name": "rust-analyzer", "encoding": "utf-8" }]
+            }),
+            "winc/getSymbols" => json!({
+                "symbols": [{ "name": "main", "kind": "function", "line": 1, "column": 1 }]
+            }),
+            "winc/lspRequest" => {
+                if msg["params"]["method"] == "textDocument/diagnostic" {
+                    json!({ "result": {
+                        "items": [{
+                            "range": { "start": { "line": 0, "character": 0 } },
+                            "severity": 2,
+                            "message": "unused variable `x`"
+                        }]
+                    } })
+                } else {
+                    json!({ "result": [{
+                        "uri": "file:///C:/tmp/src/main.rs",
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } }
+                    }] })
+                }
+            }
+            "winc/writeFile" | "winc/showDiff" | "winc/showPage" | "winc/keepChanges"
+            | "winc/rejectChanges" => Value::Null,
+            "winc/run" => json!({
+                "code": 0,
+                "stdout": "ok\n",
+                "stderr": "",
+                "stdoutTruncated": false,
+                "stderrTruncated": false,
+                "timedOut": false
+            }),
+            _ => Value::Null,
+        }
+    }
+
+    async fn wait_for_request(&mut self, method: &str) -> Value {
+        let result = timeout(Duration::from_secs(10), async {
+            loop {
+                let Some(msg) = self.read_frame().await else {
+                    panic!("plugin closed stdout early while waiting for {method}");
+                };
+                if msg.get("id").is_some_and(|v| !v.is_null()) {
+                    if let Some(name) = msg.get("method").and_then(Value::as_str) {
+                        self.requests.push(msg.clone());
+                        let result = Self::reply_for(name, &msg);
+                        let id = msg["id"].clone();
+                        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                            .await;
+                        if name == method {
+                            return msg;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| panic!("timed out waiting for request {method}"))
     }
 }
 
@@ -377,7 +426,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 11);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -873,6 +922,158 @@ async fn e2e_rules_injected_into_system_prompt() {
             system.contains("PINEAPPLE-42"),
             "rules text missing: {system}"
         );
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_patch_lsp_tools_and_diff_review() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_tools_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn main() {\n    println!(\"hi\");\n}\n";
+    fs::write(root.join("src/main.rs"), source).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let patch = concat!(
+                "*** Begin Patch\n",
+                "*** Update File: src/main.rs\n",
+                "@@\n",
+                " fn main() {\n",
+                "-    println!(\"hi\");\n",
+                "+    println!(\"hello\");\n",
+                " }\n",
+                "*** End Patch"
+            );
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_1",
+                    "apply_patch",
+                    &json!({ "patch": patch }).to_string(),
+                ),
+                1 => sse_tool_call("call_2", "get_diagnostics", "{}"),
+                2 => sse_tool_call("call_3", "get_symbols", "{}"),
+                3 => sse_tool_call("call_4", "find_references", r#"{"line":1,"column":1}"#),
+                _ => sse_text("All tools done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": source
+        }
+    }))
+    .await;
+    host.wait_for_request("winc/lspServers").await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Patch and inspect" }
+    }))
+    .await;
+
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Allow tool call:")
+                && msg.to_string().contains("tool_allow_all")
+                && msg.to_string().contains("patch src/main.rs")
+        })
+        .await;
+    assert!(
+        approval.to_string().contains("*** Begin Patch"),
+        "approval should show patch preview"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow_all" }
+    }))
+    .await;
+
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("All tools done.")
+            && msg.to_string().contains("diff:0")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "diff:0" }
+    }))
+    .await;
+    let diff = host.wait_for_request("winc/showDiff").await;
+    assert!(
+        diff["params"]["left"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hi"),
+        "diff left: {diff}"
+    );
+    assert!(
+        diff["params"]["right"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello"),
+        "diff right: {diff}"
+    );
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 5, "expected 5 model calls");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("Patched src/main.rs"), "{second}");
+        let third = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(third.contains("unused variable"), "{third}");
+        let fourth = serde_json::to_string(&bodies[3]["messages"]).unwrap();
+        assert!(fourth.contains("function main"), "{fourth}");
+        let fifth = serde_json::to_string(&bodies[4]["messages"]).unwrap();
+        assert!(fifth.contains("main.rs:1"), "{fifth}");
     }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

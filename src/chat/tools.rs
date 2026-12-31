@@ -122,12 +122,72 @@ pub fn tool_schemas() -> Value {
                     "required": ["command"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "apply_patch",
+                "description": "Apply a single-file *** Begin Patch ... *** End Patch block (*** Update File: or *** Add File:) to the workspace. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patch": { "type": "string", "description": "Patch text starting with *** Begin Patch and ending with *** End Patch, containing one *** Update File: path or *** Add File: path section." }
+                    },
+                    "required": ["patch"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_diagnostics",
+                "description": "Read language-server diagnostics (errors and warnings) for a workspace file or the active editor.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional path relative to the workspace root; defaults to the active editor." }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_symbols",
+                "description": "List symbols (functions, types, modules, etc.) with line numbers for a workspace file or the active editor.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional path relative to the workspace root; defaults to the active editor." }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "find_references",
+                "description": "Find language-server references to the symbol at a 1-based line and column in a workspace file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional path relative to the workspace root; defaults to the active editor." },
+                        "line": { "type": "integer", "minimum": 1 },
+                        "column": { "type": "integer", "minimum": 1 },
+                        "include_declaration": { "type": "boolean" }
+                    },
+                    "required": ["line", "column"]
+                }
+            }
         }
     ])
 }
 
 pub fn needs_approval(name: &str) -> bool {
-    matches!(name, "edit_file" | "create_file" | "run_command")
+    matches!(
+        name,
+        "edit_file" | "create_file" | "run_command" | "apply_patch"
+    )
 }
 
 pub fn is_known_tool(name: &str) -> bool {
@@ -140,6 +200,10 @@ pub fn is_known_tool(name: &str) -> bool {
             | "edit_file"
             | "create_file"
             | "run_command"
+            | "apply_patch"
+            | "get_diagnostics"
+            | "get_symbols"
+            | "find_references"
     )
 }
 
@@ -154,7 +218,8 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          Rules:\n\
          - Use paths relative to the workspace root.\n\
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
-         - Use edit_file with a unique old_string for changes; use create_file for new files.\n\
+         - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
+         - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Some tools require user approval; if a call is denied, do not retry it.\n\
          - After changes, summarize what changed and why. Keep answers concise; use fenced code blocks when helpful."
     )
@@ -169,6 +234,20 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         "edit_file" => format!("edit {}", clip_preview(&str_arg(args, "path"), 120)),
         "create_file" => format!("create {}", clip_preview(&str_arg(args, "path"), 120)),
         "run_command" => format!("$ {}", clip_preview(&str_arg(args, "command"), 160)),
+        "apply_patch" => match parse_patch_path(&str_arg(args, "patch")) {
+            Some(path) => format!("patch {path}"),
+            None => "apply patch".to_owned(),
+        },
+        "get_diagnostics" => {
+            format!("diagnostics {}", path_label(args))
+        }
+        "get_symbols" => format!("symbols {}", path_label(args)),
+        "find_references" => format!(
+            "references {}:{}:{}",
+            path_label(args),
+            args.get("line").and_then(Value::as_u64).unwrap_or(0),
+            args.get("column").and_then(Value::as_u64).unwrap_or(0)
+        ),
         other => other.to_owned(),
     }
 }
@@ -202,8 +281,247 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(30);
             format!("$ {}\ntimeout: {timeout}s", str_arg(args, "command"))
         }
+        "apply_patch" => preview_block(&str_arg(args, "patch"), 80, 1600),
         _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
     }
+}
+
+/// Extracts the target path from a `*** Begin Patch` block, for approval summaries.
+pub fn parse_patch_path(patch: &str) -> Option<String> {
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if let Some(path) = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+        {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(path.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchHunk {
+    pub old: Vec<String>,
+    pub new: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchAction {
+    Update { path: String, hunks: Vec<PatchHunk> },
+    Add { path: String, content: String },
+}
+
+/// Parses a single-file `*** Begin Patch` block (Aider/Continue patch format).
+pub fn parse_apply_patch(patch: &str) -> Result<(String, PatchAction), String> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let begin = lines
+        .iter()
+        .position(|l| l.trim() == "*** Begin Patch")
+        .ok_or_else(|| "patch must start with *** Begin Patch".to_owned())?;
+    let end = lines
+        .iter()
+        .position(|l| l.trim() == "*** End Patch")
+        .ok_or_else(|| "patch must end with *** End Patch".to_owned())?;
+    if end <= begin {
+        return Err("empty patch".to_owned());
+    }
+    let body = &lines[begin + 1..end];
+    let mut header: Option<(String, &str)> = None;
+    for line in body {
+        let trimmed = line.trim();
+        if let Some(path) = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+        {
+            if header.is_some() {
+                return Err("only one file per patch is supported".to_owned());
+            }
+            let path = path.trim();
+            if path.is_empty() {
+                return Err("patch file path is required".to_owned());
+            }
+            header = Some((path.to_owned(), trimmed));
+        }
+    }
+    let (path, kind) =
+        header.ok_or_else(|| "missing *** Update File: or *** Add File:".to_owned())?;
+    let start = body
+        .iter()
+        .position(|l| {
+            l.trim().starts_with("*** Update File:") || l.trim().starts_with("*** Add File:")
+        })
+        .unwrap_or(0);
+    let content_lines = &body[start + 1..];
+
+    if kind.starts_with("*** Add File:") {
+        let mut added = Vec::new();
+        for line in content_lines {
+            let trimmed = line.trim_end_matches('\r');
+            if let Some(rest) = trimmed.strip_prefix('+') {
+                added.push(rest.to_owned());
+            } else if trimmed.trim().is_empty() || trimmed.starts_with("***") {
+                continue;
+            } else {
+                return Err("*** Add File: lines must start with '+'".to_owned());
+            }
+        }
+        if added.is_empty() {
+            return Err("*** Add File: has no content".to_owned());
+        }
+        let mut content = added.join("\n");
+        content.push('\n');
+        return Ok((path.clone(), PatchAction::Add { path, content }));
+    }
+
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    let mut current = PatchHunk {
+        old: Vec::new(),
+        new: Vec::new(),
+    };
+    for line in content_lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.starts_with("@@") {
+            if !current.old.is_empty() || !current.new.is_empty() {
+                hunks.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if trimmed.starts_with("***") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            current.old.push(rest.to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            current.new.push(rest.to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix(' ') {
+            current.old.push(rest.to_owned());
+            current.new.push(rest.to_owned());
+        } else if trimmed.is_empty() {
+            current.old.push(String::new());
+            current.new.push(String::new());
+        } else {
+            return Err("patch lines must start with ' ', '-', '+', or '@@'".to_owned());
+        }
+    }
+    if !current.old.is_empty() || !current.new.is_empty() {
+        hunks.push(current);
+    }
+    if hunks.is_empty() {
+        return Err("patch has no hunks".to_owned());
+    }
+    Ok((path.clone(), PatchAction::Update { path, hunks }))
+}
+
+/// Applies parsed `PatchAction::Update` hunks to `current`, requiring each old block to be unique.
+pub fn apply_patch_hunks(current: &str, hunks: &[PatchHunk]) -> Result<String, String> {
+    let crlf = current.contains("\r\n");
+    let lf = current.replace("\r\n", "\n");
+    let trailing_newline = lf.ends_with('\n');
+    let mut lines: Vec<String> = lf.lines().map(str::to_owned).collect();
+    for hunk in hunks {
+        if hunk.old.is_empty() {
+            return Err("each patch hunk needs context or removed lines".to_owned());
+        }
+        let mut matches = Vec::new();
+        if lines.len() >= hunk.old.len() {
+            for at in 0..=lines.len() - hunk.old.len() {
+                if lines[at..at + hunk.old.len()] == hunk.old[..] {
+                    matches.push(at);
+                }
+            }
+        }
+        if matches.len() != 1 {
+            return Err(format!(
+                "patch context matches {} places; provide more context (expected 1)",
+                matches.len()
+            ));
+        }
+        let at = matches[0];
+        lines.splice(at..at + hunk.old.len(), hunk.new.iter().cloned());
+    }
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    if crlf {
+        out = out.replace('\n', "\r\n");
+    }
+    Ok(out)
+}
+
+/// Formats LSP `textDocument/diagnostic` results as readable `path:line:col: message` lines.
+pub fn format_lsp_diagnostics(display_path: &str, result: &Value) -> String {
+    let items = result
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| result.as_array());
+    let Some(items) = items else {
+        return "No diagnostics available.".to_owned();
+    };
+    if items.is_empty() {
+        return "No diagnostics (0 errors/warnings).".to_owned();
+    }
+    let mut out = Vec::new();
+    for item in items.iter().take(100) {
+        let line = item
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64)
+            .map(|n| n + 1)
+            .unwrap_or(1);
+        let col = item
+            .pointer("/range/start/character")
+            .and_then(Value::as_u64)
+            .map(|n| n + 1)
+            .unwrap_or(1);
+        let severity = match item.get("severity").and_then(Value::as_u64) {
+            Some(1) => "error",
+            Some(2) => "warning",
+            Some(3) => "info",
+            _ => "hint",
+        };
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+        let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+        out.push(format!(
+            "{display_path}:{line}:{col}: [{severity}] {message}{}",
+            if source.is_empty() {
+                String::new()
+            } else {
+                format!(" ({source})")
+            }
+        ));
+    }
+    truncate_output(&out.join("\n"), MAX_TOOL_RESULT_CHARS)
+}
+
+/// Formats `winc/getSymbols` results as `line:col kind name [container]`.
+pub fn format_lsp_symbols(result: &Value) -> String {
+    let Some(items) = result.get("symbols").and_then(Value::as_array) else {
+        return "No symbols available.".to_owned();
+    };
+    if items.is_empty() {
+        return "No symbols found.".to_owned();
+    }
+    let mut out = Vec::new();
+    for item in items.iter().take(200) {
+        let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let col = item.get("column").and_then(Value::as_u64).unwrap_or(0);
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("symbol");
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let container = item.get("container").and_then(Value::as_str).unwrap_or("");
+        out.push(format!(
+            "{line}:{col} {kind} {name}{}",
+            if container.is_empty() {
+                String::new()
+            } else {
+                format!(" [{container}]")
+            }
+        ));
+    }
+    truncate_output(&out.join("\n"), MAX_TOOL_RESULT_CHARS)
 }
 
 fn clip_preview(text: &str, max_chars: usize) -> String {
@@ -243,6 +561,15 @@ fn str_arg(args: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
+}
+
+fn path_label(args: &Value) -> String {
+    let path = str_arg(args, "path");
+    if path.trim().is_empty() {
+        "(active editor)".to_owned()
+    } else {
+        clip_preview(&path, 120)
+    }
 }
 
 /// Resolves `input` inside `root`, canonicalizing existing paths (or the nearest existing
@@ -798,5 +1125,79 @@ mod tests {
             &json!({ "path": "big.txt", "content": "x".repeat(5000) }),
         );
         assert!(long.contains("(truncated)"), "long detail must be clipped");
+    }
+
+    #[test]
+    fn parses_and_applies_single_file_patches() {
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/main.rs\n",
+            "@@\n",
+            " fn main() {\n",
+            "-    println!(\"hi\");\n",
+            "+    println!(\"hello\");\n",
+            " }\n",
+            "*** End Patch\n"
+        );
+        assert_eq!(parse_patch_path(patch).as_deref(), Some("src/main.rs"));
+        let (path, action) = parse_apply_patch(patch).unwrap();
+        assert_eq!(path, "src/main.rs");
+        let PatchAction::Update { hunks, .. } = action else {
+            panic!("expected update");
+        };
+        let current = "fn main() {\n    println!(\"hi\");\n}\n";
+        assert_eq!(
+            apply_patch_hunks(current, &hunks).unwrap(),
+            "fn main() {\n    println!(\"hello\");\n}\n"
+        );
+        assert_eq!(
+            apply_patch_hunks("fn other() {}\n", &hunks).unwrap_err(),
+            "patch context matches 0 places; provide more context (expected 1)"
+        );
+
+        let add = concat!(
+            "*** Begin Patch\n",
+            "*** Add File: notes.txt\n",
+            "+hello\n",
+            "+world\n",
+            "*** End Patch\n"
+        );
+        let (path, action) = parse_apply_patch(add).unwrap();
+        assert_eq!(path, "notes.txt");
+        assert_eq!(
+            action,
+            PatchAction::Add {
+                path: "notes.txt".into(),
+                content: "hello\nworld\n".into()
+            }
+        );
+        assert!(parse_apply_patch("no markers").is_err());
+    }
+
+    #[test]
+    fn formats_lsp_diagnostics_and_symbols() {
+        let diagnostics = format_lsp_diagnostics(
+            "src/main.rs",
+            &json!({
+                "items": [{
+                    "range": { "start": { "line": 4, "character": 9 } },
+                    "severity": 1,
+                    "message": "cannot find value `foo`",
+                    "source": "rustc"
+                }]
+            }),
+        );
+        assert_eq!(
+            diagnostics,
+            "src/main.rs:5:10: [error] cannot find value `foo` (rustc)"
+        );
+        assert_eq!(
+            format_lsp_diagnostics("src/main.rs", &json!({ "items": [] })),
+            "No diagnostics (0 errors/warnings)."
+        );
+        let symbols = format_lsp_symbols(&json!({
+            "symbols": [{ "name": "main", "kind": "function", "line": 10, "column": 1 }]
+        }));
+        assert_eq!(symbols, "10:1 function main");
     }
 }
