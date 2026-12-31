@@ -218,6 +218,8 @@ pub struct ModelInfo {
     pub max_output_tokens: u64,
     pub input_text: bool,
     pub input_image: bool,
+    pub reasoning_levels: Vec<String>,
+    pub supported_parameters: Vec<String>,
 }
 
 impl Default for ModelInfo {
@@ -229,6 +231,8 @@ impl Default for ModelInfo {
             max_output_tokens: 0,
             input_text: true,
             input_image: false,
+            reasoning_levels: Vec::new(),
+            supported_parameters: Vec::new(),
         }
     }
 }
@@ -328,6 +332,25 @@ fn model_modalities(item: &Value) -> (bool, bool) {
     (true, vision)
 }
 
+fn tag_strings(values: &[Value], nested: Option<&str>) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for value in values {
+        let text = value.as_str().or_else(|| {
+            nested
+                .and_then(|key| value.get(key))
+                .and_then(Value::as_str)
+        });
+        let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let tag = text.to_ascii_lowercase();
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
 fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>, String> {
     let items = if provider == Provider::Ollama {
         value.get("models").and_then(Value::as_array)
@@ -378,12 +401,34 @@ fn parse_model_list(value: &Value, provider: Provider) -> Result<Vec<ModelInfo>,
                 .unwrap_or(0)
         };
         let (input_text, input_image) = model_modalities(item);
+        let mut reasoning_levels: Vec<String> = item
+            .get("reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|values| tag_strings(values, Some("effort")))
+            .unwrap_or_default();
+        if let Some(values) = item
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+        {
+            for level in tag_strings(values, Some("effort")) {
+                if !reasoning_levels.contains(&level) {
+                    reasoning_levels.push(level);
+                }
+            }
+        }
+        let supported_parameters = item
+            .get("supported_parameters")
+            .and_then(Value::as_array)
+            .map(|values| tag_strings(values, None))
+            .unwrap_or_default();
         let mut info = ModelInfo::from_id(name);
         info.display_name = display_name;
         info.context_window = context_window;
         info.max_output_tokens = max_output_tokens;
         info.input_text = input_text;
         info.input_image = input_image;
+        info.reasoning_levels = reasoning_levels;
+        info.supported_parameters = supported_parameters;
         models.push(info);
     }
     Ok(models)
@@ -1301,6 +1346,7 @@ mod tests {
                 "modalities":{"input":["text","image","pdf"],"output":["text"]},
                 "reasoning":true,
                 "reasoning_levels":["low","high","max"],
+                "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}],
                 "supported_parameters":["tools","tool_choice","reasoning"],
                 "tool_call":true
             },
@@ -1320,6 +1366,7 @@ mod tests {
                 "context_length":128000,
                 "top_provider":{"max_completion_tokens":4096},
                 "architecture":{"modality":"text+image->text"},
+                "supported_reasoning_levels":[{"effort":"high"}],
                 "vision":true
             }
         ]}"#;
@@ -1339,6 +1386,12 @@ mod tests {
                 max_output_tokens: 393_216,
                 input_text: true,
                 input_image: true,
+                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                supported_parameters: vec![
+                    "tools".into(),
+                    "tool_choice".into(),
+                    "reasoning".into(),
+                ],
             }
         );
         assert_eq!(
@@ -1350,6 +1403,8 @@ mod tests {
                 max_output_tokens: 524_288,
                 input_text: false,
                 input_image: true,
+                reasoning_levels: vec![],
+                supported_parameters: vec![],
             }
         );
         assert_eq!(
@@ -1361,6 +1416,8 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning_levels: vec![],
+                supported_parameters: vec![],
             }
         );
         assert_eq!(
@@ -1372,6 +1429,8 @@ mod tests {
                 max_output_tokens: 4096,
                 input_text: true,
                 input_image: true,
+                reasoning_levels: vec!["high".into()],
+                supported_parameters: vec![],
             }
         );
     }

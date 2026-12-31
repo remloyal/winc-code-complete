@@ -1238,6 +1238,14 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         UiLocale::En => "Max output tokens (0=default)",
         UiLocale::Zh => "最大输出 Token（0=默认）",
     };
+    let reasoning_placeholder = match locale {
+        UiLocale::En => "Reasoning levels (e.g. low, high, max)",
+        UiLocale::Zh => "推理等级（如 low, high, max）",
+    };
+    let params_placeholder = match locale {
+        UiLocale::En => "Supported parameters (e.g. tools, reasoning)",
+        UiLocale::Zh => "支持的参数（如 tools, reasoning）",
+    };
     let image_label = match locale {
         UiLocale::En => "Image input",
         UiLocale::Zh => "支持图片输入",
@@ -1443,6 +1451,27 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
                                 &format!("model:{p_index}:{m_index}:max"),
                                 &model.max_output_tokens.to_string(),
                                 max_output_placeholder,
+                            )
+                        ]
+                    },
+                    {
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": [
+                            text_input(
+                                &format!("model:{p_index}:{m_index}:reasoning"),
+                                &crate::chat::panel_settings::format_tag_list(
+                                    &model.reasoning_levels,
+                                ),
+                                reasoning_placeholder,
+                            ),
+                            text_input(
+                                &format!("model:{p_index}:{m_index}:params"),
+                                &crate::chat::panel_settings::format_tag_list(
+                                    &model.supported_parameters,
+                                ),
+                                params_placeholder,
                             )
                         ]
                     },

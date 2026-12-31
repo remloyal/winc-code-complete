@@ -1293,6 +1293,13 @@ impl Engine {
                     "name" => model.display_name = value.to_owned(),
                     "ctx" => model.context_window = value.trim().parse().unwrap_or(0),
                     "max" => model.max_output_tokens = value.trim().parse().unwrap_or(0),
+                    "reasoning" => {
+                        model.reasoning_levels = crate::chat::panel_settings::parse_tag_list(value)
+                    }
+                    "params" => {
+                        model.supported_parameters =
+                            crate::chat::panel_settings::parse_tag_list(value)
+                    }
                     _ => {}
                 }
             }
@@ -2043,6 +2050,8 @@ impl Engine {
                     max_output_tokens: 0,
                     input_text: true,
                     input_image: false,
+                    reasoning_levels: Vec::new(),
+                    supported_parameters: Vec::new(),
                 }],
             });
         self.chat.connection_test = None;
@@ -2196,6 +2205,8 @@ impl Engine {
                     max_output_tokens: 0,
                     input_text: true,
                     input_image: false,
+                    reasoning_levels: Vec::new(),
+                    supported_parameters: Vec::new(),
                 });
             self.render_chat_full();
             self.sync_settings_inputs();
@@ -3108,6 +3119,14 @@ impl Engine {
                 self.set_page_input(
                     &format!("model:{p_index}:{m_index}:max"),
                     &model.max_output_tokens.to_string(),
+                );
+                self.set_page_input(
+                    &format!("model:{p_index}:{m_index}:reasoning"),
+                    &crate::chat::panel_settings::format_tag_list(&model.reasoning_levels),
+                );
+                self.set_page_input(
+                    &format!("model:{p_index}:{m_index}:params"),
+                    &crate::chat::panel_settings::format_tag_list(&model.supported_parameters),
                 );
             }
         }

@@ -39,6 +39,12 @@ pub struct ModelProfile {
     pub input_text: bool,
     #[serde(default)]
     pub input_image: bool,
+    /// Reasoning effort levels advertised by the provider (e.g. `low`, `high`, `max`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    /// Request parameters the model supports (e.g. `tools`, `tool_choice`, `reasoning`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_parameters: Vec<String>,
 }
 
 /// A provider service profile shown as a card in the Model & service settings tab.
@@ -98,6 +104,8 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
         max_output_tokens: 0,
         input_text: true,
         input_image: false,
+        reasoning_levels: Vec::new(),
+        supported_parameters: Vec::new(),
     }];
     if completion_model != chat_model && !completion_model.is_empty() {
         models.push(ModelProfile {
@@ -107,6 +115,8 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
             max_output_tokens: 0,
             input_text: true,
             input_image: false,
+            reasoning_levels: Vec::new(),
+            supported_parameters: Vec::new(),
         });
     }
     let name = match config.provider {
@@ -167,6 +177,18 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
         };
         let input_text = info.input_text && old.map(|model| model.input_text).unwrap_or(true);
         let input_image = info.input_image || old.map(|model| model.input_image).unwrap_or(false);
+        let reasoning_levels = if info.reasoning_levels.is_empty() {
+            old.map(|model| model.reasoning_levels.clone())
+                .unwrap_or_default()
+        } else {
+            info.reasoning_levels.clone()
+        };
+        let supported_parameters = if info.supported_parameters.is_empty() {
+            old.map(|model| model.supported_parameters.clone())
+                .unwrap_or_default()
+        } else {
+            info.supported_parameters.clone()
+        };
         models.push(ModelProfile {
             id: id.to_owned(),
             display_name,
@@ -174,6 +196,8 @@ pub fn merge_picked_models(existing: &[ModelProfile], picked: &[ModelInfo]) -> V
             max_output_tokens,
             input_text,
             input_image,
+            reasoning_levels,
+            supported_parameters,
         });
     }
     models
@@ -407,6 +431,23 @@ fn parse_debounce(raw: &str) -> Option<u64> {
 
 fn parse_context_window(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
+}
+
+/// Parses comma-separated metadata tags (reasoning levels / supported parameters), lowercased
+/// without duplicates while preserving order.
+pub fn parse_tag_list(raw: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let tag = part.trim().to_ascii_lowercase();
+        if !tag.is_empty() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+pub fn format_tag_list(tags: &[String]) -> String {
+    tags.join(", ")
 }
 
 /// Removes the stored in-page overrides file.
@@ -650,6 +691,8 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning_levels: vec![],
+                supported_parameters: vec![],
             },
             ModelProfile {
                 id: "custom".into(),
@@ -658,6 +701,8 @@ mod tests {
                 max_output_tokens: 1024,
                 input_text: true,
                 input_image: false,
+                reasoning_levels: vec!["medium".into()],
+                supported_parameters: vec!["tools".into()],
             },
         ];
         let picked = vec![
@@ -668,6 +713,12 @@ mod tests {
                 max_output_tokens: 393_216,
                 input_text: true,
                 input_image: true,
+                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                supported_parameters: vec![
+                    "tools".into(),
+                    "tool_choice".into(),
+                    "reasoning".into(),
+                ],
             },
             ModelInfo {
                 id: "custom".into(),
@@ -676,6 +727,8 @@ mod tests {
                 max_output_tokens: 0,
                 input_text: true,
                 input_image: false,
+                reasoning_levels: vec![],
+                supported_parameters: vec![],
             },
             ModelInfo {
                 id: "new/b".into(),
@@ -684,6 +737,8 @@ mod tests {
                 max_output_tokens: 2048,
                 input_text: true,
                 input_image: false,
+                reasoning_levels: vec!["high".into()],
+                supported_parameters: vec!["tools".into()],
             },
         ];
         let merged = merge_picked_models(&existing, &picked);
@@ -693,16 +748,38 @@ mod tests {
         assert_eq!(merged[0].context_window, 1_000_000);
         assert_eq!(merged[0].max_output_tokens, 393_216);
         assert!(merged[0].input_image);
+        assert_eq!(merged[0].reasoning_levels, vec!["low", "high", "max"]);
+        assert_eq!(
+            merged[0].supported_parameters,
+            vec!["tools", "tool_choice", "reasoning"]
+        );
         // User display name is kept, API context window backfills, omitted max output stays.
         assert_eq!(merged[1].display_name, "My Name");
         assert_eq!(merged[1].context_window, 8192);
         assert_eq!(merged[1].max_output_tokens, 1024);
+        assert_eq!(merged[1].reasoning_levels, vec!["medium"]);
+        assert_eq!(merged[1].supported_parameters, vec!["tools"]);
         // New model falls back to its id and uses the API values.
         assert_eq!(merged[2].display_name, "new/b");
         assert_eq!(merged[2].max_output_tokens, 2048);
         assert_eq!(merged[2].context_window, 0);
         assert!(merged[2].input_text);
         assert!(!merged[2].input_image);
+        assert_eq!(merged[2].reasoning_levels, vec!["high"]);
+        assert_eq!(merged[2].supported_parameters, vec!["tools"]);
+    }
+
+    #[test]
+    fn parses_and_formats_metadata_tag_lists() {
+        assert_eq!(
+            parse_tag_list(" Low, HIGH, low ,  max "),
+            vec!["low", "high", "max"]
+        );
+        assert!(parse_tag_list(" , ").is_empty());
+        assert_eq!(
+            format_tag_list(&["low".into(), "high".into(), "max".into()]),
+            "low, high, max"
+        );
     }
 
     #[test]
