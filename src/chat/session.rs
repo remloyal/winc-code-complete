@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::autocomplete::generate::TokenUsage;
 use crate::rpc::Position;
 
 const MAX_CONVERSATIONS: usize = 20;
@@ -138,6 +139,10 @@ pub struct ChatSession {
     pub stream_buf: String,
     pub last_error: Option<String>,
     pub notice: Option<String>,
+    /// Cumulative chat token usage for this plugin session (not persisted).
+    pub usage: TokenUsage,
+    /// Conversation awaiting a second click to delete (history view).
+    pub pending_delete: Option<u64>,
     history_path: PathBuf,
 }
 
@@ -159,6 +164,8 @@ impl ChatSession {
             stream_buf: String::new(),
             last_error: None,
             notice: None,
+            usage: TokenUsage::default(),
+            pending_delete: None,
             history_path,
         };
         if let Some(file) = session.read_stored() {
@@ -208,6 +215,8 @@ impl ChatSession {
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
+        self.pending_delete = None;
+        self.usage = TokenUsage::default();
         self.save();
     }
 
@@ -224,6 +233,7 @@ impl ChatSession {
             self.attached.clear();
             self.last_error = None;
             self.notice = None;
+            self.pending_delete = None;
             self.save();
         }
     }
@@ -237,7 +247,62 @@ impl ChatSession {
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
+        self.pending_delete = None;
+        self.usage = TokenUsage::default();
         self.save();
+    }
+
+    pub fn delete_conversation(&mut self, conversation_id: u64) {
+        if self.streaming {
+            return;
+        }
+        self.pending_delete = None;
+        if self.conversations.len() <= 1 {
+            self.clear_current();
+            return;
+        }
+        let Some(idx) = self
+            .conversations
+            .iter()
+            .position(|c| c.id == conversation_id)
+        else {
+            return;
+        };
+        self.conversations.remove(idx);
+        if self.active > idx {
+            self.active -= 1;
+        } else if self.active >= self.conversations.len() {
+            self.active = self.conversations.len() - 1;
+        }
+        self.last_error = None;
+        self.notice = None;
+        self.save();
+    }
+
+    pub fn rename_conversation(&mut self, conversation_id: u64, title: &str) {
+        if self.streaming {
+            return;
+        }
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(conv) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            conv.title = short_title(title);
+            conv.updated_at = unix_millis();
+            self.save();
+        }
+    }
+
+    pub fn record_usage(&mut self, usage: &TokenUsage) {
+        self.usage.prompt_tokens += usage.prompt_tokens;
+        self.usage.completion_tokens += usage.completion_tokens;
+        self.usage.cache_hit_tokens += usage.cache_hit_tokens;
+        self.usage.cache_miss_tokens += usage.cache_miss_tokens;
     }
 
     pub fn attach_context(&mut self, item: ContextItem) {
@@ -278,30 +343,44 @@ impl ChatSession {
         Some((expanded, context))
     }
 
-    /// Removes the last plain assistant reply so it can be regenerated. Returns the expanded
-    /// text of the last user message (used to re-attach context) when a reply was removed.
-    pub fn pop_last_assistant(&mut self) -> Option<String> {
+    /// Truncates history at a plain assistant message `idx` (removing that reply and anything
+    /// after it) so the model can regenerate from there. Returns the last preceding user text.
+    pub fn retry_from_assistant(&mut self, idx: usize) -> Option<String> {
         if self.streaming {
             return None;
         }
         let msgs = &mut self.current_mut().messages;
-        let can_pop = msgs
-            .last()
-            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty());
-        if !can_pop {
+        let msg = msgs.get(idx)?;
+        if msg.role != "assistant" || !msg.tool_calls.is_empty() {
             return None;
         }
-        let expanded = msgs
+        let expanded = msgs[..idx]
             .iter()
             .rev()
             .find(|m| m.role == "user")
             .map(|m| m.content.clone())?;
-        msgs.pop();
+        msgs.truncate(idx);
         self.current_mut().updated_at = unix_millis();
         self.last_error = None;
         self.notice = None;
         self.save();
         Some(expanded)
+    }
+
+    /// Truncates history at a user message `idx` and returns its text so the composer can load
+    /// it for editing and resending.
+    pub fn edit_from_user(&mut self, idx: usize) -> Option<String> {
+        if self.streaming {
+            return None;
+        }
+        let msgs = &mut self.current_mut().messages;
+        let text = msgs.get(idx).filter(|m| m.role == "user")?.content.clone();
+        msgs.truncate(idx);
+        self.current_mut().updated_at = unix_millis();
+        self.last_error = None;
+        self.notice = None;
+        self.save();
+        Some(text)
     }
 
     /// Builds the model message list: system prompt + recent history (skipping leading
@@ -741,11 +820,11 @@ mod tests {
         session.prepare_user_turn("hello").unwrap();
         session.finish_stream(Ok("first reply".into()));
         assert_eq!(session.current().messages.len(), 2);
-        let expanded = session.pop_last_assistant().unwrap();
+        let expanded = session.retry_from_assistant(1).unwrap();
         assert_eq!(expanded, "hello");
         assert_eq!(session.current().messages.len(), 1);
         // Nothing left to pop when the last message is the user turn.
-        assert!(session.pop_last_assistant().is_none());
+        assert!(session.retry_from_assistant(0).is_none());
 
         // Tool-call messages are not treated as a plain reply.
         session.push_assistant_tool_calls(
@@ -756,7 +835,51 @@ mod tests {
                 arguments: "{}".into(),
             }],
         );
-        assert!(session.pop_last_assistant().is_none());
+        assert!(session.retry_from_assistant(1).is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn manages_conversations_and_message_editing() {
+        let (path, mut session) = temp_session("manage");
+        session.prepare_user_turn("first").unwrap();
+        session.finish_stream(Ok("reply 1".into()));
+        session.prepare_user_turn("second").unwrap();
+        session.finish_stream(Ok("reply 2".into()));
+        let second_id = session.current().id;
+        session.new_conversation();
+        session.prepare_user_turn("third").unwrap();
+        let third_id = session.current().id;
+        assert_eq!(session.conversations.len(), 2);
+
+        session.rename_conversation(second_id, "Renamed chat");
+        assert_eq!(
+            session
+                .conversations
+                .iter()
+                .find(|c| c.id == second_id)
+                .unwrap()
+                .title,
+            "Renamed chat"
+        );
+        session.delete_conversation(third_id);
+        assert_eq!(session.conversations.len(), 1);
+        assert_eq!(session.current().id, second_id);
+
+        // Editing a user message truncates everything from that turn onward.
+        assert_eq!(session.edit_from_user(0), Some("first".to_owned()));
+        assert_eq!(session.current().messages.len(), 0);
+        assert!(session.edit_from_user(0).is_none());
+
+        session.prepare_user_turn("fresh").unwrap();
+        session.finish_stream(Ok("fresh reply".into()));
+        assert_eq!(session.retry_from_assistant(1), Some("fresh".to_owned()));
+        assert_eq!(session.current().messages.len(), 1);
+
+        // Deleting the last remaining conversation clears its messages.
+        session.delete_conversation(second_id);
+        assert_eq!(session.conversations.len(), 1);
+        assert!(session.current().messages.is_empty());
         let _ = fs::remove_file(path);
     }
 

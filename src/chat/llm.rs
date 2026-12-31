@@ -18,6 +18,7 @@ use crate::config::{
 pub struct ChatTurnResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
 }
 
 pub const DEEPSEEK_CHAT_BASE: &str = "https://api.deepseek.com";
@@ -206,8 +207,8 @@ impl ChatClient {
                 })
                 .await;
             match attempt {
-                Ok((turn, usage)) => {
-                    if let Some(u) = usage {
+                Ok((mut turn, usage)) => {
+                    if let Some(u) = &usage {
                         crate::log_debug!(
                             "chat usage: prompt={} out={} model={} tools={}",
                             u.prompt_tokens,
@@ -216,6 +217,7 @@ impl ChatClient {
                             turn.tool_calls.len()
                         );
                     }
+                    turn.usage = usage;
                     return Ok(turn);
                 }
                 Err(error) => {
@@ -326,6 +328,7 @@ impl ChatClient {
                 ChatTurnResult {
                     content: content.unwrap_or_default(),
                     tool_calls,
+                    usage: usage.clone(),
                 },
                 usage,
             ));
@@ -353,7 +356,7 @@ impl ChatClient {
                 line_buf.clear();
                 if state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta) {
                     let usage = state.usage.clone();
-                    return Ok((state.finish(), usage));
+                    return Ok((state.finish(usage.clone()), usage));
                 }
             }
         }
@@ -362,7 +365,7 @@ impl ChatClient {
             let _ = state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta);
         }
         let usage = state.usage.clone();
-        Ok((state.finish(), usage))
+        Ok((state.finish(usage.clone()), usage))
     }
 }
 
@@ -434,7 +437,7 @@ impl StreamState {
         }
     }
 
-    fn finish(self) -> ChatTurnResult {
+    fn finish(self, usage: Option<TokenUsage>) -> ChatTurnResult {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         for (idx, acc) in self.tool_acc {
             if acc.name.is_empty() {
@@ -458,6 +461,7 @@ impl StreamState {
         ChatTurnResult {
             content: self.acc,
             tool_calls,
+            usage,
         }
     }
 }
@@ -715,7 +719,7 @@ mod tests {
         let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
         assert!(!state.push(parse_chat_stream_line(line1, false), &mut cb));
         assert!(!state.push(parse_chat_stream_line(line2, false), &mut cb));
-        let turn = state.finish();
+        let turn = state.finish(None);
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].id, "call_9");
         assert_eq!(turn.tool_calls[0].name, "read_file");

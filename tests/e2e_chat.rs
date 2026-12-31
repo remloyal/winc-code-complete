@@ -18,6 +18,7 @@ struct HostClient {
     stdout: BufReader<ChildStdout>,
     requests: Vec<Value>,
     methods_seen: Vec<String>,
+    set_inputs: Vec<String>,
 }
 
 impl HostClient {
@@ -47,6 +48,7 @@ impl HostClient {
             stdout,
             requests: Vec::new(),
             methods_seen: Vec::new(),
+            set_inputs: Vec::new(),
         }
     }
 
@@ -114,6 +116,11 @@ impl HostClient {
                 }
                 if let Some(m) = msg.get("method").and_then(Value::as_str) {
                     self.methods_seen.push(m.to_owned());
+                    if m == "winc/setInput" {
+                        if let Some(value) = msg["params"]["value"].as_str() {
+                            self.set_inputs.push(value.to_owned());
+                        }
+                    }
                 }
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
                 if has_id {
@@ -123,6 +130,7 @@ impl HostClient {
                             "winc/getSecret" => json!({ "value": null }),
                             "winc/lspServers" => json!({ "servers": [] }),
                             "winc/applyEdit" => json!({ "applied": true }),
+                            "winc/showInput" => json!("Renamed chat"),
                             "winc/getEditor" => json!({
                                 "document": 5,
                                 "revision": 1,
@@ -666,4 +674,231 @@ async fn e2e_chat_quick_action_without_show_page_notifies_instead() {
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
     server.abort();
+}
+
+#[tokio::test]
+async fn e2e_chat_mentions_usage_edit_and_history() {
+    let root = std::env::temp_dir().join(format!("winc_complete_mentions_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = "fn foo() {\n    println!(\"hi\");\n}\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let text = if index == 0 { "Reply one" } else { "Reply two" };
+            let chunk = json!({
+                "choices": [{ "delta": { "content": text } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+            });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("manage").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "dev.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": source
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Explain @file:src/main.rs and @symbol:foo"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Reply one")
+            && msg.to_string().contains("Tokens: 12 in / 5 out")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let user = bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(user.contains("<code label=\"src/main.rs\">"), "{user}");
+        assert!(user.contains("fn foo()"), "{user}");
+        assert!(user.contains("symbol:foo"), "{user}");
+        assert!(user.contains("src/main.rs:1"), "{user}");
+    }
+
+    // Retry any assistant message by index.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "retry:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Reply two")
+    })
+    .await;
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    // Load a previous user message back into the composer for editing.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "edit:0" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("\"id\":\"send\"")
+            && !msg.to_string().contains("Reply two")
+    })
+    .await;
+    assert!(
+        host.set_inputs
+            .iter()
+            .any(|v| v.contains("@file:src/main.rs")),
+        "setInput values: {:?}",
+        host.set_inputs
+    );
+
+    // History view: rename and two-step delete.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "new" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "history" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("rename:1")
+            && msg.to_string().contains("delconv:1")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "rename:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Renamed chat")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "delconv:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("confirmdelconv:1")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "confirmdelconv:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("history_list")
+            && !msg.to_string().contains("Renamed chat")
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
 }

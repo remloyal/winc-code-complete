@@ -10,6 +10,7 @@ use crate::autocomplete::lsp_context::{
 };
 use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
+use crate::chat::mentions::{self, Mention};
 use crate::chat::page;
 use crate::chat::rules;
 use crate::chat::session::{
@@ -47,6 +48,11 @@ impl Engine {
             return;
         };
         self.chat.task = None;
+        if let Ok(turn) = &result {
+            if let Some(usage) = &turn.usage {
+                self.chat.session.record_usage(usage);
+            }
+        }
         if self.chat.agent_turn_active {
             match result {
                 Ok(turn) if !turn.tool_calls.is_empty() => {
@@ -382,6 +388,12 @@ impl Engine {
                     }
                 }
             }
+            PendingRpcRequest::ChatRename { id } => {
+                if let Some(title) = msg.get("result").and_then(Value::as_str) {
+                    self.chat.session.rename_conversation(id, title);
+                }
+                self.render_chat_full();
+            }
             _ => {}
         }
     }
@@ -444,6 +456,11 @@ impl Engine {
                     self.request_chat_editor(ChatEditorPurpose::Attach);
                 }
             }
+            "attach_open" => {
+                if !busy {
+                    self.attach_open_files();
+                }
+            }
             "send" => self.start_chat_turn(),
             "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
@@ -498,6 +515,20 @@ impl Engine {
                         self.chat.session.remove_attachment(i);
                         self.render_chat_full();
                     }
+                } else if let Some(idx_str) = id.strip_prefix("retry:") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        self.retry_turn(idx);
+                    }
+                } else if let Some(idx_str) = id.strip_prefix("edit:") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if let Some(text) = self.chat.session.edit_from_user(idx) {
+                            self.chat.pending_apply_target = None;
+                            self.chat.session.draft = text.clone();
+                            self.set_chat_input(&text);
+                            self.render_chat_full();
+                            self.focus_chat_input();
+                        }
+                    }
                 } else if let Some(conv_str) = id.strip_prefix("conv:") {
                     if busy {
                         return;
@@ -507,6 +538,29 @@ impl Engine {
                         self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
                         self.render_chat_full();
+                    }
+                } else if let Some(conv_str) = id.strip_prefix("delconv:") {
+                    if busy {
+                        return;
+                    }
+                    if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        self.chat.session.pending_delete = Some(conv_id);
+                        self.render_chat_full();
+                    }
+                } else if let Some(conv_str) = id.strip_prefix("confirmdelconv:") {
+                    if busy {
+                        return;
+                    }
+                    if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        self.chat.session.delete_conversation(conv_id);
+                        self.render_chat_full();
+                    }
+                } else if let Some(conv_str) = id.strip_prefix("rename:") {
+                    if busy {
+                        return;
+                    }
+                    if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        self.show_rename_input(conv_id);
                     }
                 }
             }
@@ -640,6 +694,7 @@ impl Engine {
             return;
         }
 
+        self.resolve_mentions(&input);
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
         let Some((expanded, context)) = self.chat.session.prepare_user_turn(&input) else {
             return;
@@ -669,16 +724,156 @@ impl Engine {
         self.dispatch_chat_model(seq, cfg);
     }
 
+    /// Resolves `@file:path`, `@symbol:name`, and `@path/to/file` mentions into chat context.
+    fn resolve_mentions(&mut self, input: &str) {
+        let mentions = mentions::parse_mentions(input);
+        if mentions.is_empty() {
+            return;
+        }
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            return;
+        };
+        self.sensitive.refresh();
+        for mention in mentions {
+            let item = match mention {
+                Mention::File(path) => {
+                    let resolved = match tools::resolve_path(&root, &path) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.chat.session.notice = Some(format!("@file:{path}: {err}"));
+                            continue;
+                        }
+                    };
+                    let rel = resolved.strip_prefix(&root_canon).unwrap_or(&resolved);
+                    let check = root.join(rel);
+                    let name = check.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if self.sensitive.is_sensitive(Some(&check), name) {
+                        self.chat.session.notice =
+                            Some(format!("@file:{path}: blocked by privacy policy"));
+                        continue;
+                    }
+                    match tools::read_file_text(&root, &resolved, &self.docs) {
+                        Ok(text) => ContextItem {
+                            label: tools::display_rel(&root, &resolved),
+                            code: tools::truncate_output(&text, 12_000),
+                            target: None,
+                        },
+                        Err(err) => {
+                            self.chat.session.notice = Some(format!("@file:{path}: {err}"));
+                            continue;
+                        }
+                    }
+                }
+                Mention::Symbol(name) => {
+                    match tools::execute_read_tool(
+                        "grep_search",
+                        &json!({ "pattern": name, "case_sensitive": true }),
+                        &root,
+                        &self.docs,
+                        &self.sensitive,
+                    ) {
+                        Ok(matches) => ContextItem {
+                            label: format!("symbol:{name}"),
+                            code: matches,
+                            target: None,
+                        },
+                        Err(err) => {
+                            self.chat.session.notice = Some(format!("@symbol:{name}: {err}"));
+                            continue;
+                        }
+                    }
+                }
+            };
+            self.chat.session.attach_context(item);
+        }
+    }
+
+    fn attach_open_files(&mut self) {
+        let docs: Vec<(String, String)> = self
+            .docs
+            .iter()
+            .map(|(_, doc)| {
+                let label = doc
+                    .path
+                    .as_deref()
+                    .map(|p| {
+                        crate::autocomplete::lsp_context::format_display_path(
+                            p,
+                            self.workspace_root.as_deref(),
+                        )
+                    })
+                    .unwrap_or_else(|| doc.name.clone());
+                (label, doc.rope.to_string())
+            })
+            .collect();
+        if docs.is_empty() {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "No open editor files to attach.".to_owned(),
+                UiLocale::Zh => "没有可附加的已打开文件。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        for (label, text) in docs.into_iter().take(6) {
+            self.chat.session.attach_context(ContextItem {
+                label,
+                code: tools::truncate_output(&text, 12_000),
+                target: None,
+            });
+        }
+        self.render_chat_full();
+    }
+
+    fn show_rename_input(&mut self, conv_id: u64) {
+        let Some(conv) = self
+            .chat
+            .session
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+        else {
+            return;
+        };
+        let current_title = conv.title.clone();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatRename { id: conv_id },
+            },
+        );
+        let title = match self.locale {
+            UiLocale::En => "Rename conversation",
+            UiLocale::Zh => "重命名对话",
+        };
+        self.rpc.request(
+            id,
+            "winc/showInput",
+            json!({ "title": title, "value": current_title }),
+        );
+    }
+
     /// Removes the last plain assistant reply and asks the model again with the same history
     /// (and the attached context of that turn when still available).
     fn retry_last_turn(&mut self) {
+        let idx = self.chat.session.current().messages.len().checked_sub(1);
+        if let Some(idx) = idx {
+            self.retry_turn(idx);
+        }
+    }
+
+    fn retry_turn(&mut self, idx: usize) {
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
         {
             return;
         }
-        let Some(expanded) = self.chat.session.pop_last_assistant() else {
+        let Some(expanded) = self.chat.session.retry_from_assistant(idx) else {
             return;
         };
         let context = if self.chat.turn_expanded == expanded {

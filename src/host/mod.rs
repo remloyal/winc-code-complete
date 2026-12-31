@@ -122,6 +122,9 @@ enum PendingRpcRequest {
     ChatApplyEdit,
     /// `winc/showPage` reply: on failure surface the reason in the panel instead of ignoring it.
     ChatShowPage,
+    ChatRename {
+        id: u64,
+    },
     AgentWrite {
         call_id: String,
         abs_path: String,
@@ -1045,6 +1048,7 @@ impl Engine {
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
+                | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
@@ -1103,6 +1107,7 @@ impl Engine {
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
+            | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. }

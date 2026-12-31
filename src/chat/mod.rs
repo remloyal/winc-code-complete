@@ -2,6 +2,7 @@
 //! slash commands, tool calling with approvals, code apply and session history.
 
 pub mod llm;
+pub mod mentions;
 pub mod page;
 pub mod rules;
 pub mod session;

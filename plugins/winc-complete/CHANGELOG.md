@@ -8,6 +8,14 @@
 - **Diff button** per modified file in the review card, opening Winc's native diff view via `winc/showDiff` (before/after staged text) so each edit can be inspected before Keep/Undo.
 - Tests: patch parsing/applying, diagnostics/symbols formatting, full e2e flow with patch + LSP tools + showDiff.
 
+### Chat context & management
+- **@ mentions**: `@file:path` (or `@path/to/file`) loads a workspace file into the turn context (privacy/ignore checked); `@symbol:name` searches the workspace for matching lines and attaches them as context.
+- **Attach open files**: new `Attach files` composer button attaches all currently open editor documents (up to 6, clipped to 12k chars each).
+- **Edit & resend**: every user message has an **Edit** button that truncates history from that message and loads its text back into the composer; every plain assistant reply has a **Retry** button that regenerates from that reply (in addition to the footer **Regenerate**).
+- **Conversation management**: history view gains **Rename** (`winc/showInput`) and two-step **Delete** (Delete → Confirm delete) controls.
+- **Token usage**: the footer shows cumulative chat tokens (`Tokens: N in / M out`) from OpenAI usage or Ollama eval counts.
+- Tests: mention parsing, conversation/message editing, full e2e (mentions, usage, retry by index, edit-resend, rename, delete).
+
 ## 0.6.0
 
 ### Quick actions & config compatibility

@@ -165,20 +165,65 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
             UiLocale::Zh => "暂无历史会话",
         }));
     }
+    let rename_label = match locale {
+        UiLocale::En => "Rename",
+        UiLocale::Zh => "重命名",
+    };
+    let delete_label = match locale {
+        UiLocale::En => "Delete",
+        UiLocale::Zh => "删除",
+    };
+    let confirm_label = match locale {
+        UiLocale::En => "Confirm delete",
+        UiLocale::Zh => "确认删除",
+    };
     for conv in &session.conversations {
         let marker = if conv.id == session.current().id {
             "● "
         } else {
             ""
         };
-        children.push(button(
+        let mut row = vec![button(
             &format!("conv:{}", conv.id),
             &format!("{marker}{}", conv.title),
             conv.id == session.current().id,
             conv.id != session.current().id,
             false,
             &conv.title,
-        ));
+        )];
+        if session.pending_delete == Some(conv.id) {
+            row.push(button(
+                &format!("confirmdelconv:{}", conv.id),
+                confirm_label,
+                true,
+                false,
+                true,
+                confirm_label,
+            ));
+        } else {
+            row.push(button(
+                &format!("rename:{}", conv.id),
+                rename_label,
+                false,
+                true,
+                true,
+                rename_label,
+            ));
+            row.push(button(
+                &format!("delconv:{}", conv.id),
+                delete_label,
+                false,
+                true,
+                true,
+                delete_label,
+            ));
+        }
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": row
+        }));
     }
     json!({
         "type": "box",
@@ -272,6 +317,23 @@ fn build_chat(
         }));
     }
 
+    let edit_label = match locale {
+        UiLocale::En => "Edit",
+        UiLocale::Zh => "编辑",
+    };
+    let edit_tip = match locale {
+        UiLocale::En => "Load this message into the input to edit and resend",
+        UiLocale::Zh => "载入输入框以编辑并重发",
+    };
+    let retry_msg_label = match locale {
+        UiLocale::En => "Retry",
+        UiLocale::Zh => "重试",
+    };
+    let retry_msg_tip = match locale {
+        UiLocale::En => "Regenerate from this reply",
+        UiLocale::Zh => "从这条回复重新生成",
+    };
+
     for (idx, msg) in current.messages.iter().enumerate() {
         match msg.role.as_str() {
             "user" => {
@@ -280,10 +342,18 @@ fn build_chat(
                     "style": "surface",
                     "gap": 4,
                     "children": [
-                        muted_text(match locale {
-                            UiLocale::En => "You",
-                            UiLocale::Zh => "你",
-                        }),
+                        {
+                            "type": "box",
+                            "direction": "row",
+                            "gap": 4,
+                            "children": [
+                                muted_text(match locale {
+                                    UiLocale::En => "You",
+                                    UiLocale::Zh => "你",
+                                }),
+                                button(&format!("edit:{idx}"), edit_label, false, true, true, edit_tip)
+                            ]
+                        },
                         markdown(&format!("u{idx}"), &msg.content)
                     ]
                 }));
@@ -297,7 +367,23 @@ fn build_chat(
                 children.push(tool_result_card(&name, &msg.content));
             }
             _ => {
-                let mut inner = vec![muted_text("Winc Complete")];
+                let mut header = vec![muted_text("Winc Complete")];
+                if msg.tool_calls.is_empty() && !msg.content.trim().is_empty() {
+                    header.push(button(
+                        &format!("retry:{idx}"),
+                        retry_msg_label,
+                        false,
+                        true,
+                        true,
+                        retry_msg_tip,
+                    ));
+                }
+                let mut inner = vec![json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": header
+                })];
                 if !msg.content.trim().is_empty() {
                     inner.push(markdown(&format!("msg_{idx}"), &msg.content));
                 }
@@ -495,6 +581,20 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
             UiLocale::Zh => "将当前编辑器选区（无选区时为文件内容）作为上下文",
         },
     )];
+    actions.push(button(
+        "attach_open",
+        match locale {
+            UiLocale::En => "Attach files",
+            UiLocale::Zh => "附加打开文件",
+        },
+        false,
+        true,
+        true,
+        match locale {
+            UiLocale::En => "Attach all currently open editor files as context",
+            UiLocale::Zh => "将当前打开的所有编辑器文件作为上下文",
+        },
+    ));
     let can_retry = !session.streaming
         && session.last_error.is_none()
         && session
@@ -565,6 +665,19 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
     }
     if let Some(notice) = &session.notice {
         children.push(muted_text(&truncate_label(notice, 200)));
+    }
+    if session.usage.prompt_tokens + session.usage.completion_tokens > 0 {
+        let label = match locale {
+            UiLocale::En => format!(
+                "Tokens: {} in / {} out",
+                session.usage.prompt_tokens, session.usage.completion_tokens
+            ),
+            UiLocale::Zh => format!(
+                "Token：输入 {} / 输出 {}",
+                session.usage.prompt_tokens, session.usage.completion_tokens
+            ),
+        };
+        children.push(muted_text(&label));
     }
 
     json!({ "type": "box", "gap": 4, "children": children })

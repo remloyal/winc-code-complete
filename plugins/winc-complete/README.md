@@ -30,6 +30,9 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
 - Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
 - **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.
+- **Attach files** attaches all currently open editor documents (up to 6, clipped to 12k chars each). In the message text, `@file:path` (or `@path/to/file`) adds a workspace file and `@symbol:name` adds matching workspace lines as context for that turn.
+- Every user message has an **Edit** button (loads its text back into the composer and removes that turn onward for resending); every plain assistant reply has a **Retry** button to regenerate from there.
+- **History** view supports **Rename** (via Winc's input prompt) and two-step **Delete** (Delete → Confirm delete). The composer footer shows cumulative chat tokens (`Tokens: N in / M out`).
 - Replies containing fenced code blocks show an **Apply code** button that replaces the attached selection (or the current editor selection/caret) with the first code block; edits are one undo unit (`Ctrl+Z`).
 - After a plain assistant reply, **Regenerate** removes that reply and asks the model again with the same history (and the attached context of that turn when still available).
 - **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md` (then `.winc-complete/rules.md`) from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars).
