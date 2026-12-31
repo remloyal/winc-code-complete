@@ -246,6 +246,8 @@ pub struct PluginConfig {
     pub context_window: u64,
     /// Include clipboard content in chat context.
     pub clipboard_context: bool,
+    /// Tool names that skip approval across chats.
+    pub always_allow_tools: Vec<String>,
 }
 
 impl Default for PluginConfig {
@@ -273,7 +275,67 @@ impl Default for PluginConfig {
             candidate_count: 1,
             context_window: 0,
             clipboard_context: false,
+            always_allow_tools: Vec::new(),
         }
+    }
+}
+
+/// Normalizes a single tool name to lowercase safe ASCII (alphanumeric, `_`, `-`), 1-64 chars.
+fn normalize_tool_name(raw: &str) -> Option<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    (1..=64)
+        .contains(&name.len())
+        .then_some(name)
+        .filter(|name| {
+            name.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+}
+
+fn push_tool_name(tools: &mut Vec<String>, raw: &str) {
+    if let Some(name) = normalize_tool_name(raw) {
+        if !tools.contains(&name) {
+            tools.push(name);
+        }
+    }
+}
+
+/// Parses a comma-separated list of tool names, keeping first-seen order and ignoring invalid items.
+pub fn parse_always_allow_tools(raw: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    for part in raw.split(',') {
+        push_tool_name(&mut tools, part);
+    }
+    tools
+}
+
+/// Formats tool names for display in a text input.
+pub fn format_always_allow_tools(tools: &[String]) -> String {
+    tools.join(", ")
+}
+
+/// Normalizes and deduplicates an existing list of tool names.
+pub fn normalize_always_allow_list(tools: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tool in tools {
+        push_tool_name(&mut normalized, tool);
+    }
+    normalized
+}
+
+fn parse_always_allow_setting(value: &Value) -> Vec<String> {
+    let mut tools = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    push_tool_name(&mut tools, raw);
+                }
+            }
+            tools
+        }
+        Value::String(raw) => parse_always_allow_tools(raw),
+        _ => tools,
     }
 }
 
@@ -365,6 +427,9 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("clipboardContext").and_then(Value::as_bool) {
             cfg.clipboard_context = v;
+        }
+        if let Some(v) = obj.get("alwaysAllowTools") {
+            cfg.always_allow_tools = parse_always_allow_setting(v);
         }
 
         cfg
@@ -758,5 +823,49 @@ mod tests {
         assert_eq!(cfg.context_window, 4_096);
         let cfg = PluginConfig::from_settings(&json!({ "contextWindow": "bogus" }));
         assert_eq!(cfg.context_window, 0);
+        assert!(PluginConfig::default().always_allow_tools.is_empty());
+    }
+
+    #[test]
+    fn parses_always_allow_tools_from_array_and_csv() {
+        let long = "a".repeat(65);
+        let max = "b".repeat(64);
+        let from_array = PluginConfig::from_settings(&json!({
+            "alwaysAllowTools": [
+                " run_command ",
+                "edit_file",
+                "Run_Command",
+                "",
+                "bad tool",
+                "bad/name",
+                "tool-1",
+                long.clone(),
+                max.clone()
+            ]
+        }));
+        assert_eq!(
+            from_array.always_allow_tools,
+            vec!["run_command", "edit_file", "tool-1", max.as_str()]
+        );
+
+        let from_csv = PluginConfig::from_settings(&json!({
+            "alwaysAllowTools": " read_file, run_command , READ_FILE, bad name, tool-2, tool-2 "
+        }));
+        assert_eq!(
+            from_csv.always_allow_tools,
+            vec!["read_file", "run_command", "tool-2"]
+        );
+
+        let invalid = PluginConfig::from_settings(&json!({ "alwaysAllowTools": 42 }));
+        assert!(invalid.always_allow_tools.is_empty());
+
+        assert_eq!(
+            parse_always_allow_tools(" Read_File , run-command , x, !!! "),
+            vec!["read_file", "run-command", "x"]
+        );
+        assert_eq!(
+            format_always_allow_tools(&["read_file".to_owned(), "run_command".to_owned()]),
+            "read_file, run_command"
+        );
     }
 }

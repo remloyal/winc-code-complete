@@ -6,7 +6,7 @@
   "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.0.17",
+  "version": "0.0.18",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -324,6 +324,14 @@
         "min": 0,
         "max": 2000000,
         "integer": true
+      },
+      {
+        "key": "alwaysAllowTools",
+        "title": "%setting.alwaysAllowTools.title%",
+        "description": "%setting.alwaysAllowTools.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "run_command, fetch_url"
       }
     ],
     "keybindings": [

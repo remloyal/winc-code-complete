@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 pub const INVALID_PARAMS: i64 = -32602;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INTERNAL: i64 = -32603;
+/// The code of an agent error that asks the client to authenticate first.
+pub const AUTH_REQUIRED: i64 = -32001;
 /// The code of the error of a request cut short by the end of the agent process.
 pub const CLOSED: i64 = -32099;
 const STDERR_TAIL: usize = 4000;
@@ -57,6 +59,24 @@ impl AcpError {
     fn to_value(&self) -> Value {
         json!({ "code": self.code, "message": self.message })
     }
+}
+
+/// Whether an agent error means the agent needs the user to sign in.
+pub fn auth_error(err: &AcpError) -> bool {
+    if err.code == AUTH_REQUIRED {
+        return true;
+    }
+    let message = err.message.to_ascii_lowercase();
+    [
+        "auth",
+        "login",
+        "sign in",
+        "unauthorized",
+        "unauthenticated",
+        "credentials",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// A message of the agent that is not a response to our request.
@@ -679,6 +699,7 @@ fn usage_report(update: &Value) -> AcpUsage {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     Message(String),
+    UserMessage(String),
     Thought(String),
     Tool(ToolReport),
     Plan(Vec<(String, String)>),
@@ -763,17 +784,25 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
     })
 }
 
+/// Reads the content text of a message chunk (plain string or `{ type: "text", text }`).
+fn chunk_text(update: &Value) -> Option<String> {
+    match update.get("content")? {
+        Value::String(text) => Some(text.clone()),
+        content => content
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
+}
+
 /// Reads the `update` object of a `session/update` notification.
 pub fn update(update: &Value) -> Update {
-    let chunk = || {
-        update
-            .pointer("/content/text")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
     match update.get("sessionUpdate").and_then(Value::as_str) {
-        Some("agent_message_chunk") => chunk().map_or(Update::Ignored, Update::Message),
-        Some("agent_thought_chunk") => chunk().map_or(Update::Ignored, Update::Thought),
+        Some("agent_message_chunk") => chunk_text(update).map_or(Update::Ignored, Update::Message),
+        Some("user_message_chunk") => {
+            chunk_text(update).map_or(Update::Ignored, Update::UserMessage)
+        }
+        Some("agent_thought_chunk") => chunk_text(update).map_or(Update::Ignored, Update::Thought),
         Some("tool_call" | "tool_call_update") => {
             tool_report(update).map_or(Update::Ignored, Update::Tool)
         }
@@ -1177,6 +1206,12 @@ pub enum AcpEvent {
     Incoming {
         incoming: Incoming,
     },
+    /// The agent answered `initialize` with its capabilities and sign-in methods.
+    Initialized {
+        seq: u64,
+        capabilities: Capabilities,
+        auth_methods: Vec<AuthMethod>,
+    },
     SessionReady {
         seq: u64,
         session_id: String,
@@ -1210,6 +1245,16 @@ pub fn run_mock_agent() {
     }
     fn reply(out: &mut impl Write, id: &Value, result: Value) {
         send(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+    fn error_reply(out: &mut impl Write, id: &Value, code: i64, message: &str) {
+        send(
+            out,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        );
     }
     fn update(out: &mut impl Write, session: &str, update: Value) {
         send(
@@ -1309,6 +1354,9 @@ pub fn run_mock_agent() {
     let mut mode_current = String::from("ask");
     let mut model_current = String::from("mock-model-1");
     let mut verbosity_current = String::from("low");
+    let mut authenticated = std::env::var("WINC_ACP_MOCK_AUTH_REQUIRED")
+        .map(|value| value != "1" && !value.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
     let mut next_id = 100u64;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -1352,6 +1400,11 @@ pub fn run_mock_agent() {
                     cwd = dir.to_owned();
                 }
                 log(&format!("session/new: {params}"));
+                if !authenticated {
+                    log("session/new auth required");
+                    error_reply(&mut out, &id, -32000, "Authentication required");
+                    continue;
+                }
                 session = "mock-session-1".to_owned();
                 reply(
                     &mut out,
@@ -1423,6 +1476,14 @@ pub fn run_mock_agent() {
                         &mut out,
                         &session,
                         json!({
+                            "sessionUpdate": "user_message_chunk",
+                            "content": { "type": "text", "text": "Previous question" }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": "Replayed session." }
                         }),
@@ -1444,6 +1505,7 @@ pub fn run_mock_agent() {
             }
             "authenticate" => {
                 log(&format!("authenticate: {params}"));
+                authenticated = true;
                 reply(&mut out, &id, json!({}));
             }
             "session/prompt" => {
@@ -1852,6 +1914,39 @@ mod tests {
             assert_eq!(npx.program, "cmd");
             assert_eq!(npx.args[0], "/C");
         }
+    }
+
+    #[test]
+    fn parses_user_message_chunk_and_auth_errors() {
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": { "type": "text", "text": "Previous question" }
+            })),
+            Update::UserMessage("Previous question".into())
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": "Replayed prompt"
+            })),
+            Update::UserMessage("Replayed prompt".into())
+        );
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "user_message_chunk" })),
+            Update::Ignored
+        );
+        assert!(auth_error(&AcpError::new(
+            -32000,
+            "Authentication required"
+        )));
+        assert!(auth_error(&AcpError::new(AUTH_REQUIRED, "Nope")));
+        assert!(auth_error(&AcpError::new(-32000, "Please sign in first")));
+        assert!(!auth_error(&AcpError::new(-32000, "unsupported method")));
+        assert!(!auth_error(&AcpError::new(
+            METHOD_NOT_FOUND,
+            "unsupported method session/foo"
+        )));
     }
 
     #[test]

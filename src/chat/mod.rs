@@ -134,6 +134,57 @@ pub struct PendingCodebaseLookup {
     pub created: Instant,
 }
 
+/// Pending `/mcp:<server>:<name>` prompt render request.
+#[derive(Debug, Clone)]
+pub struct PendingMcpPrompt {
+    /// Arguments and extra text after the `/mcp:<server>:<name>` command token.
+    pub original_rest: String,
+    /// Original draft restored when prompt rendering fails.
+    pub draft: String,
+    pub server: String,
+    pub name: String,
+    /// Non-argument text appended after the rendered prompt.
+    pub extra: String,
+    pub created: Instant,
+}
+
+/// True when `part` can appear as `<server>` or `<name>` in `/mcp:<server>:<name>`.
+pub fn mcp_prompt_component_valid(part: &str) -> bool {
+    !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c == ':')
+}
+
+/// Builds `/mcp:<server>:<name>` when both components are representable in the command.
+pub fn mcp_prompt_command(server: &str, name: &str) -> Option<String> {
+    (mcp_prompt_component_valid(server) && mcp_prompt_component_valid(name))
+        .then(|| format!("/mcp:{server}:{name}"))
+}
+
+/// True when `input` starts with `/mcp:` (case-insensitive).
+pub fn has_mcp_prompt_prefix(input: &str) -> bool {
+    input
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"/mcp:"))
+}
+
+/// Parses `/mcp:<server>:<name> [rest]` into `(server, name, rest)`.
+pub fn parse_mcp_prompt_command(input: &str) -> Option<(&str, &str, &str)> {
+    let input = input.trim();
+    if !has_mcp_prompt_prefix(input) {
+        return None;
+    }
+    let after = &input[5..];
+    let (command, rest) = match after.find(char::is_whitespace) {
+        Some(index) => (&after[..index], after[index..].trim()),
+        None => (after, ""),
+    };
+    let (server, name) = command.split_once(':')?;
+    if !mcp_prompt_component_valid(server) || !mcp_prompt_component_valid(name) {
+        return None;
+    }
+    Some((server, name, rest))
+}
+
 /// Result of an in-page "Test connection" request.
 #[derive(Debug, Clone)]
 pub enum ConnectionTest {
@@ -189,6 +240,8 @@ pub struct ChatRuntime {
     pub symbol_lookup: Option<PendingSymbolLookup>,
     /// Pending embedding retrieval for `@codebase` mentions in the next user turn.
     pub codebase_lookup: Option<PendingCodebaseLookup>,
+    /// Pending `/mcp:` prompt rendering request.
+    pub mcp_prompt_lookup: Option<PendingMcpPrompt>,
     /// True while a next-edit prediction request is running.
     pub next_edit_pending: bool,
     /// Winc terminal id opened from the chat composer (for live `@terminal` context).
@@ -213,6 +266,8 @@ pub struct ChatRuntime {
     pub todo_items: Vec<TodoItem>,
     /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
     pub mcp_tools: Vec<crate::mcp::McpTool>,
+    /// MCP prompt templates advertised by connected servers (server name, prompt).
+    pub mcp_prompts: Vec<(String, crate::mcp::McpPrompt)>,
     pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
     pub mcp_generation: u64,
 
@@ -242,6 +297,7 @@ impl Default for ChatRuntime {
             export_pending: false,
             symbol_lookup: None,
             codebase_lookup: None,
+            mcp_prompt_lookup: None,
             next_edit_pending: false,
             winc_terminal_id: None,
             last_action: None,
@@ -259,6 +315,7 @@ impl Default for ChatRuntime {
             turn_expanded: String::new(),
             todo_items: Vec::new(),
             mcp_tools: Vec::new(),
+            mcp_prompts: Vec::new(),
             mcp_connections: Vec::new(),
             mcp_generation: 0,
             acp: None,

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.18
+
+### MCP prompts, global always-allow, HTML export and ACP polish
+- **MCP prompts in the `/` palette**: MCP servers' `prompts/list` entries are shown in the slash palette and `/help` as `/mcp:<server>:<name>` (with descriptions); clicking inserts the command. Sending `/mcp:<server>:<name> [key=value ...] [extra text]` runs `prompts/get` (quoted `key=value` values supported, single-argument shorthand, required-argument validation) and sends the rendered prompt text as the user message; `--mcp-mock` now exposes a `greet` prompt.
+- **Global always-allow**: a new `alwaysAllowTools` setting (comma-separated tool names) and in-page **Always-allow tools** field persist a cross-conversation allow list; clicking **Always allow** on an approval card now saves the tool globally (panel-settings override) and skips approval in new conversations. `"Always allowing … in all conversations."` is shown when saved.
+- **HTML export**: `/export html` and `/export md` export the current conversation; History view adds **Export all (HTML)**. HTML output is a self-contained, escaped document with light/dark styles, headings, code blocks, tables-free safe Markdown subset, tool calls and usage lines (`export::conversation_html` / `history_html`). First-message conversation titles now use `session::title_from_user_text` to strip slash-command/mention noise.
+- **ACP polish**: `session/update` `user_message_chunk` is parsed and replayed as user messages before assistant replay text on `session/load`; auth-related `session/new`/load/prompt errors show an actionable notice (`ACP agent requires sign-in — open + → Sign in to ACP agent.`), preserve the original error, keep auth methods from `initialize` even when session creation fails, and allow creating the session again after sign-in. The `+` menu adds **Load more ACP sessions** when `session/list` returns a next cursor.
+- Tests: 180 unit + 48 e2e (6 ACP, 16 Agent, 20 Chat, 6 protocol) = 228 passing.
+
 ## 0.0.17
 
 ### ACP header menu, mention palette, complete page settings and multi-file patches

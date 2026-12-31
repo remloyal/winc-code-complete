@@ -174,6 +174,7 @@ impl Engine {
     }
 
     pub fn chat_on_settings_changed(&mut self) {
+        self.chat.mcp_prompt_lookup = None;
         self.refresh_chat_commands();
         if self.chat.open {
             self.render_chat_full();
@@ -848,7 +849,7 @@ impl Engine {
                     self.render_chat_full();
                 }
             }
-            "export" | "export_all_md" | "export_json" => {
+            "export" | "export_all_md" | "export_json" | "export_all_html" => {
                 if !busy {
                     self.start_chat_export(id);
                 }
@@ -913,18 +914,21 @@ impl Engine {
                 if self.chat.acp_permission.is_some() {
                     self.answer_acp_permission(crate::acp::PermissionDecision::AllowAlways);
                 } else if let Some(pending) = self.chat.pending_approval.take() {
-                    self.chat
-                        .agent_always_allow
-                        .insert(pending.call.name.clone());
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => {
-                            format!(
-                                "Always allowing {} in this conversation.",
-                                pending.call.name
-                            )
+                    let tool_name = pending.call.name.clone();
+                    self.chat.agent_always_allow.insert(tool_name.clone());
+                    let saved = self.persist_always_allow_tool(&tool_name);
+                    self.chat.session.notice = Some(match (saved, self.locale) {
+                        (Ok(()), UiLocale::En) => {
+                            format!("Always allowing {tool_name} in all conversations.")
                         }
-                        UiLocale::Zh => {
-                            format!("本对话内将自动允许 {}。", pending.call.name)
+                        (Ok(()), UiLocale::Zh) => {
+                            format!("所有对话中都将自动允许 {tool_name}。")
+                        }
+                        (Err(err), UiLocale::En) => {
+                            format!("Always allowing {tool_name} in this conversation (not saved: {err}).")
+                        }
+                        (Err(err), UiLocale::Zh) => {
+                            format!("本对话内将自动允许 {tool_name}（未保存设置：{err}）。")
                         }
                     });
                     self.render_chat_full();
@@ -1109,6 +1113,9 @@ impl Engine {
             "set_disabled_languages" => {
                 self.chat.settings_draft.disabled_languages = value.to_owned()
             }
+            "set_always_allow_tools" => {
+                self.chat.settings_draft.always_allow_tools = value.to_owned()
+            }
             _ => return,
         }
         self.chat.connection_test = None;
@@ -1222,6 +1229,7 @@ impl Engine {
             view.can_list = rt.capabilities.list;
             view.can_close = rt.capabilities.close;
             view.can_delete = rt.capabilities.delete;
+            view.sessions_next = rt.sessions_next.clone();
             view.usage = rt.usage.as_ref().map(|usage| {
                 let cost = usage.cost.map(|amount| {
                     let amount = format!("{amount:.4}");
@@ -1353,6 +1361,33 @@ impl Engine {
             page::NewMenuAction::Authenticate(_) => {
                 self.start_acp_auth();
             }
+            page::NewMenuAction::LoadMoreAcpSessions => {
+                let Some(cursor) = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .and_then(|rt| rt.sessions_next.clone())
+                else {
+                    return;
+                };
+                let cwd = self
+                    .workspace_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|dir| dir.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| ".".to_owned());
+                if self.acp_list_sessions(cwd, Some(cursor)) {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "Loading more ACP sessions…".to_owned(),
+                        UiLocale::Zh => "正在加载更多 ACP 会话…".to_owned(),
+                    });
+                }
+                self.render_chat_full();
+            }
         }
     }
 
@@ -1456,6 +1491,25 @@ impl Engine {
                 "selected": 0
             }),
         );
+    }
+
+    /// Persists a tool name to the global always-allow override list.
+    fn persist_always_allow_tool(&mut self, tool: &str) -> Result<(), String> {
+        let mut list = self.config.always_allow_tools.clone();
+        list.push(tool.to_owned());
+        let list = crate::config::normalize_always_allow_list(&list);
+        let base = self.base_winc_config().always_allow_tools;
+        let mut overrides = self.panel_settings.clone().unwrap_or_default();
+        overrides.always_allow_tools = (list != base).then_some(list);
+        let saved = if overrides.is_empty() {
+            panel_settings::remove_stored().map(|_| None)
+        } else {
+            overrides.clone().save().map(|_| Some(overrides))
+        }
+        .map_err(|err| err.to_string())?;
+        self.panel_settings = saved;
+        self.rebuild_config_with_overrides();
+        Ok(())
     }
 
     fn apply_approval_policy_override(&mut self, policy: &str) {
@@ -2186,8 +2240,8 @@ impl Engine {
             self.render_chat_full();
             return;
         };
-        let export_all =
-            self.chat.history_mode || action == "export_all_md" || action == "export_json";
+        let export_all = self.chat.history_mode
+            || matches!(action, "export_all_md" | "export_json" | "export_all_html");
         let stamp = export_timestamp();
         let (text, filename) = if action == "export_json" {
             match crate::chat::export::history_json(&self.chat.session.conversations) {
@@ -2198,6 +2252,18 @@ impl Engine {
                     return;
                 }
             }
+        } else if action == "export_html" {
+            let conv = self.chat.session.current();
+            let slug = crate::chat::export::slug(&conv.title);
+            (
+                crate::chat::export::conversation_html(conv),
+                format!("winc-complete-chat-{slug}-{stamp}.html"),
+            )
+        } else if action == "export_all_html" {
+            (
+                crate::chat::export::history_html(&self.chat.session.conversations),
+                format!("winc-complete-history-{stamp}.html"),
+            )
         } else if export_all {
             (
                 crate::chat::export::history_markdown(&self.chat.session.conversations),
@@ -2536,6 +2602,34 @@ impl Engine {
             self.reveal_chat_node("slash_panel");
             return;
         }
+        let acp_backend =
+            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+        if !acp_backend && crate::chat::has_mcp_prompt_prefix(&input) {
+            self.start_mcp_prompt_turn(&input);
+            return;
+        }
+        if input.eq_ignore_ascii_case("/export html") {
+            self.chat.session.draft.clear();
+            self.set_chat_input("");
+            self.start_chat_export("export_html");
+            return;
+        }
+        if input.eq_ignore_ascii_case("/export md")
+            || input.eq_ignore_ascii_case("/export markdown")
+        {
+            self.chat.session.draft.clear();
+            self.set_chat_input("");
+            self.start_chat_export("export");
+            return;
+        }
+        if input.to_ascii_lowercase().starts_with("/export") {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Usage: /export md or /export html".to_owned(),
+                UiLocale::Zh => "用法：/export md 或 /export html".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
         if input.eq_ignore_ascii_case("/compact") {
             let result = self.chat.session.compact_current(2);
             self.chat.history_mode = false;
@@ -2675,6 +2769,169 @@ impl Engine {
             }
         }
         self.begin_chat_turn(input, Vec::new());
+    }
+
+    fn start_mcp_prompt_turn(&mut self, input: &str) {
+        if let Some(pending) = &self.chat.mcp_prompt_lookup {
+            if pending.created.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+            self.chat.mcp_prompt_lookup = None;
+        }
+        let Some((server, name, rest)) = crate::chat::parse_mcp_prompt_command(input) else {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Usage: /mcp:<server>:<name> [key=value ...] [text]".to_owned(),
+                UiLocale::Zh => "用法：/mcp:<服务器>:<名称> [key=value ...] [文本]".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        };
+        let prompt = self
+            .chat
+            .mcp_prompts
+            .iter()
+            .find(|(prompt_server, prompt)| prompt_server == server && prompt.name == name)
+            .map(|(_, prompt)| prompt.clone());
+        let connection = self
+            .chat
+            .mcp_connections
+            .iter()
+            .find(|(server_name, _)| server_name == server)
+            .map(|(_, connection)| connection.clone());
+        let (Some(prompt), Some(connection)) = (prompt, connection) else {
+            let connected = self
+                .chat
+                .mcp_connections
+                .iter()
+                .any(|(server_name, _)| server_name == server);
+            self.chat.session.notice = Some(match (connected, self.locale) {
+                (true, UiLocale::En) => format!("Unknown MCP prompt: {server}/{name}"),
+                (true, UiLocale::Zh) => format!("未知的 MCP 提示词：{server}/{name}"),
+                (false, UiLocale::En) => format!("MCP server `{server}` is not connected."),
+                (false, UiLocale::Zh) => format!("MCP 服务器 `{server}` 未连接。"),
+            });
+            self.render_chat_full();
+            return;
+        };
+        let parsed = parse_mcp_prompt_arguments(rest, &prompt);
+        let missing: Vec<&str> = prompt
+            .arguments
+            .iter()
+            .filter(|arg| {
+                arg.required
+                    && !parsed.arguments.get(&arg.name).is_some_and(|value| {
+                        value.as_str().is_some_and(|text| !text.trim().is_empty())
+                    })
+            })
+            .map(|arg| arg.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let usage_args = prompt
+                .arguments
+                .iter()
+                .map(|arg| {
+                    if arg.required {
+                        format!("{}=<value>", arg.name)
+                    } else {
+                        format!("[{}=<value>]", arg.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let usage = if usage_args.is_empty() {
+                format!("/mcp:{server}:{name}")
+            } else {
+                format!("/mcp:{server}:{name} {usage_args}")
+            };
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "Missing required MCP prompt argument(s): {}. Usage: {usage}",
+                    missing.join(", ")
+                ),
+                UiLocale::Zh => format!(
+                    "缺少必需的 MCP 提示词参数：{}。用法：{usage}",
+                    missing.join(", ")
+                ),
+            });
+            self.render_chat_full();
+            return;
+        }
+        let draft = input.trim().to_owned();
+        self.chat.mcp_prompt_lookup = Some(crate::chat::PendingMcpPrompt {
+            original_rest: rest.to_owned(),
+            draft,
+            server: server.to_owned(),
+            name: name.to_owned(),
+            extra: parsed.extra.clone(),
+            created: Instant::now(),
+        });
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!("Rendering MCP prompt {server}/{name}…"),
+            UiLocale::Zh => format!("正在渲染 MCP 提示词 {server}/{name}…"),
+        });
+        self.render_chat_full();
+        let tx = self.worker_tx.clone();
+        let original_rest = rest.to_owned();
+        let prompt_name = name.to_owned();
+        let arguments = Value::Object(parsed.arguments);
+        tokio::task::spawn_blocking(move || {
+            let result = connection.get_prompt(&prompt_name, arguments);
+            let _ = tx.send(WorkerEvent::McpPromptReady {
+                original_rest,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn chat_mcp_prompt_event(
+        &mut self,
+        original_rest: String,
+        result: Result<String, String>,
+    ) {
+        if !self
+            .chat
+            .mcp_prompt_lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.original_rest == original_rest)
+        {
+            return;
+        }
+        let Some(lookup) = self.chat.mcp_prompt_lookup.take() else {
+            return;
+        };
+        if self.chat.session.streaming || self.chat.agent_turn_active {
+            return;
+        }
+        match result {
+            Ok(text) => {
+                let mut prompt_text = text.trim().to_owned();
+                if prompt_text.is_empty() {
+                    prompt_text = match self.locale {
+                        UiLocale::En => "(empty MCP prompt result)".to_owned(),
+                        UiLocale::Zh => "（MCP 提示词返回空结果）".to_owned(),
+                    };
+                }
+                if !lookup.extra.trim().is_empty() {
+                    prompt_text.push_str("\n\n");
+                    prompt_text.push_str(lookup.extra.trim());
+                }
+                self.chat.session.notice = None;
+                self.begin_chat_turn(prompt_text, Vec::new());
+            }
+            Err(err) => {
+                self.chat.session.draft = lookup.draft.clone();
+                self.set_chat_input(&lookup.draft);
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => {
+                        format!("MCP prompt {}/{}: {err}", lookup.server, lookup.name)
+                    }
+                    UiLocale::Zh => {
+                        format!("MCP 提示词 {}/{}：{err}", lookup.server, lookup.name)
+                    }
+                });
+                self.render_chat_full();
+            }
+        }
     }
 
     fn active_lsp_document(&self) -> Option<(u64, u64, String)> {
@@ -3410,6 +3667,11 @@ impl Engine {
             }
             if (tools::needs_approval(&call.name) || mcp_tool.is_some())
                 && !self.chat.agent_always_allow.contains(&call.name)
+                && !self
+                    .config
+                    .always_allow_tools
+                    .iter()
+                    .any(|name| name == &call.name)
                 && !self.config.approval_policy.allows(&call.name)
             {
                 let summary = match &mcp_tool {
@@ -3524,10 +3786,19 @@ impl Engine {
                 return;
             }
             let (connections, tools) = crate::mcp::connect_servers(&configs, &root);
+            let mut prompts = Vec::new();
+            for (server, connection) in &connections {
+                if let Ok(list) = connection.list_prompts() {
+                    for prompt in list {
+                        prompts.push((server.clone(), prompt));
+                    }
+                }
+            }
             let _ = tx.send(WorkerEvent::McpReady {
                 generation,
                 connections,
                 tools,
+                prompts,
             });
         });
     }
@@ -3536,6 +3807,9 @@ impl Engine {
         self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
         self.mcp_poll_at = None;
         self.chat.mcp_tools.clear();
+        self.chat.mcp_prompts.clear();
+        self.chat.mcp_prompt_lookup = None;
+        page::set_mcp_prompts(Vec::new());
         for (_, connection) in self.chat.mcp_connections.drain(..) {
             connection.stop();
         }
@@ -3560,6 +3834,7 @@ impl Engine {
         generation: u64,
         connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
         tools: Vec<crate::mcp::McpTool>,
+        prompts: Vec<(String, crate::mcp::McpPrompt)>,
     ) {
         if generation != self.chat.mcp_generation {
             for (_, connection) in connections {
@@ -3569,12 +3844,15 @@ impl Engine {
         }
         self.chat.mcp_connections = connections;
         self.chat.mcp_tools = tools;
+        self.chat.mcp_prompts = prompts;
+        page::set_mcp_prompts(self.chat.mcp_prompts.clone());
         self.mcp_poll_at = (!self.chat.mcp_connections.is_empty())
             .then(|| Instant::now() + Duration::from_secs(2));
         log_debug!(
-            "mcp ready: {} servers, {} tools",
+            "mcp ready: {} servers, {} tools, {} prompts",
             self.chat.mcp_connections.len(),
-            self.chat.mcp_tools.len()
+            self.chat.mcp_tools.len(),
+            self.chat.mcp_prompts.len()
         );
     }
 
@@ -5163,5 +5441,66 @@ fn approval_policy_label(locale: UiLocale, policy: &str) -> &'static str {
         (UiLocale::Zh, "ask") => "每次询问",
         (UiLocale::Zh, "edits") => "自动编辑",
         (UiLocale::Zh, _) => "全部允许",
+    }
+}
+
+struct McpPromptArguments {
+    arguments: serde_json::Map<String, Value>,
+    extra: String,
+}
+
+fn split_mcp_prompt_tokens(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut has_token = false;
+    for ch in rest.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn parse_mcp_prompt_arguments(rest: &str, prompt: &crate::mcp::McpPrompt) -> McpPromptArguments {
+    let mut arguments = serde_json::Map::new();
+    let mut extra_tokens = Vec::new();
+    for token in split_mcp_prompt_tokens(rest) {
+        if let Some((key, value)) = token.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
+                arguments.insert(key.to_owned(), Value::String(value.to_owned()));
+                continue;
+            }
+        }
+        extra_tokens.push(token);
+    }
+    // A single-argument prompt takes bare trailing text as that argument's value.
+    if prompt.arguments.len() == 1 && !extra_tokens.is_empty() {
+        let arg_name = &prompt.arguments[0].name;
+        if !arguments.contains_key(arg_name) {
+            arguments.insert(arg_name.clone(), Value::String(extra_tokens.join(" ")));
+            extra_tokens.clear();
+        }
+    }
+    McpPromptArguments {
+        arguments,
+        extra: extra_tokens.join(" "),
     }
 }

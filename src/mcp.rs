@@ -81,6 +81,22 @@ pub struct McpTool {
     pub schema: Value,
 }
 
+/// Argument accepted by an MCP prompt template (`prompts/list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPromptArg {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+/// Prompt template advertised by an MCP server (`prompts/list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPrompt {
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<McpPromptArg>,
+}
+
 type Pending = Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>;
 pub type McpConnections = Vec<(String, Arc<McpConnection>)>;
 type RawTool = (String, String, Value);
@@ -449,6 +465,91 @@ impl McpConnection {
             }
             other => Err(format!("unknown MCP synthetic tool `@{other}`")),
         }
+    }
+
+    /// Fetches the prompt templates advertised by this server (`prompts/list`), following
+    /// `nextCursor` pagination for at most 5 pages.
+    pub fn list_prompts(&self) -> Result<Vec<McpPrompt>, String> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| json!({ "cursor": cursor }))
+                .unwrap_or_else(|| json!({}));
+            let result = self.request("prompts/list", params, CALL_TIMEOUT)?;
+            if let Some(items) = result.get("prompts").and_then(Value::as_array) {
+                for item in items {
+                    let Some(name) = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    else {
+                        continue;
+                    };
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut arguments = Vec::new();
+                    if let Some(args) = item.get("arguments").and_then(Value::as_array) {
+                        for arg in args {
+                            let Some(arg_name) = arg
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                            else {
+                                continue;
+                            };
+                            arguments.push(McpPromptArg {
+                                name: arg_name.to_owned(),
+                                description: arg
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                required: arg
+                                    .get("required")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            });
+                        }
+                    }
+                    prompts.push(McpPrompt {
+                        name: name.to_owned(),
+                        description,
+                        arguments,
+                    });
+                }
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(prompts)
+    }
+
+    /// Renders an MCP prompt (`prompts/get`) and returns readable text including the prompt
+    /// description (when present) and its messages.
+    pub fn get_prompt(&self, name: &str, arguments: Value) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("prompt name is required".to_owned());
+        }
+        let mut params = json!({ "name": name });
+        if !arguments.is_null() {
+            params["arguments"] = arguments;
+        }
+        let result = self.request("prompts/get", params, CALL_TIMEOUT)?;
+        Ok(format_prompt_output(&result))
     }
 
     pub fn stop(&self) {
@@ -2319,6 +2420,23 @@ fn format_prompt_result(result: &Value) -> String {
     }
 }
 
+fn format_prompt_output(result: &Value) -> String {
+    let text = format_prompt_result(result);
+    let has_messages = result
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| !messages.is_empty());
+    let description = result
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty());
+    match (description, has_messages) {
+        (Some(description), true) => format!("{description}\n{text}"),
+        _ => text,
+    }
+}
+
 /// Formats a `tools/call` result (or a raw resource/prompt result) into plain text.
 pub fn format_tool_result(value: &Value) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
@@ -2696,7 +2814,7 @@ pub fn run_mock_server() {
                         .get("protocolVersion")
                         .and_then(Value::as_str)
                         .unwrap_or("2024-11-05"),
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": {}, "prompts": {} },
                     "serverInfo": { "name": "winc-mcp-mock", "version": "1.0.0" }
                 }
             }),
@@ -2755,6 +2873,55 @@ pub fn run_mock_server() {
                         "isError": is_error
                     }
                 })
+            }
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "prompts": [
+                        {
+                            "name": "greet",
+                            "description": "Greeting prompt",
+                            "arguments": [
+                                {
+                                    "name": "who",
+                                    "description": "Who to greet",
+                                    "required": true
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                if name != "greet" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown prompt: {name}") }
+                    })
+                } else {
+                    let who = params
+                        .pointer("/arguments/who")
+                        .and_then(Value::as_str)
+                        .filter(|who| !who.is_empty())
+                        .unwrap_or("world");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "description": "Greeting prompt",
+                            "messages": [{
+                                "role": "user",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!("Hello, {who}!")
+                                }
+                            }]
+                        }
+                    })
+                }
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
             _ => json!({

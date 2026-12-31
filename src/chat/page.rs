@@ -90,6 +90,7 @@ pub struct AcpMenuView {
     pub can_close: bool,
     pub can_delete: bool,
     pub usage: Option<AcpUsageView>,
+    pub sessions_next: Option<String>,
 }
 
 /// Action selected from the top-right `+` menu.
@@ -102,6 +103,7 @@ pub enum NewMenuAction {
     CloseAcpSession,
     DeleteAcpSession,
     Authenticate(String),
+    LoadMoreAcpSessions,
 }
 
 /// One rendered entry of the top-right `+` menu.
@@ -188,6 +190,22 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
                 note,
             });
         }
+        if view
+            .sessions_next
+            .as_deref()
+            .is_some_and(|cursor| !cursor.trim().is_empty())
+        {
+            let label = match locale {
+                UiLocale::En => "Load more ACP sessions",
+                UiLocale::Zh => "加载更多 ACP 会话",
+            };
+            items.push(NewMenuItem {
+                action: NewMenuAction::LoadMoreAcpSessions,
+                label: label.to_owned(),
+                group: Some(sessions_group.to_owned()),
+                note: None,
+            });
+        }
     }
     if view.session_id.is_some() && view.can_close {
         let label = match locale {
@@ -240,6 +258,19 @@ pub fn set_acp_view(view: Option<AcpView>) {
 /// Reads the current ACP snapshot, if any.
 pub fn acp_view() -> Option<AcpView> {
     ACP_VIEW.with(|slot| slot.borrow().clone())
+}
+
+thread_local! {
+    static MCP_PROMPTS: RefCell<Vec<(String, crate::mcp::McpPrompt)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Updates the MCP prompt list shown in the slash panel (called by the host).
+pub fn set_mcp_prompts(prompts: Vec<(String, crate::mcp::McpPrompt)>) {
+    MCP_PROMPTS.with(|slot| *slot.borrow_mut() = prompts);
+}
+
+fn mcp_prompt_entries() -> Vec<(String, crate::mcp::McpPrompt)> {
+    MCP_PROMPTS.with(|slot| slot.borrow().clone())
 }
 
 /// View state supplied by the host when rendering the panel.
@@ -568,6 +599,10 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Export JSON",
         UiLocale::Zh => "导出 JSON",
     };
+    let export_html = match locale {
+        UiLocale::En => "Export all (HTML)",
+        UiLocale::Zh => "导出全部（HTML）",
+    };
     let import_json = match locale {
         UiLocale::En => "Import JSON",
         UiLocale::Zh => "导入 JSON",
@@ -579,6 +614,7 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
         "children": [
             button("export_all_md", export_md, false, true, true, export_md),
             button("export_json", export_json, false, true, true, export_json),
+            button("export_all_html", export_html, false, true, true, export_html),
             button("import_history", import_json, false, true, true, import_json)
         ]
     });
@@ -1260,6 +1296,21 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             UiLocale::Zh => "发送消息且未手动附加上下文时，自动附带当前编辑器选区或文件",
         }
     }));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Always-allow tools (all conversations)",
+            UiLocale::Zh => "始终允许的工具（所有对话）",
+        },
+        text_input(
+            "set_always_allow_tools",
+            &draft.always_allow_tools,
+            "run_command, fetch_url",
+        ),
+        Some(match locale {
+            UiLocale::En => "Comma-separated tool names that run without approval everywhere (also updated by Always allow).",
+            UiLocale::Zh => "以逗号分隔的工具名，在所有对话中无需审批即可运行（点击“总是允许”也会更新）。",
+        }),
+    ));
     children.push(field_group(
         match locale {
             UiLocale::En => "Agent backend",
@@ -1993,6 +2044,10 @@ fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static
             ("test", "Write unit tests for attached code"),
             ("doc", "Add doc comments"),
             ("refactor", "Refactor attached code"),
+            (
+                "export",
+                "Export current conversation: /export md or /export html",
+            ),
             ("compact", "Summarize older messages locally"),
             ("clear", "Clear the current conversation"),
             ("help", "Show commands and mention syntax"),
@@ -2003,6 +2058,7 @@ fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static
             ("test", "为附加代码编写单元测试"),
             ("doc", "补充文档注释"),
             ("refactor", "重构附加代码"),
+            ("export", "导出当前对话：/export md 或 /export html"),
             ("compact", "本地压缩较早对话为摘要"),
             ("clear", "清空当前对话"),
             ("help", "显示可用命令与引用语法"),
@@ -2030,6 +2086,13 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     let mut children = Vec::new();
     let builtins = builtin_command_descriptions(locale);
     let acp_commands = acp_view().map(|view| view.commands).unwrap_or_default();
+    let mcp_prompts = mcp_prompt_entries();
+    let prompt_commands: Vec<(String, &crate::mcp::McpPrompt)> = mcp_prompts
+        .iter()
+        .filter_map(|(server, prompt)| {
+            crate::chat::mcp_prompt_command(server, &prompt.name).map(|command| (command, prompt))
+        })
+        .collect();
     let close_label = match locale {
         UiLocale::En => "Close",
         UiLocale::Zh => "关闭",
@@ -2109,6 +2172,36 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 }));
             }
         }
+        if !prompt_commands.is_empty() {
+            children.push(bold_text(match locale {
+                UiLocale::En => "MCP prompts",
+                UiLocale::Zh => "MCP 提示词",
+            }));
+            for (command, prompt) in prompt_commands.iter().take(12) {
+                let description = if prompt.description.trim().is_empty() {
+                    "MCP prompt"
+                } else {
+                    prompt.description.trim()
+                };
+                let label = format!("{command} — {}", clip_chars(description, 60));
+                children.push(json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 6,
+                    "children": [
+                        button(
+                            &format!("insertcmd:{}", command.trim_start_matches('/')),
+                            command,
+                            false,
+                            true,
+                            true,
+                            &label
+                        ),
+                        muted_text(&label)
+                    ]
+                }));
+            }
+        }
         children.push(muted_text(match locale {
             UiLocale::En => {
                 "Mentions: @file:path[:start-end], @symbol:name, @image:path, @prompt:name, @codebase, @terminal, @clipboard. Type / to filter commands."
@@ -2131,7 +2224,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
             if !full.starts_with(&query) {
                 continue;
             }
-            if shown >= 8 {
+            if shown >= 10 {
                 break;
             }
             shown += 1;
@@ -2157,7 +2250,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
             if !full.starts_with(&query) {
                 continue;
             }
-            if shown >= 8 {
+            if shown >= 10 {
                 break;
             }
             shown += 1;
@@ -2191,7 +2284,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
             if !full.starts_with(&query) {
                 continue;
             }
-            if shown >= 8 {
+            if shown >= 10 {
                 break;
             }
             shown += 1;
@@ -2211,6 +2304,36 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                     button(
                         &format!("insertcmd:{name}"),
                         &full,
+                        false,
+                        true,
+                        true,
+                        description
+                    ),
+                    muted_text(description)
+                ]
+            }));
+        }
+        for (full, prompt) in &prompt_commands {
+            if !full.to_ascii_lowercase().starts_with(&query) {
+                continue;
+            }
+            if shown >= 10 {
+                break;
+            }
+            shown += 1;
+            let description = if prompt.description.trim().is_empty() {
+                "MCP prompt"
+            } else {
+                prompt.description.trim()
+            };
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button(
+                        &format!("insertcmd:{}", full.trim_start_matches('/')),
+                        full,
                         false,
                         true,
                         true,
@@ -2469,7 +2592,8 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     children.push(slash_panel_node(session, locale));
     children.push(mention_panel_node(session, opts.workspace_root, locale));
 
-    let mut command_list = "/explain /fix /test /doc /refactor /compact /clear /help".to_owned();
+    let mut command_list =
+        "/explain /fix /test /doc /refactor /export /compact /clear /help".to_owned();
     if !session.custom_commands.is_empty() {
         let extra = session
             .custom_commands
@@ -3147,6 +3271,7 @@ mod tests {
                 size: 4000,
                 cost: Some("0.25 USD".into()),
             }),
+            sessions_next: Some("cursor-2".into()),
         };
         let items = new_menu_items(Some(&menu), UiLocale::En);
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
@@ -3155,6 +3280,7 @@ mod tests {
         assert!(labels.contains(&"Refresh ACP sessions"));
         assert!(labels.contains(&"Session One"));
         assert!(labels.contains(&"s2"));
+        assert!(labels.contains(&"Load more ACP sessions"));
         assert!(labels.contains(&"Close current ACP session"));
         assert!(labels.contains(&"Delete current ACP session"));
         assert!(labels.contains(&"Sign in to ACP agent…"));

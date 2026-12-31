@@ -62,9 +62,14 @@ pub enum WorkerEvent {
         generation: u64,
         connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
         tools: Vec<crate::mcp::McpTool>,
+        prompts: Vec<(String, crate::mcp::McpPrompt)>,
     },
     McpCall {
         call_id: String,
+        result: Result<String, String>,
+    },
+    McpPromptReady {
+        original_rest: String,
         result: Result<String, String>,
     },
     /// Background workspace embedding index build finished.

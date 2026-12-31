@@ -73,6 +73,8 @@
   "setting.clipboardContext.description": "把当前剪贴板文本加入行内补全上下文（截断到 2000 字符）。默认关闭，因为剪贴板可能含敏感内容。",
   "setting.contextWindow.title": "上下文窗口覆盖",
   "setting.contextWindow.description": "覆盖 Chat 底部提示与历史裁剪使用的模型上下文窗口（Token）。0 表示按模型名启发式判断。",
+  "setting.alwaysAllowTools.title": "始终允许的工具",
+  "setting.alwaysAllowTools.description": "以逗号分隔的 Agent 工具名，这些工具在所有对话中无需审批直接运行（例如 run_command、fetch_url）；其他审批策略仍生效。",
   "page.chat.title": "Winc Complete 对话",
   "button.chat.title": "Winc Complete 对话",
   "menu.addSelection.title": "添加到 Winc Complete 对话",

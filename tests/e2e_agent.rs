@@ -2212,3 +2212,132 @@ async fn e2e_agent_multi_file_apply_patch() {
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_agent_always_allow_persists_across_conversations() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_agent_global_allow_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    hi();\n}\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_1",
+                    "edit_file",
+                    r#"{"path":"src/main.rs","old_string":"hi();","new_string":"hello();"}"#,
+                ),
+                1 => sse_text("First done."),
+                2 => sse_tool_call(
+                    "call_2",
+                    "edit_file",
+                    r#"{"path":"src/main.rs","old_string":"fn main","new_string":"fn main_renamed"}"#,
+                ),
+                _ => sse_text("Second done."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "First edit" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("tool_allow_all")
+            && msg.to_string().contains("edit src/main.rs")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow_all" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("First done.")
+    })
+    .await;
+
+    let settings_path = root.join("chat-history.panel.json");
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(
+        settings["always_allow_tools"],
+        json!(["edit_file"]),
+        "{settings}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "new" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("New chat")
+            && !msg.to_string().contains("First done.")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Second edit" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Second done.")
+    })
+    .await;
+
+    let writes: Vec<&Value> = host
+        .requests
+        .iter()
+        .filter(|r| r.get("method").and_then(Value::as_str) == Some("winc/writeFile"))
+        .collect();
+    assert_eq!(writes.len(), 2, "both edits should write: {writes:?}");
+    assert!(writes[1]["params"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("main_renamed"));
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 4, "expected 4 model calls");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

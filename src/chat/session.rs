@@ -679,7 +679,7 @@ impl ChatSession {
         user_message.images = images;
         self.current_mut().messages.push(user_message);
         if self.current().messages.len() == 1 {
-            self.current_mut().title = short_title(&expanded);
+            self.current_mut().title = title_from_user_text(&expanded);
         }
         self.current_mut().updated_at = unix_millis();
         self.draft.clear();
@@ -1087,6 +1087,68 @@ fn short_title(text: &str) -> String {
     let mut out: String = clean.chars().take(23).collect();
     out.push('…');
     out
+}
+
+fn is_title_punctuation(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '，' | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '…'
+                | '—'
+                | '～'
+                | '·'
+        )
+}
+
+/// Builds a clean local title from raw user text, stripping slash commands and @mentions.
+pub fn title_from_user_text(text: &str) -> String {
+    let mut rest = text.trim();
+    loop {
+        let before = rest;
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            let len = after_slash
+                .find(char::is_whitespace)
+                .unwrap_or(after_slash.len());
+            let cmd = &after_slash[..len];
+            if !cmd.is_empty()
+                && cmd
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                rest = after_slash[len..].trim_start();
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    let clean: String = rest
+        .split_whitespace()
+        .filter(|token| !(token.starts_with('@') && token.len() > 1))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || is_title_punctuation(c))
+        .to_owned();
+    if clean.is_empty() {
+        return "New chat".to_owned();
+    }
+    clip_chars(&clean, 48)
 }
 
 #[cfg(test)]
@@ -1717,5 +1779,44 @@ mod tests {
         trim_messages_to_budget(&mut messages, 0);
         let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(contents, vec!["sys", "last"]);
+    }
+
+    #[test]
+    fn title_from_user_text_cleans_slash_mentions_and_punctuation() {
+        assert_eq!(title_from_user_text("/explain  this   code"), "this code");
+        assert_eq!(
+            title_from_user_text("@src/main.rs fix the bug"),
+            "fix the bug"
+        );
+        assert_eq!(
+            title_from_user_text("check @src/main.rs:12 please"),
+            "check please"
+        );
+        assert_eq!(
+            title_from_user_text("/fix @file.rs:12  修复登录页面！"),
+            "修复登录页面"
+        );
+        assert_eq!(
+            title_from_user_text("  --- hello world ...  "),
+            "hello world"
+        );
+        assert_eq!(title_from_user_text("plain   text"), "plain text");
+        assert_eq!(title_from_user_text("/explain"), "New chat");
+        assert_eq!(title_from_user_text("   "), "New chat");
+
+        let long = "中".repeat(60);
+        let title = title_from_user_text(&long);
+        assert_eq!(title.chars().count(), 48);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn first_user_message_uses_clean_title() {
+        let (path, mut session) = temp_session("title-helper");
+        session
+            .prepare_user_turn("@src/main.rs 解释这个函数")
+            .unwrap();
+        assert_eq!(session.current().title, "解释这个函数");
+        let _ = fs::remove_file(path);
     }
 }

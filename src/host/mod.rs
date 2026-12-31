@@ -567,10 +567,15 @@ impl Engine {
                 generation,
                 connections,
                 tools,
-            } => self.chat_mcp_ready(generation, connections, tools),
+                prompts,
+            } => self.chat_mcp_ready(generation, connections, tools, prompts),
             WorkerEvent::McpCall { call_id, result } => {
                 self.chat_mcp_call_event(call_id, result);
             }
+            WorkerEvent::McpPromptReady {
+                original_rest,
+                result,
+            } => self.chat_mcp_prompt_event(original_rest, result),
             WorkerEvent::EmbeddingsReady { generation, result } => {
                 if generation == self.embeddings_generation {
                     match result {

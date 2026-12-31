@@ -2098,6 +2098,43 @@ async fn e2e_chat_compact_summary_and_export_files() {
         "expected keepChanges for exported file"
     );
 
+    // Export the current conversation as self-contained HTML via `/export html`.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/export html" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Exported to winc-complete-chat-")
+            && msg.to_string().contains(".html")
+    })
+    .await;
+    let html_export = host
+        .requests
+        .iter()
+        .rev()
+        .find(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/writeFile")
+                && r["params"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(".html"))
+        })
+        .cloned()
+        .expect("html export writeFile request");
+    let html_path = html_export["params"]["path"].as_str().unwrap().to_owned();
+    let html_text = html_export["params"]["text"].as_str().unwrap();
+    assert!(html_text.contains("<!DOCTYPE html>"), "{html_text}");
+    assert!(html_text.contains("fourth question"), "{html_text}");
+    assert!(
+        host.requests.iter().any(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/keepChanges")
+                && r["params"]["paths"][0].as_str() == Some(html_path.as_str())
+        }),
+        "expected keepChanges for exported HTML file"
+    );
+
     // Export all conversations as JSON from the history view.
     host.send(json!({
         "jsonrpc": "2.0",
@@ -2109,6 +2146,7 @@ async fn e2e_chat_compact_summary_and_export_files() {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("export_json")
             && msg.to_string().contains("export_all_md")
+            && msg.to_string().contains("export_all_html")
     })
     .await;
     host.send(json!({
@@ -2144,6 +2182,43 @@ async fn e2e_chat_compact_summary_and_export_files() {
             .as_str()
             .is_some_and(|s| s.contains("first question")),
         "{exported}"
+    );
+
+    // Export all conversations as one self-contained HTML document from the history view.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "export_all_html" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("Exported to winc-complete-history-")
+            && msg.to_string().contains(".html")
+    })
+    .await;
+    let history_html = host
+        .requests
+        .iter()
+        .rev()
+        .find(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/writeFile")
+                && r["params"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(".html"))
+        })
+        .cloned()
+        .expect("history html export writeFile request");
+    let history_html_text = history_html["params"]["text"].as_str().unwrap();
+    assert!(
+        history_html_text.contains("<!DOCTYPE html>"),
+        "{history_html_text}"
+    );
+    assert!(
+        history_html_text.contains("fourth question"),
+        "{history_html_text}"
     );
 
     let _ = std::fs::remove_file(&host.settings_path);
@@ -3796,4 +3871,220 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
         .await;
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_chat_mcp_prompts_slash_panel_and_command() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_chat_mcp_prompts_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    let mcp_log = root.join("mcp-mock.log");
+    let mcp_config = json!({
+        "mcpServers": {
+            "mock": {
+                "command": env!("CARGO_BIN_EXE_winc-complete"),
+                "args": ["--mcp-mock"],
+                "env": { "WINC_MCP_MOCK_LOG": mcp_log.to_string_lossy() }
+            }
+        }
+    });
+    std::fs::write(
+        root.join(".winc-complete/mcp.json"),
+        serde_json::to_string_pretty(&mcp_config).unwrap(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push((headers, body));
+            let chunk = json!({ "choices": [{ "delta": { "content": "MCP prompt done." } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("mcp_prompts").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage", "winc/getEditor"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    let mut mcp_ready = false;
+    for _ in 0..100 {
+        if std::fs::read_to_string(&mcp_log)
+            .map(|text| text.contains("method=prompts/list"))
+            .unwrap_or(false)
+        {
+            mcp_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(mcp_ready, "MCP mock server did not receive prompts/list");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    // Typing `/m` surfaces MCP prompts in the slash panel with insertcmd support.
+    let mut panel_ready = false;
+    for _ in 0..100 {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": "input", "value": "/m" }
+        }))
+        .await;
+        let panel = host
+            .wait_for(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                    && msg["params"]["id"] == "slash_panel"
+            })
+            .await;
+        let panel_text = panel.to_string();
+        if panel_text.contains("/mcp:mock:greet") {
+            assert!(
+                panel_text.contains("insertcmd:mcp:mock:greet"),
+                "{panel_text}"
+            );
+            panel_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(panel_ready, "slash panel never showed /mcp:mock:greet");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "/mcp:mock:greet who=Alice"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("MCP prompt done.")
+    })
+    .await;
+
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one model request");
+        let user_msg = bodies[0].1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("user message");
+        let content = user_msg["content"].as_str().unwrap();
+        assert!(content.contains("Hello, Alice!"), "content: {content}");
+        assert!(!content.contains("/mcp:mock:greet"), "content: {content}");
+    }
+    let log = std::fs::read_to_string(&mcp_log).unwrap();
+    assert!(log.contains("method=prompts/get"), "{log}");
+    assert!(log.contains("\"who\":\"Alice\""), "{log}");
+
+    // Missing required argument: keep the draft, show a notice and do not call the model.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/mcp:mock:greet" }
+    }))
+    .await;
+    let missing = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("Missing required MCP prompt argument")
+        })
+        .await;
+    assert!(
+        missing.to_string().contains("/mcp:mock:greet"),
+        "{}",
+        missing.to_string()
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        bodies.lock().await.len(),
+        1,
+        "missing argument must not trigger a model request"
+    );
+
+    // `/help` card also lists MCP prompts.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/help" }
+    }))
+    .await;
+    let help = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("MCP prompts")
+        })
+        .await;
+    let help_text = help.to_string();
+    assert!(help_text.contains("/mcp:mock:greet"), "{help_text}");
+    assert!(
+        help_text.contains("insertcmd:mcp:mock:greet"),
+        "{help_text}"
+    );
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    let _ = std::fs::remove_dir_all(&root);
+    server.abort();
 }

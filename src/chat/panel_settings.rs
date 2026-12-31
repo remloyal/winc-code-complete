@@ -7,8 +7,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::config::{format_always_allow_tools, parse_always_allow_tools};
 use crate::config::{
-    AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig, Provider,
+    normalize_always_allow_list, AgentBackend, ApprovalPolicy, ContextSize, MultilineMode,
+    PluginConfig, Provider,
 };
 
 pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
@@ -63,6 +65,8 @@ pub struct SavedPanelSettings {
     pub terminal_context: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clipboard_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_allow_tools: Option<Vec<String>>,
 }
 
 impl SavedPanelSettings {
@@ -89,6 +93,7 @@ impl SavedPanelSettings {
             && self.embedding_base_url.is_none()
             && self.terminal_context.is_none()
             && self.clipboard_context.is_none()
+            && self.always_allow_tools.is_none()
     }
 
     pub fn load() -> Option<Self> {
@@ -183,6 +188,9 @@ impl SavedPanelSettings {
         if let Some(value) = self.clipboard_context {
             config.clipboard_context = value;
         }
+        if let Some(value) = &self.always_allow_tools {
+            config.always_allow_tools = normalize_always_allow_list(value);
+        }
     }
 }
 
@@ -270,6 +278,7 @@ pub struct SettingsDraft {
     pub embedding_base_url: String,
     pub terminal_context: bool,
     pub clipboard_context: bool,
+    pub always_allow_tools: String,
 }
 
 impl Default for SettingsDraft {
@@ -303,6 +312,7 @@ impl SettingsDraft {
             embedding_base_url: config.embedding_base_url.clone(),
             terminal_context: config.terminal_context,
             clipboard_context: config.clipboard_context,
+            always_allow_tools: format_always_allow_tools(&config.always_allow_tools),
         }
     }
 
@@ -336,6 +346,7 @@ impl SettingsDraft {
         config.embedding_base_url = normalize_url(&self.embedding_base_url);
         config.terminal_context = self.terminal_context;
         config.clipboard_context = self.clipboard_context;
+        config.always_allow_tools = parse_always_allow_tools(&self.always_allow_tools);
     }
 
     /// Returns overrides for fields that differ from the Winc settings `base`.
@@ -349,6 +360,8 @@ impl SettingsDraft {
         let multiline = MultilineMode::parse(&self.multiline);
         let disabled_languages = parse_languages(&self.disabled_languages);
         let embedding_base_url = normalize_url(&self.embedding_base_url);
+        let always_allow_tools = parse_always_allow_tools(&self.always_allow_tools);
+        let base_always_allow_tools = normalize_always_allow_list(&base.always_allow_tools);
         SavedPanelSettings {
             provider: (self.provider != base.provider.as_str()).then(|| self.provider.clone()),
             model: diff_str(&self.model, &base.model_override),
@@ -385,6 +398,8 @@ impl SettingsDraft {
                 .then_some(self.terminal_context),
             clipboard_context: (self.clipboard_context != base.clipboard_context)
                 .then_some(self.clipboard_context),
+            always_allow_tools: (always_allow_tools != base_always_allow_tools)
+                .then_some(always_allow_tools),
         }
     }
 }
@@ -658,5 +673,110 @@ mod tests {
         assert!(text.contains("clipboard_context"), "{text}");
         assert!(!text.contains("provider"), "{text}");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn always_allow_tools_diff_apply_and_clear() {
+        let base = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file", "run_command"]
+        }));
+        let mut draft = SettingsDraft::from_config(&base);
+        assert_eq!(draft.always_allow_tools, "read_file, run_command");
+        assert!(draft.to_overrides(&base).is_empty());
+
+        // Whitespace or duplicate edits normalize to the same list and save nothing.
+        draft.always_allow_tools = " read_file , run_command, READ_FILE ".into();
+        assert!(draft.to_overrides(&base).is_empty());
+
+        // Adding a tool saves only the normalized list.
+        draft.always_allow_tools = " read_file , edit_file, BAD TOOL, edit_file ".into();
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(
+            overrides.always_allow_tools,
+            Some(vec!["read_file".to_owned(), "edit_file".to_owned()])
+        );
+        assert!(overrides.provider.is_none());
+        assert!(overrides.disabled_languages.is_none());
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.always_allow_tools, vec!["read_file", "edit_file"]);
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied.always_allow_tools, merged.always_allow_tools);
+        assert!(SettingsDraft::from_config(&merged)
+            .to_overrides(&merged)
+            .is_empty());
+
+        // Clearing the text field stores an empty list override that clears the base.
+        draft.always_allow_tools = "  ".into();
+        let cleared = draft.to_overrides(&base);
+        assert_eq!(cleared.always_allow_tools, Some(vec![]));
+        let mut cleared_config = base.clone();
+        cleared.apply_to(&mut cleared_config);
+        assert!(cleared_config.always_allow_tools.is_empty());
+
+        // An empty field against a base without tools saves no override.
+        let base_empty = PluginConfig::default();
+        let mut empty_draft = SettingsDraft::from_config(&base_empty);
+        empty_draft.always_allow_tools = "".into();
+        assert!(empty_draft
+            .to_overrides(&base_empty)
+            .always_allow_tools
+            .is_none());
+    }
+
+    #[test]
+    fn always_allow_tools_saved_settings_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_panel_always_allow_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let saved = SavedPanelSettings {
+            always_allow_tools: Some(vec!["run_command".into(), "edit_file".into()]),
+            ..Default::default()
+        };
+        assert!(!saved.is_empty());
+        saved.save_to(&path).unwrap();
+        assert_eq!(SavedPanelSettings::load_from(&path), Some(saved.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("always_allow_tools"), "{text}");
+        let _ = fs::remove_file(&path);
+
+        let mut config = PluginConfig::default();
+        saved.apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["run_command", "edit_file"]);
+
+        // An explicit empty list is persisted and clears the config.
+        let empty = SavedPanelSettings {
+            always_allow_tools: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(!empty.is_empty());
+        let mut config = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file"]
+        }));
+        empty.apply_to(&mut config);
+        assert!(config.always_allow_tools.is_empty());
+
+        // Saved entries are normalized on apply.
+        let raw = SavedPanelSettings {
+            always_allow_tools: Some(vec![
+                " Run_Command ".into(),
+                "bad tool".into(),
+                "run_command".into(),
+            ]),
+            ..Default::default()
+        };
+        let mut config = PluginConfig::default();
+        raw.apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["run_command"]);
+
+        // A saved file without the field leaves the configured list untouched.
+        let mut config = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file"]
+        }));
+        SavedPanelSettings::default().apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["read_file"]);
     }
 }
