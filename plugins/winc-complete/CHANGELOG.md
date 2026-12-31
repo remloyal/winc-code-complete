@@ -5,7 +5,8 @@
 ### Quick actions & config compatibility
 - **Selection quick actions**: two new editor context-menu items — **Winc Complete: Explain Selection** and **Winc Complete: Fix Selection** (`main:dev.winc-complete.explain` / `.fix`). They open the chat panel, attach the current selection (or whole file), and immediately send the expanded `/explain` or `/fix` command in the current Chat/Agent mode.
 - **Continue config compatibility**: `models` role entries now also accept Continue's `apiBase` (and `api_base`) field name as an alias for `baseUrl`.
-- Tests: e2e quick-action flow (explain + fix from selection without the page open), `apiBase` role parsing.
+- **Host compatibility for `winc/showPage`**: the request is only sent when `initialize.capabilities.requests` advertises it. Winc 0.4.0 (revision 47) has no `winc/showPage`, so quick actions still attach the selection and run, and show a `winc/notify` hint to open the panel from the tab bar; rejected `showPage` calls on newer hosts are surfaced as a notice and in-panel error instead of being ignored.
+- Tests: e2e quick-action flow (explain + fix from selection without the page open), fallback `winc/notify` path without `winc/showPage`, `apiBase` role parsing.
 
 ## 0.5.0
 

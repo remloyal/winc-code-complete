@@ -244,6 +244,7 @@ async fn e2e_chat_render_stream_and_apply() {
             "capabilities": {
                 "revision": 48,
                 "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage", "winc/getEditor"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
             "plugin": "dev.winc-complete",
@@ -457,6 +458,7 @@ async fn e2e_chat_quick_actions_explain_and_fix_selection() {
             "capabilities": {
                 "revision": 48,
                 "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage", "winc/getEditor"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
             "plugin": "dev.winc-complete",
@@ -543,6 +545,117 @@ async fn e2e_chat_quick_actions_explain_and_fix_selection() {
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(second.contains("Find and fix bugs"), "{second}");
         assert!(second.contains("return x"), "{second}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_chat_quick_action_without_show_page_notifies_instead() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            bodies_srv.lock().await.push(body);
+            let chunk = json!({ "choices": [{ "delta": { "content": "Fallback reply." } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("fallback").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 47,
+                "notifications": ["winc/setGhostText", "winc/notify"],
+                "requests": ["winc/getEditor"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "dev.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "test.py",
+            "path": "C:\\tmp\\proj\\test.py",
+            "language": "python",
+            "readOnly": false,
+            "modified": false,
+            "text": "def foo(x):\n    return x\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/action",
+        "params": { "action": "fix" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Fallback reply.")
+    })
+    .await;
+
+    assert!(
+        !host
+            .requests
+            .iter()
+            .any(|r| r.get("method").and_then(Value::as_str) == Some("winc/showPage")),
+        "showPage must not be requested when the host does not advertise it"
+    );
+    assert!(
+        host.methods_seen.iter().any(|m| m == "winc/notify"),
+        "a notice should tell the user to open the panel: {:?}",
+        host.methods_seen
+    );
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1);
+        let first = serde_json::to_string(&bodies[0]["messages"]).unwrap();
+        assert!(first.contains("Find and fix bugs"), "{first}");
+        assert!(first.contains("return x"), "{first}");
     }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

@@ -26,7 +26,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 ## Chat Panel (P2)
 
 - Open with **`Ctrl+Alt+C`**, the **`Winc Complete Chat` button on the tab bar**, or right-click selected code → **Add Selection to Winc Complete Chat**.
-- Selection quick actions: right-click selected code → **Winc Complete: Explain Selection** or **Winc Complete: Fix Selection** opens the panel, attaches the selection, and immediately sends `/explain` or `/fix`.
+- Selection quick actions: right-click selected code → **Winc Complete: Explain Selection** or **Winc Complete: Fix Selection** opens the panel, attaches the selection, and immediately sends `/explain` or `/fix`. On Winc builds without the `winc/showPage` request (0.4.0, protocol revision 47) the selection is still attached and the reply generated; a notice asks you to open the panel with the tab-bar chat button.
 - Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
 - Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
 - **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.

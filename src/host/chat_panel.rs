@@ -281,6 +281,34 @@ impl Engine {
             } => self.on_agent_write_response(&call_id, &abs_path, &display_path, &tool, msg),
             PendingRpcRequest::AgentRun { call_id } => self.on_agent_run_response(&call_id, msg),
             PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
+            PendingRpcRequest::ChatShowPage => {
+                if let Some(err) = msg.get("error") {
+                    let detail = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("request refused");
+                    log_warn!("chat showPage failed: {}", detail);
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => format!(
+                            "Could not open the panel automatically ({detail}). Use the tab bar button or Ctrl+Alt+C."
+                        ),
+                        UiLocale::Zh => format!(
+                            "无法自动打开面板（{detail}），请点击标签栏对话按钮或按 Ctrl+Alt+C。"
+                        ),
+                    });
+                    self.rpc.show_notice(match self.locale {
+                        UiLocale::En => {
+                            "Winc Complete: could not open the panel automatically — use the tab bar chat button."
+                        }
+                        UiLocale::Zh => {
+                            "Winc Complete：无法自动打开面板，请点击标签栏的对话按钮。"
+                        }
+                    });
+                    if self.chat.open {
+                        self.render_chat_full();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -489,12 +517,26 @@ impl Engine {
     }
 
     fn show_chat_page(&mut self, focus: bool) {
+        if self.chat.open {
+            return;
+        }
+        if !self.capabilities.show_page_supported {
+            // Winc 0.4.0 has no `winc/showPage`: the action still attaches context / starts the
+            // turn, but the user has to open the panel from the tab bar button.
+            self.rpc.show_notice(match self.locale {
+                UiLocale::En => {
+                    "Winc Complete: open the panel with the chat button on the tab bar."
+                }
+                UiLocale::Zh => "Winc Complete：请点击标签栏的对话按钮打开面板。",
+            });
+            return;
+        }
         let id = self.alloc_id();
         self.pending.insert(
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
-                request: PendingRpcRequest::Ignore,
+                request: PendingRpcRequest::ChatShowPage,
             },
         );
         self.rpc.request(

@@ -59,6 +59,8 @@ const API_KEY_POLL_MAX_TICKS: u8 = 60;
 #[derive(Debug, Clone)]
 struct Capabilities {
     ghost_supported: bool,
+    /// Real Winc 0.4.0 (protocol revision 47) has no `winc/showPage` request yet.
+    show_page_supported: bool,
     max_ghost_bytes: usize,
     max_ghost_lines: usize,
 }
@@ -67,6 +69,7 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             ghost_supported: false,
+            show_page_supported: false,
             max_ghost_bytes: DEFAULT_MAX_GHOST_BYTES,
             max_ghost_lines: DEFAULT_MAX_GHOST_LINES,
         }
@@ -117,6 +120,8 @@ enum PendingRpcRequest {
         purpose: crate::chat::ChatEditorPurpose,
     },
     ChatApplyEdit,
+    /// `winc/showPage` reply: on failure surface the reason in the panel instead of ignoring it.
+    ChatShowPage,
     AgentWrite {
         call_id: String,
         abs_path: String,
@@ -534,6 +539,10 @@ impl Engine {
             .and_then(|c| c.get("notifications"))
             .and_then(Value::as_array)
             .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("winc/setGhostText")));
+        let show_page_supported = caps
+            .and_then(|c| c.get("requests"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("winc/showPage")));
 
         let mut max_ghost_bytes = DEFAULT_MAX_GHOST_BYTES;
         let mut max_ghost_lines = DEFAULT_MAX_GHOST_LINES;
@@ -548,6 +557,7 @@ impl Engine {
 
         self.capabilities = Capabilities {
             ghost_supported: revision >= MIN_GHOST_PROTOCOL_REVISION || has_ghost,
+            show_page_supported,
             max_ghost_bytes,
             max_ghost_lines,
         };
@@ -1018,6 +1028,7 @@ impl Engine {
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
+                | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
@@ -1072,6 +1083,7 @@ impl Engine {
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
+            | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. } => unreachable!("handled above"),
