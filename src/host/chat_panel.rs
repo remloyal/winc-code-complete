@@ -1111,6 +1111,7 @@ impl Engine {
                     self.model_picker_toggle_all();
                 } else if id == "model_picker_cancel" {
                     self.chat.model_picker = None;
+                    self.chat.session.notice = None;
                     self.render_chat_full();
                 } else if id == "model_picker_apply" {
                     self.apply_profile_model_picker();

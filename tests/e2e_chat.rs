@@ -4015,9 +4015,15 @@ async fn e2e_chat_dynamic_model_list_picker() {
         "{fetched_text}"
     );
     assert!(
-        !fetched_text.contains("\"id\":\"prof:0:chat\""),
+        fetched_text.contains("\"float\":\"above\""),
         "{fetched_text}"
     );
+    assert!(
+        fetched_text.contains("\"id\":\"model_picker_popup\""),
+        "{fetched_text}"
+    );
+    assert!(fetched_text.contains("settings_tabs"), "{fetched_text}");
+    assert!(fetched_text.contains("prof:0:chat"), "{fetched_text}");
 
     // Search filters the candidate list without replacing the search input.
     host.send(json!({

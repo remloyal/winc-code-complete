@@ -1021,7 +1021,7 @@ pub fn model_picker_list_node(picker: &ModelPickerState, locale: UiLocale) -> Va
     })
 }
 
-fn build_model_picker(picker: &ModelPickerState, locale: UiLocale) -> Value {
+fn build_model_picker_popup(picker: &ModelPickerState, locale: UiLocale) -> Value {
     let title = match locale {
         UiLocale::En => "Select models",
         UiLocale::Zh => "选择模型",
@@ -1070,8 +1070,9 @@ fn build_model_picker(picker: &ModelPickerState, locale: UiLocale) -> Value {
         }),
         json!({
             "type": "box",
-            "style": "surface",
-            "gap": 6,
+            "id": "model_picker_list_scroll",
+            "maxHeight": 240,
+            "gap": 2,
             "children": [model_picker_list_node(picker, locale)]
         }),
     ];
@@ -1092,18 +1093,16 @@ fn build_model_picker(picker: &ModelPickerState, locale: UiLocale) -> Value {
     }));
     json!({
         "type": "box",
-        "id": "settings_form",
-        "grow": true,
-        "gap": 8,
+        "id": "model_picker_popup",
+        "float": "above",
+        "maxHeight": 520,
+        "gap": 6,
         "children": children
     })
 }
 
 fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
     let locale = opts.locale;
-    if let Some(picker) = opts.model_picker {
-        return build_model_picker(picker, locale);
-    }
     let Some(draft) = opts.settings_draft else {
         return json!({
             "type": "box",
@@ -1456,6 +1455,12 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
                     }
                 ]
             }));
+        }
+        if let Some(picker) = opts
+            .model_picker
+            .filter(|picker| picker.profile_id == profile.id)
+        {
+            card.push(build_model_picker_popup(picker, locale));
         }
         card.push(json!({
             "type": "box",
@@ -3598,7 +3603,12 @@ mod tests {
             assert!(text.contains("全选"), "{text}");
             assert!(text.contains("model_picker_apply"), "{text}");
             assert!(text.contains("model_picker_cancel"), "{text}");
-            assert!(!text.contains("settings_tabs"), "{text}");
+            assert!(text.contains("\"float\":\"above\""), "{text}");
+            assert!(text.contains("model_picker_popup"), "{text}");
+            assert!(text.contains("model_picker_list_scroll"), "{text}");
+            assert!(text.contains("settings_tabs"), "{text}");
+            assert!(text.contains("prof:0:chat"), "{text}");
+            assert_eq!(text.matches("\"id\":\"settings_form\"").count(), 1);
         }
 
         picker.query = "OTHER".into();
