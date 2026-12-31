@@ -398,8 +398,8 @@ impl Engine {
                     self.spawn_connection_test(seq, cfg, key);
                 }
             }
-            PendingRpcRequest::ChatModelsGetSecret { seq, cfg } => {
-                if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+            PendingRpcRequest::ChatProfileModelsGetSecret { profile_id, cfg } => {
+                if !self.chat.settings_mode {
                     return;
                 }
                 let key = msg
@@ -410,24 +410,10 @@ impl Engine {
                     .to_owned();
                 let secret = ChatModelConfig::resolve(&cfg).api_key_secret;
                 let key = secret.map(|_| key);
-                self.spawn_list_models(seq, cfg, key);
+                self.spawn_profile_models(profile_id, cfg, key);
             }
             PendingRpcRequest::ChatGetEditor { purpose } => {
                 self.handle_chat_editor_result(purpose, msg);
-            }
-            PendingRpcRequest::ChatPickModel { models } => {
-                if let Some(model) = msg
-                    .pointer("/result/index")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| models.get(index as usize))
-                {
-                    self.chat.settings_draft.chat_model = model.clone();
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => format!("Chat model set to {model}."),
-                        UiLocale::Zh => format!("对话模型已设为 {model}。"),
-                    });
-                    self.render_chat_full();
-                }
             }
             PendingRpcRequest::ChatPickAuthMethod { methods } => {
                 if let Some((method_id, name)) = msg
@@ -895,7 +881,10 @@ impl Engine {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
                     self.chat.settings_tab = 0;
-                    self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                    self.chat.settings_draft = SettingsDraft::from_config_with_saved(
+                        &self.config,
+                        self.panel_settings.as_ref(),
+                    );
                     self.chat.connection_test = None;
                     self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                     self.chat.session.notice = None;
@@ -935,11 +924,6 @@ impl Engine {
             "import_history" => {
                 if !busy {
                     self.choose_history_file();
-                }
-            }
-            "pick_model" => {
-                if !busy {
-                    self.start_pick_model();
                 }
             }
             "todo_clear" => {
@@ -1080,6 +1064,32 @@ impl Engine {
                             );
                         }
                     }
+                } else if id == "prof_add" {
+                    self.profile_add();
+                } else if let Some(rest) = id.strip_prefix("prof_del:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.profile_delete(index);
+                    }
+                } else if let Some(rest) = id.strip_prefix("prof_activate:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.profile_activate(index);
+                    }
+                } else if let Some(rest) = id.strip_prefix("model_add:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.profile_model_add(index);
+                    }
+                } else if let Some(rest) = id.strip_prefix("model_del:") {
+                    let mut parts = rest.splitn(2, ':');
+                    if let (Some(p), Some(m)) = (
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                    ) {
+                        self.profile_model_delete(p, m);
+                    }
+                } else if let Some(rest) = id.strip_prefix("fetch_models:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.start_fetch_profile_models(index);
+                    }
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
                     if let Ok(tab) = tab_str.parse::<usize>() {
                         self.chat.settings_tab = tab.min(4);
@@ -1181,10 +1191,11 @@ impl Engine {
         if !self.chat.settings_mode {
             return;
         }
+        if self.apply_profile_input(id, value) {
+            self.chat.connection_test = None;
+            return;
+        }
         match id {
-            "set_chat_model" => self.chat.settings_draft.chat_model = value.to_owned(),
-            "set_model" => self.chat.settings_draft.model = value.to_owned(),
-            "set_base_url" => self.chat.settings_draft.base_url = value.to_owned(),
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
             "set_embedding_model" => self.chat.settings_draft.embedding_model = value.to_owned(),
@@ -1204,6 +1215,63 @@ impl Engine {
             _ => return,
         }
         self.chat.connection_test = None;
+    }
+
+    fn apply_profile_input(&mut self, id: &str, value: &str) -> bool {
+        if let Some(rest) = id.strip_prefix("prof:") {
+            let mut parts = rest.splitn(2, ':');
+            let Some(index) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+                return true;
+            };
+            let field = parts.next().unwrap_or("");
+            let Some(profile) = self.chat.settings_draft.profiles.get_mut(index) else {
+                return true;
+            };
+            match field {
+                "name" => profile.name = value.to_owned(),
+                "base_url" => profile.base_url = value.to_owned(),
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(rest) = id.strip_prefix("model:") {
+            let mut parts = rest.splitn(3, ':');
+            let (Some(p_index), Some(m_index)) = (
+                parts.next().and_then(|s| s.parse::<usize>().ok()),
+                parts.next().and_then(|s| s.parse::<usize>().ok()),
+            ) else {
+                return true;
+            };
+            let field = parts.next().unwrap_or("");
+            let Some(profile) = self.chat.settings_draft.profiles.get_mut(p_index) else {
+                return true;
+            };
+            if let Some(model) = profile.models.get_mut(m_index) {
+                match field {
+                    "id" => {
+                        let old = model.id.trim().to_owned();
+                        let new_id = value.trim().to_owned();
+                        model.id = new_id.clone();
+                        if profile.chat_model.trim() == old {
+                            profile.chat_model = new_id.clone();
+                        }
+                        if profile.completion_model.trim() == old {
+                            profile.completion_model = new_id.clone();
+                        }
+                        if model.display_name.trim().is_empty() || model.display_name.trim() == old
+                        {
+                            model.display_name = new_id;
+                        }
+                    }
+                    "name" => model.display_name = value.to_owned(),
+                    "ctx" => model.context_window = value.trim().parse().unwrap_or(0),
+                    "max" => model.max_output_tokens = value.trim().parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Handles `winc/change` values from select/checkbox controls.
@@ -1230,12 +1298,12 @@ impl Engine {
         if !self.chat.settings_mode {
             return;
         }
+        if self.handle_profile_change(id, value, index) {
+            self.chat.connection_test = None;
+            self.render_chat_full();
+            return;
+        }
         match id {
-            "set_provider" => {
-                if let Some(v) = index.and_then(|i| PROVIDER_VALUES.get(i).copied()) {
-                    self.chat.settings_draft.provider = v.to_owned();
-                }
-            }
             "set_approval" => {
                 if let Some(v) = index.and_then(|i| APPROVAL_VALUES.get(i).copied()) {
                     self.chat.settings_draft.approval_policy = v.to_owned();
@@ -1279,6 +1347,66 @@ impl Engine {
         }
         self.chat.connection_test = None;
         self.render_chat_full();
+    }
+
+    fn handle_profile_change(&mut self, id: &str, value: &Value, index: Option<usize>) -> bool {
+        if let Some(rest) = id.strip_prefix("prof:") {
+            let mut parts = rest.splitn(2, ':');
+            let Some(p_index) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+                return true;
+            };
+            let field = parts.next().unwrap_or("");
+            let Some(profile) = self.chat.settings_draft.profiles.get_mut(p_index) else {
+                return true;
+            };
+            match field {
+                "provider" => {
+                    if let Some(v) = index.and_then(|i| PROVIDER_VALUES.get(i).copied()) {
+                        profile.provider = v.to_owned();
+                    }
+                }
+                "chat" => {
+                    if let Some(model) = index.and_then(|i| profile.models.get(i)) {
+                        profile.chat_model = model.id.clone();
+                    }
+                }
+                "completion" => {
+                    profile.completion_model = if index == Some(0) {
+                        String::new()
+                    } else {
+                        index
+                            .and_then(|i| profile.models.get(i - 1))
+                            .map(|model| model.id.clone())
+                            .unwrap_or_default()
+                    };
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(rest) = id.strip_prefix("model:") {
+            let mut parts = rest.splitn(3, ':');
+            let (Some(p_index), Some(m_index)) = (
+                parts.next().and_then(|s| s.parse::<usize>().ok()),
+                parts.next().and_then(|s| s.parse::<usize>().ok()),
+            ) else {
+                return true;
+            };
+            let field = parts.next().unwrap_or("");
+            if field == "image" {
+                if let Some(model) = self
+                    .chat
+                    .settings_draft
+                    .profiles
+                    .get_mut(p_index)
+                    .and_then(|profile| profile.models.get_mut(m_index))
+                {
+                    model.input_image = value.as_bool().unwrap_or(false);
+                }
+            }
+            return true;
+        }
+        false
     }
 
     fn acp_menu_view(&self) -> page::AcpMenuView {
@@ -1833,30 +1961,149 @@ impl Engine {
         }
     }
 
-    fn start_pick_model(&mut self) {
+    fn profile_add(&mut self) {
         if !self.chat.settings_mode {
             return;
         }
-        self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
-        let seq = self.chat.connection_test_seq;
+        let mut max_id = 0u32;
+        for profile in &self.chat.settings_draft.profiles {
+            if let Some(rest) = profile.id.strip_prefix('p') {
+                if let Ok(n) = rest.parse::<u32>() {
+                    max_id = max_id.max(n);
+                }
+            }
+        }
+        let id = format!("p{}", max_id + 1);
+        let number = self.chat.settings_draft.profiles.len() + 1;
+        let name = match self.locale {
+            UiLocale::En => format!("Provider {number}"),
+            UiLocale::Zh => format!("模型服务 {number}"),
+        };
+        self.chat
+            .settings_draft
+            .profiles
+            .push(crate::chat::panel_settings::ProviderProfile {
+                id,
+                name,
+                provider: "custom".to_owned(),
+                base_url: String::new(),
+                chat_model: String::new(),
+                completion_model: String::new(),
+                models: vec![crate::chat::panel_settings::ModelProfile {
+                    id: String::new(),
+                    display_name: String::new(),
+                    context_window: 0,
+                    max_output_tokens: 0,
+                    input_text: true,
+                    input_image: false,
+                }],
+            });
+        self.chat.connection_test = None;
+        self.render_chat_full();
+    }
+
+    fn profile_delete(&mut self, index: usize) {
+        if !self.chat.settings_mode || self.chat.settings_draft.profiles.len() <= 1 {
+            return;
+        }
+        if index >= self.chat.settings_draft.profiles.len() {
+            return;
+        }
+        let removed = self.chat.settings_draft.profiles.remove(index);
+        if self.chat.settings_draft.active_profile == removed.id {
+            if let Some(first) = self.chat.settings_draft.profiles.first() {
+                self.chat.settings_draft.active_profile = first.id.clone();
+            }
+        }
+        self.chat.connection_test = None;
+        self.render_chat_full();
+    }
+
+    fn profile_activate(&mut self, index: usize) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        if let Some(profile) = self.chat.settings_draft.profiles.get(index) {
+            self.chat.settings_draft.active_profile = profile.id.clone();
+            self.chat.connection_test = None;
+            self.render_chat_full();
+        }
+    }
+
+    fn profile_model_add(&mut self, index: usize) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        if let Some(profile) = self.chat.settings_draft.profiles.get_mut(index) {
+            profile
+                .models
+                .push(crate::chat::panel_settings::ModelProfile {
+                    id: String::new(),
+                    display_name: String::new(),
+                    context_window: 0,
+                    max_output_tokens: 0,
+                    input_text: true,
+                    input_image: false,
+                });
+            self.render_chat_full();
+        }
+    }
+
+    fn profile_model_delete(&mut self, profile_index: usize, model_index: usize) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        let Some(profile) = self.chat.settings_draft.profiles.get_mut(profile_index) else {
+            return;
+        };
+        if model_index >= profile.models.len() {
+            return;
+        }
+        let removed = profile.models.remove(model_index);
+        if !removed.id.is_empty() && profile.chat_model.trim() == removed.id.trim() {
+            profile.chat_model = profile
+                .models
+                .first()
+                .map(|model| model.id.clone())
+                .unwrap_or_default();
+        }
+        if !removed.id.is_empty() && profile.completion_model.trim() == removed.id.trim() {
+            profile.completion_model.clear();
+        }
+        self.chat.connection_test = None;
+        self.render_chat_full();
+    }
+
+    fn start_fetch_profile_models(&mut self, index: usize) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        let Some(profile) = self.chat.settings_draft.profiles.get(index).cloned() else {
+            return;
+        };
         let mut effective = self.config.clone();
         self.chat.settings_draft.apply_to(&mut effective);
+        crate::chat::panel_settings::apply_profile_to_config(&profile, &mut effective);
         let cfg = ChatModelConfig::resolve(&effective);
         if cfg.base_url.trim().is_empty() {
             self.chat.session.notice = Some(match self.locale {
-                UiLocale::En => {
-                    "Base URL is empty; choose from the built-in model list.".to_owned()
-                }
-                UiLocale::Zh => "Base URL 为空，将从内置模型列表中选择。".to_owned(),
+                UiLocale::En => "Set the provider Base URL before fetching models.".to_owned(),
+                UiLocale::Zh => "请先填写该服务的 Base URL 再获取模型。".to_owned(),
             });
-            self.pick_chat_model_static();
+            self.render_chat_full();
             return;
         }
+        let name = if profile.name.trim().is_empty() {
+            profile.provider.clone()
+        } else {
+            profile.name.clone()
+        };
         self.chat.session.notice = Some(match self.locale {
-            UiLocale::En => "Loading models…".to_owned(),
-            UiLocale::Zh => "正在加载模型列表…".to_owned(),
+            UiLocale::En => format!("Fetching models from {name}…"),
+            UiLocale::Zh => format!("正在从 {name} 获取可用模型…"),
         });
         self.render_chat_full();
+        let profile_id = profile.id.clone();
         match cfg.api_key_secret.clone() {
             Some(key_name) => {
                 let id = self.alloc_id();
@@ -1864,34 +2111,75 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
-                        request: PendingRpcRequest::ChatModelsGetSecret {
-                            seq,
+                        request: PendingRpcRequest::ChatProfileModelsGetSecret {
+                            profile_id,
                             cfg: effective,
                         },
                     },
                 );
                 self.rpc.get_secret(id, &key_name);
             }
-            None => self.spawn_list_models(seq, effective, None),
+            None => self.spawn_profile_models(profile_id, effective, None),
         }
     }
 
-    fn spawn_list_models(&mut self, seq: u64, cfg: PluginConfig, key: Option<String>) {
+    fn spawn_profile_models(&mut self, profile_id: String, cfg: PluginConfig, key: Option<String>) {
         let tx = self.worker_tx.clone();
         tokio::spawn(async move {
             let result = crate::chat::llm::list_models(&cfg, key.as_deref()).await;
-            let _ = tx.send(WorkerEvent::ChatModels { seq, result });
+            let _ = tx.send(WorkerEvent::ProfileModels { profile_id, result });
         });
     }
 
-    pub(super) fn chat_models_event(&mut self, seq: u64, result: Result<Vec<String>, String>) {
-        if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+    pub(super) fn chat_profile_models_event(
+        &mut self,
+        profile_id: String,
+        result: Result<Vec<String>, String>,
+    ) {
+        if !self.chat.settings_mode {
             return;
         }
+        let Some(index) = self
+            .chat
+            .settings_draft
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return;
+        };
         match result {
             Ok(models) if !models.is_empty() => {
-                self.chat.session.notice = None;
-                self.show_model_picker(models);
+                let profile = &mut self.chat.settings_draft.profiles[index];
+                let mut added = 0usize;
+                for model in models {
+                    let id = model.trim();
+                    if id.is_empty() || profile.models.iter().any(|entry| entry.id.trim() == id) {
+                        continue;
+                    }
+                    profile
+                        .models
+                        .push(crate::chat::panel_settings::ModelProfile {
+                            id: id.to_owned(),
+                            display_name: id.to_owned(),
+                            context_window: 0,
+                            max_output_tokens: 0,
+                            input_text: true,
+                            input_image: false,
+                        });
+                    added += 1;
+                }
+                if profile.chat_model.trim().is_empty() {
+                    if let Some(first) = profile.models.first() {
+                        profile.chat_model = first.id.clone();
+                    }
+                }
+                self.chat.session.notice = Some(match (added, self.locale) {
+                    (0, UiLocale::En) => "All fetched models were already in the list.".to_owned(),
+                    (0, UiLocale::Zh) => "获取到的模型已全部在列表中。".to_owned(),
+                    (n, UiLocale::En) => format!("Added {n} model(s) from provider."),
+                    (n, UiLocale::Zh) => format!("已添加 {n} 个可用模型。"),
+                });
             }
             other => {
                 let detail = match other {
@@ -1899,79 +2187,12 @@ impl Engine {
                     Err(err) => err,
                 };
                 self.chat.session.notice = Some(match self.locale {
-                    UiLocale::En => {
-                        format!("Could not fetch models ({detail}); showing built-in list.")
-                    }
-                    UiLocale::Zh => {
-                        format!("无法获取模型列表（{detail}），显示内置列表。")
-                    }
+                    UiLocale::En => format!("Could not fetch models: {detail}"),
+                    UiLocale::Zh => format!("获取模型失败：{detail}"),
                 });
-                self.render_chat_full();
-                self.pick_chat_model_static();
             }
         }
-    }
-
-    fn pick_chat_model_static(&mut self) {
-        let mut models: Vec<String> = Vec::new();
-        let current = self.chat.settings_draft.chat_model.trim().to_owned();
-        if !current.is_empty() {
-            models.push(current.clone());
-        }
-        for model in [
-            "deepseek-flash",
-            "deepseek-chat",
-            "claude-sonnet-4-5",
-            "claude-opus-4-1",
-            "claude-3-5-haiku-latest",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "codestral-latest",
-            "qwen2.5-coder:7b",
-        ] {
-            if !models.iter().any(|existing| existing == model) {
-                models.push(model.to_owned());
-            }
-        }
-        self.show_model_picker(models);
-    }
-
-    fn show_model_picker(&mut self, models: Vec<String>) {
-        let current = self.chat.settings_draft.chat_model.trim().to_owned();
-        let selected = models
-            .iter()
-            .position(|model| model == &current)
-            .unwrap_or(0);
-        let items: Vec<Value> = models
-            .iter()
-            .map(|model| json!({ "label": model, "detail": "chat model" }))
-            .collect();
-        let id = self.alloc_id();
-        self.pending.insert(
-            id,
-            PendingRpcEntry {
-                sent_at: Instant::now(),
-                request: PendingRpcRequest::ChatPickModel {
-                    models: models.clone(),
-                },
-            },
-        );
-        self.rpc.request(
-            id,
-            "winc/showPick",
-            json!({
-                "title": match self.locale {
-                    UiLocale::En => "Choose chat model",
-                    UiLocale::Zh => "选择对话模型",
-                },
-                "items": items,
-                "placeholder": match self.locale {
-                    UiLocale::En => "Filter models…",
-                    UiLocale::Zh => "筛选模型…",
-                },
-                "selected": selected
-            }),
-        );
+        self.render_chat_full();
     }
 
     fn reveal_chat_node(&mut self, id: &str) {

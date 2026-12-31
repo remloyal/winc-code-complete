@@ -137,9 +137,9 @@ enum PendingRpcRequest {
         seq: u64,
         cfg: crate::chat::llm::ChatModelConfig,
     },
-    /// Secret lookup for fetching the dynamic model list (settings draft config).
-    ChatModelsGetSecret {
-        seq: u64,
+    /// Secret lookup for fetching a provider profile's model list (settings draft config).
+    ChatProfileModelsGetSecret {
+        profile_id: String,
         cfg: crate::config::PluginConfig,
     },
     ChatGetEditor {
@@ -150,9 +150,6 @@ enum PendingRpcRequest {
     ChatShowPage,
     ChatRename {
         id: u64,
-    },
-    ChatPickModel {
-        models: Vec<String>,
     },
     /// `winc/showPick` reply for choosing an ACP authentication method.
     ChatPickAuthMethod {
@@ -567,8 +564,8 @@ impl Engine {
             WorkerEvent::ChatTest { seq, result } => {
                 self.chat_connection_test_event(seq, result);
             }
-            WorkerEvent::ChatModels { seq, result } => {
-                self.chat_models_event(seq, result);
+            WorkerEvent::ProfileModels { profile_id, result } => {
+                self.chat_profile_models_event(profile_id, result);
             }
             WorkerEvent::AgentFetch { call_id, result } => {
                 self.chat_agent_fetch_event(call_id, result);
@@ -1530,12 +1527,11 @@ impl Engine {
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
-                | PendingRpcRequest::ChatModelsGetSecret { .. }
+                | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
-                | PendingRpcRequest::ChatPickModel { .. }
                 | PendingRpcRequest::ChatPickAuthMethod { .. }
                 | PendingRpcRequest::EditorCommand { .. }
                 | PendingRpcRequest::EditorKeys { .. }
@@ -1656,12 +1652,11 @@ impl Engine {
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
-            | PendingRpcRequest::ChatModelsGetSecret { .. }
+            | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
-            | PendingRpcRequest::ChatPickModel { .. }
             | PendingRpcRequest::ChatPickAuthMethod { .. }
             | PendingRpcRequest::EditorCommand { .. }
             | PendingRpcRequest::EditorKeys { .. }

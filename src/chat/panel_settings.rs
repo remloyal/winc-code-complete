@@ -18,6 +18,120 @@ pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
 pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
 pub const ACP_AGENT_VALUES: &[&str] = &["claude", "codex", "gemini", "cline", "qwen", "custom"];
 
+fn default_true() -> bool {
+    true
+}
+
+/// One model entry configured under a provider profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    /// Model context window in tokens (0 = use heuristic / global override).
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default)]
+    pub max_output_tokens: u64,
+    #[serde(default = "default_true")]
+    pub input_text: bool,
+    #[serde(default)]
+    pub input_image: bool,
+}
+
+/// A provider service profile shown as a card in the Model & service settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    /// One of `PROVIDER_VALUES` (`deepseek` / `codestral` / `ollama` / `custom` / `anthropic`).
+    pub provider: String,
+    pub base_url: String,
+    /// Default chat model id (must match one of `models`).
+    pub chat_model: String,
+    /// Default inline-completion model id; empty means use `chat_model`.
+    pub completion_model: String,
+    pub models: Vec<ModelProfile>,
+}
+
+/// Applies the active profile's provider, base URL, models and context window to `config`.
+pub fn apply_profile_to_config(profile: &ProviderProfile, config: &mut PluginConfig) {
+    if !profile.provider.trim().is_empty() {
+        config.provider = Provider::parse(&profile.provider);
+    }
+    config.base_url = normalize_url(&profile.base_url);
+    let chat = profile.chat_model.trim().to_owned();
+    config.chat_model = chat.clone();
+    let completion = if profile.completion_model.trim().is_empty() {
+        chat.clone()
+    } else {
+        profile.completion_model.trim().to_owned()
+    };
+    config.model_override = completion;
+    if let Some(model) = profile
+        .models
+        .iter()
+        .find(|model| !chat.is_empty() && model.id.trim() == chat)
+    {
+        if model.context_window > 0 {
+            config.context_window = model.context_window;
+        }
+    }
+}
+
+/// Builds one provider profile from the effective config (used for migration and defaults).
+pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> {
+    let chat = crate::chat::llm::ChatModelConfig::resolve(config);
+    let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
+    let chat_model = chat.model.clone();
+    let completion_model = config
+        .effective_model()
+        .unwrap_or(chat_model.as_str())
+        .to_owned();
+    let mut models = vec![ModelProfile {
+        id: chat_model.clone(),
+        display_name: chat_model.clone(),
+        context_window: config.context_window,
+        max_output_tokens: 0,
+        input_text: true,
+        input_image: false,
+    }];
+    if completion_model != chat_model && !completion_model.is_empty() {
+        models.push(ModelProfile {
+            id: completion_model.clone(),
+            display_name: completion_model.clone(),
+            context_window: 0,
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: false,
+        });
+    }
+    let name = match config.provider {
+        Provider::Custom => base_url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Custom".to_owned()),
+        Provider::DeepSeek => "DeepSeek".to_owned(),
+        Provider::Codestral => "Codestral".to_owned(),
+        Provider::Ollama => "Ollama".to_owned(),
+        Provider::Anthropic => "Anthropic".to_owned(),
+    };
+    vec![ProviderProfile {
+        id: "p1".to_owned(),
+        name,
+        provider: config.provider.as_str().to_owned(),
+        base_url,
+        chat_model,
+        completion_model,
+        models,
+    }]
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedPanelSettings {
@@ -67,6 +181,10 @@ pub struct SavedPanelSettings {
     pub clipboard_context: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub always_allow_tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_profiles: Option<Vec<ProviderProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
 }
 
 impl SavedPanelSettings {
@@ -94,6 +212,8 @@ impl SavedPanelSettings {
             && self.terminal_context.is_none()
             && self.clipboard_context.is_none()
             && self.always_allow_tools.is_none()
+            && self.provider_profiles.is_none()
+            && self.active_profile.is_none()
     }
 
     pub fn load() -> Option<Self> {
@@ -191,6 +311,18 @@ impl SavedPanelSettings {
         if let Some(value) = &self.always_allow_tools {
             config.always_allow_tools = normalize_always_allow_list(value);
         }
+        if let Some(profiles) = &self.provider_profiles {
+            if !profiles.is_empty() {
+                let active = self
+                    .active_profile
+                    .as_deref()
+                    .and_then(|id| profiles.iter().find(|profile| profile.id == id))
+                    .or_else(|| profiles.first());
+                if let Some(profile) = active {
+                    apply_profile_to_config(profile, config);
+                }
+            }
+        }
     }
 }
 
@@ -256,10 +388,8 @@ fn settings_path() -> PathBuf {
 /// Editable copy of the settings shown on the in-page settings form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
-    pub provider: String,
-    pub model: String,
-    pub chat_model: String,
-    pub base_url: String,
+    pub profiles: Vec<ProviderProfile>,
+    pub active_profile: String,
     pub rules_file: String,
     pub approval_policy: String,
     pub auto_context: bool,
@@ -289,11 +419,35 @@ impl Default for SettingsDraft {
 
 impl SettingsDraft {
     pub fn from_config(config: &PluginConfig) -> Self {
+        Self::from_config_with_saved(config, None)
+    }
+
+    /// Builds the draft from the effective config and, when present, persisted provider profiles.
+    pub fn from_config_with_saved(
+        config: &PluginConfig,
+        saved: Option<&SavedPanelSettings>,
+    ) -> Self {
+        let (profiles, active_profile) =
+            match saved.and_then(|saved| saved.provider_profiles.as_ref()) {
+                Some(profiles) if !profiles.is_empty() => {
+                    let active = saved
+                        .and_then(|saved| saved.active_profile.clone())
+                        .filter(|id| profiles.iter().any(|profile| &profile.id == id))
+                        .unwrap_or_else(|| profiles[0].id.clone());
+                    (profiles.clone(), active)
+                }
+                _ => {
+                    let profiles = default_provider_profiles(config);
+                    let active = profiles
+                        .first()
+                        .map(|profile| profile.id.clone())
+                        .unwrap_or_default();
+                    (profiles, active)
+                }
+            };
         Self {
-            provider: config.provider.as_str().to_owned(),
-            model: config.model_override.clone(),
-            chat_model: config.chat_model.clone(),
-            base_url: config.base_url.clone(),
+            profiles,
+            active_profile,
             rules_file: config.rules_file.clone(),
             approval_policy: approval_policy_name(config.approval_policy).to_owned(),
             auto_context: config.auto_context,
@@ -318,10 +472,7 @@ impl SettingsDraft {
 
     /// Applies every draft field onto `config` (used for connection tests before saving).
     pub fn apply_to(&self, config: &mut PluginConfig) {
-        config.provider = Provider::parse(&self.provider);
-        config.model_override = self.model.trim().to_owned();
-        config.chat_model = self.chat_model.trim().to_owned();
-        config.base_url = self.base_url.trim().trim_end_matches('/').to_owned();
+        let base_profiles = default_provider_profiles(config);
         config.rules_file = self.rules_file.trim().to_owned();
         config.approval_policy = ApprovalPolicy::parse(&self.approval_policy);
         config.auto_context = self.auto_context;
@@ -347,6 +498,16 @@ impl SettingsDraft {
         config.terminal_context = self.terminal_context;
         config.clipboard_context = self.clipboard_context;
         config.always_allow_tools = parse_always_allow_tools(&self.always_allow_tools);
+        if self.profiles != base_profiles {
+            let active = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == self.active_profile)
+                .or_else(|| self.profiles.first());
+            if let Some(profile) = active {
+                apply_profile_to_config(profile, config);
+            }
+        }
     }
 
     /// Returns overrides for fields that differ from the Winc settings `base`.
@@ -362,14 +523,14 @@ impl SettingsDraft {
         let embedding_base_url = normalize_url(&self.embedding_base_url);
         let always_allow_tools = parse_always_allow_tools(&self.always_allow_tools);
         let base_always_allow_tools = normalize_always_allow_list(&base.always_allow_tools);
+        let base_profiles = default_provider_profiles(base);
+        let profiles_differ = self.profiles != base_profiles;
+        let active = profiles_differ.then(|| self.active_profile.clone());
         SavedPanelSettings {
-            provider: (self.provider != base.provider.as_str()).then(|| self.provider.clone()),
-            model: diff_str(&self.model, &base.model_override),
-            chat_model: diff_str(&self.chat_model, &base.chat_model),
-            base_url: diff_str(
-                self.base_url.trim().trim_end_matches('/'),
-                base.base_url.trim().trim_end_matches('/'),
-            ),
+            provider: None,
+            model: None,
+            chat_model: None,
+            base_url: None,
             rules_file: diff_str(&self.rules_file, &base.rules_file),
             approval_policy: (self.approval_policy != approval_policy_name(base.approval_policy))
                 .then(|| self.approval_policy.clone()),
@@ -400,6 +561,8 @@ impl SettingsDraft {
                 .then_some(self.clipboard_context),
             always_allow_tools: (always_allow_tools != base_always_allow_tools)
                 .then_some(always_allow_tools),
+            provider_profiles: profiles_differ.then(|| self.profiles.clone()),
+            active_profile: active,
         }
     }
 }
@@ -436,26 +599,34 @@ mod tests {
         let mut draft = SettingsDraft::from_config(&base);
         assert!(draft.to_overrides(&base).is_empty());
 
-        draft.provider = "custom".into();
-        draft.chat_model = "mock-model".into();
+        let profile = &mut draft.profiles[0];
+        profile.provider = "custom".into();
+        profile.base_url = "http://127.0.0.1:1234/v1".into();
+        profile.chat_model = "mock-model".into();
+        profile.completion_model = "mock-model".into();
+        profile.models[0].id = "mock-model".into();
+        profile.models[0].display_name = "mock-model".into();
         draft.approval_policy = "auto".into();
         draft.auto_context = false;
         draft.agent_backend = "acp".into();
         draft.acp_command = "my-agent --acp".into();
         let overrides = draft.to_overrides(&base);
-        assert_eq!(overrides.provider.as_deref(), Some("custom"));
-        assert_eq!(overrides.chat_model.as_deref(), Some("mock-model"));
+        assert!(overrides.provider_profiles.is_some());
+        assert_eq!(overrides.active_profile.as_deref(), Some("p1"));
         assert_eq!(overrides.approval_policy.as_deref(), Some("auto"));
         assert_eq!(overrides.auto_context, Some(false));
         assert_eq!(overrides.agent_backend.as_deref(), Some("acp"));
         assert_eq!(overrides.acp_command.as_deref(), Some("my-agent --acp"));
+        assert!(overrides.provider.is_none());
         assert!(overrides.base_url.is_none());
         assert!(overrides.rules_file.is_none());
 
         let mut merged = base.clone();
         overrides.apply_to(&mut merged);
         assert_eq!(merged.provider, Provider::Custom);
+        assert_eq!(merged.base_url, "http://127.0.0.1:1234/v1");
         assert_eq!(merged.chat_model, "mock-model");
+        assert_eq!(merged.model_override, "mock-model");
         assert_eq!(merged.approval_policy, ApprovalPolicy::Auto);
         assert!(!merged.auto_context);
         assert_eq!(merged.agent_backend, AgentBackend::Acp);

@@ -1540,8 +1540,10 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     let text = settings.to_string();
     assert!(text.contains("settings_tabs"), "{text}");
     assert!(text.contains("settings_tab:0"), "{text}");
-    assert!(text.contains("set_provider"), "{text}");
-    assert!(text.contains("set_chat_model"), "{text}");
+    assert!(text.contains("prof:0:provider"), "{text}");
+    assert!(text.contains("prof:0:chat"), "{text}");
+    assert!(text.contains("prof:0:base_url"), "{text}");
+    assert!(text.contains("prof_add"), "{text}");
     assert!(text.contains("save_settings"), "{text}");
     assert!(text.contains("reset_settings"), "{text}");
     assert!(text.contains("api_key_help"), "{text}");
@@ -1598,7 +1600,7 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/input",
-        "params": { "page": "chat", "tab": 42, "id": "set_chat_model", "value": "page-model" }
+        "params": { "page": "chat", "tab": 42, "id": "model:0:0:id", "value": "page-model" }
     }))
     .await;
     host.send(json!({
@@ -1617,12 +1619,20 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
 
     let saved_text = std::fs::read_to_string(&host.settings_path).expect("panel settings file");
     let saved: Value = serde_json::from_str(&saved_text).unwrap();
-    assert_eq!(saved["chat_model"], "page-model");
+    assert_eq!(
+        saved["provider_profiles"][0]["chat_model"], "page-model",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["models"][0]["id"], "page-model",
+        "{saved}"
+    );
     assert_eq!(saved["approval_policy"], "auto");
     assert_eq!(saved["agent_backend"], "acp");
     assert_eq!(saved["auto_context"], false);
     assert!(saved.get("provider").is_none(), "{saved}");
     assert!(saved.get("base_url").is_none(), "{saved}");
+    assert!(saved.get("chat_model").is_none(), "{saved}");
 
     // Reopening settings shows overrides active and the saved draft values; reset clears them.
     host.send(json!({
@@ -1845,7 +1855,7 @@ async fn e2e_chat_settings_test_connection_success_and_errors() {
         "jsonrpc": "2.0",
         "method": "winc/input",
         "params": {
-            "page": "chat", "tab": 42, "id": "set_base_url",
+            "page": "chat", "tab": 42, "id": "prof:0:base_url",
             "value": format!("http://{addr}/bad")
         }
     }))
@@ -1874,7 +1884,7 @@ async fn e2e_chat_settings_test_connection_success_and_errors() {
         "jsonrpc": "2.0",
         "method": "winc/change",
         "params": {
-            "page": "chat", "tab": 42, "id": "set_provider",
+            "page": "chat", "tab": 42, "id": "prof:0:provider",
             "property": "value", "value": 0
         }
     }))
@@ -3246,8 +3256,7 @@ async fn e2e_chat_nextedit_showpick_and_format_request() {
         .await;
     assert!(format_reply["result"]["edits"].is_array(), "{format_reply}");
 
-    // Settings model picker uses winc/showPick.
-    host.pick_index = Some(3);
+    // Settings provider profile model editing.
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
@@ -3261,21 +3270,23 @@ async fn e2e_chat_nextedit_showpick_and_format_request() {
     .await;
     host.send(json!({
         "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "model:0:0:id", "value": "profile-model" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "pick_model" }
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:0" }
     }))
     .await;
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("\"id\":\"set_chat_model\"")
-            && text.contains("\"value\":\"claude-sonnet-4-5\"")
+            && text.contains("\"id\":\"prof:0:chat\"")
+            && text.contains("profile-model")
     })
     .await;
-    assert!(host
-        .requests
-        .iter()
-        .any(|request| request["method"] == "winc/showPick"));
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
@@ -3555,10 +3566,19 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
     assert!(settings_text.contains("settings_tab:0"), "{settings_text}");
     assert!(settings_text.contains("Model & service"), "{settings_text}");
     for id in [
-        "set_provider",
-        "set_chat_model",
-        "set_base_url",
-        "set_model",
+        "prof:0:name",
+        "prof:0:provider",
+        "prof:0:base_url",
+        "prof:0:chat",
+        "prof:0:completion",
+        "model:0:0:id",
+        "model:0:0:name",
+        "model:0:0:ctx",
+        "model:0:0:max",
+        "model:0:0:image",
+        "fetch_models:0",
+        "model_add:0",
+        "prof_add",
         "set_config_file",
         "test_connection",
         "api_key_help",
@@ -3574,7 +3594,9 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         assert!(!settings_text.contains(id), "unexpected off-tab {id}");
     }
     for (id, value) in [
-        ("set_model", "fim-model"),
+        ("prof:0:name", "magpie2"),
+        ("prof:0:base_url", "http://127.0.0.1:9/v1"),
+        ("model:0:0:id", "group/model-a"),
         ("set_config_file", ".winc-complete/config.json"),
     ] {
         host.send(json!({
@@ -3584,6 +3606,86 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         }))
         .await;
     }
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "model_add:0" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("model:0:1:id")
+    })
+    .await;
+    for (id, value) in [
+        ("model:0:1:id", "group/model-b"),
+        ("model:0:1:name", "Model B"),
+        ("model:0:1:ctx", "1048576"),
+        ("model:0:1:max", "524288"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "model:0:1:image",
+            "property": "value", "value": true
+        }
+    }))
+    .await;
+    host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
+        .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "prof:0:completion",
+            "property": "value", "value": 2
+        }
+    }))
+    .await;
+    host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
+        .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "prof_add" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("prof:1:name")
+    })
+    .await;
+    for (id, value) in [
+        ("prof:1:name", "backup"),
+        ("prof:1:base_url", "http://127.0.0.1:8/v1"),
+        ("model:1:0:id", "backup-model"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "prof_activate:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("prof:1:chat")
+    })
+    .await;
 
     // Tab 1: inline completion (FIM).
     host.send(json!({
@@ -3732,6 +3834,42 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
     .await;
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    assert_eq!(saved["provider_profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["provider_profiles"][0]["name"], "magpie2", "{saved}");
+    assert_eq!(
+        saved["provider_profiles"][0]["base_url"], "http://127.0.0.1:9/v1",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["chat_model"], "group/model-a",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["completion_model"], "group/model-b",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["models"][1]["id"], "group/model-b",
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["models"][1]["context_window"], 1_048_576,
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["models"][1]["max_output_tokens"], 524_288,
+        "{saved}"
+    );
+    assert_eq!(
+        saved["provider_profiles"][0]["models"][1]["input_image"], true,
+        "{saved}"
+    );
+    assert_eq!(saved["provider_profiles"][1]["name"], "backup", "{saved}");
+    assert_eq!(
+        saved["provider_profiles"][1]["chat_model"], "backup-model",
+        "{saved}"
+    );
+    assert_eq!(saved["active_profile"], "p2", "{saved}");
     assert_eq!(saved["template"], "deepseek", "{saved}");
     assert_eq!(saved["context_size"], "large", "{saved}");
     assert_eq!(saved["multiline"], "always", "{saved}");
@@ -3753,7 +3891,6 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         saved["config_file"], ".winc-complete/config.json",
         "{saved}"
     );
-    assert_eq!(saved["model"], "fim-model", "{saved}");
     assert_eq!(
         saved["always_allow_tools"],
         json!(["edit_file", "run_command"]),
@@ -3853,17 +3990,33 @@ async fn e2e_chat_dynamic_model_list_picker() {
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "pick_model" }
+        "params": { "page": "chat", "tab": 42, "id": "fetch_models:0" }
     }))
     .await;
-    let pick = host.wait_for_request("winc/showPick").await;
-    let pick_text = pick.to_string();
-    assert!(pick_text.contains("group/model-a"), "{pick_text}");
-    assert!(pick_text.contains("group/model-b"), "{pick_text}");
+    let fetched = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Added 2 model(s) from provider.")
+                && text.contains("group/model-a")
+                && text.contains("group/model-b")
+        })
+        .await;
+    assert!(fetched.to_string().contains("prof:0:chat"));
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "prof:0:chat",
+            "property": "value", "value": 2
+        }
+    }))
+    .await;
     host.wait_for(|msg| {
+        let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("\"id\":\"set_chat_model\"")
-            && msg.to_string().contains("\"value\":\"group/model-b\"")
+            && text.contains("\"id\":\"prof:0:chat\"")
+            && text.contains("\"value\":2")
     })
     .await;
     let seen = requests.lock().await;

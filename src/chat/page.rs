@@ -424,7 +424,7 @@ pub fn stream_markdown_node(source: &str) -> Value {
 pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> {
     let head = build_header(session, opts);
     let body = if opts.settings_mode {
-        build_settings(opts)
+        build_settings(opts, session)
     } else if opts.history_mode {
         build_history(session, opts.locale)
     } else {
@@ -948,7 +948,7 @@ fn text_input(id: &str, value: &str, placeholder: &str) -> Value {
     })
 }
 
-fn build_settings(opts: &ChatViewOptions) -> Value {
+fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
     let locale = opts.locale;
     let Some(draft) = opts.settings_draft else {
         return json!({
@@ -988,93 +988,365 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         reset_label,
     );
     reset["disabled"] = json!(!opts.has_overrides);
-    children.push(json!({
-        "type": "box",
-        "style": "surface",
-        "gap": 4,
-        "children": [
-            muted_text(if opts.has_overrides { status_on } else { status_off }),
-            {
-                "type": "box",
-                "direction": "row",
-                "gap": 4,
-                "children": [
-                    button("save_settings", save_label, true, false, false, save_label),
-                    reset,
-                    button("settings_back", cancel_label, false, true, false, cancel_label)
-                ]
-            }
-        ]
-    }));
-
-    // 1. Model & service
-    let tab_titles = settings_tab_titles(locale);
-    let mut model = Vec::new();
-    model.push(field_group(
-        match locale {
-            UiLocale::En => "Provider",
-            UiLocale::Zh => "服务提供方",
-        },
-        select_control(
-            "set_provider",
-            provider_labels(locale),
-            value_index(PROVIDER_VALUES, &draft.provider),
-            false,
-            match locale {
-                UiLocale::En => "Completion provider",
-                UiLocale::Zh => "补全服务提供方",
-            },
-        ),
-        None,
-    ));
-    model.push(field_group(
-        match locale {
-            UiLocale::En => "Chat model (chatModel)",
-            UiLocale::Zh => "对话模型（chatModel）",
-        },
+    let mut settings_header = vec![
+        muted_text(if opts.has_overrides {
+            status_on
+        } else {
+            status_off
+        }),
         json!({
             "type": "box",
             "direction": "row",
             "gap": 4,
             "children": [
-                text_input("set_chat_model", &draft.chat_model, "deepseek-flash"),
-                button(
-                    "pick_model",
+                button("save_settings", save_label, true, false, false, save_label),
+                reset,
+                button("settings_back", cancel_label, false, true, false, cancel_label)
+            ]
+        }),
+    ];
+    if let Some(err) = &session.last_error {
+        settings_header.push(json!({
+            "type": "text",
+            "tone": "error",
+            "text": truncate_label(err, 400)
+        }));
+    }
+    if let Some(notice) = &session.notice {
+        settings_header.push(muted_text(&truncate_label(notice, 300)));
+    }
+    children.push(json!({
+        "type": "box",
+        "style": "surface",
+        "gap": 4,
+        "children": settings_header
+    }));
+
+    // 1. Model & service
+    let tab_titles = settings_tab_titles(locale);
+    let mut model = Vec::new();
+    let active_label = match locale {
+        UiLocale::En => "Active",
+        UiLocale::Zh => "当前",
+    };
+    let use_label = match locale {
+        UiLocale::En => "Use",
+        UiLocale::Zh => "设为当前",
+    };
+    let use_tip = match locale {
+        UiLocale::En => "Use this provider and its chat model for Chat, Agent and FIM",
+        UiLocale::Zh => "Chat、Agent 与 FIM 使用此服务及其对话模型",
+    };
+    let delete_label = match locale {
+        UiLocale::En => "Delete",
+        UiLocale::Zh => "删除",
+    };
+    let add_profile_label = match locale {
+        UiLocale::En => "Add provider",
+        UiLocale::Zh => "添加模型服务",
+    };
+    let add_model_label = match locale {
+        UiLocale::En => "Add model",
+        UiLocale::Zh => "添加模型",
+    };
+    let fetch_models_label = match locale {
+        UiLocale::En => "Fetch available models",
+        UiLocale::Zh => "获取可用模型",
+    };
+    let models_label = match locale {
+        UiLocale::En => "Models",
+        UiLocale::Zh => "模型",
+    };
+    let chat_model_label = match locale {
+        UiLocale::En => "Chat model",
+        UiLocale::Zh => "对话模型",
+    };
+    let completion_model_label = match locale {
+        UiLocale::En => "Completion model (FIM)",
+        UiLocale::Zh => "补全模型（FIM）",
+    };
+    let same_as_chat = match locale {
+        UiLocale::En => "Same as chat model",
+        UiLocale::Zh => "跟随对话模型",
+    };
+    let model_id_placeholder = match locale {
+        UiLocale::En => "model id (e.g. group/deepseek-flash)",
+        UiLocale::Zh => "模型 ID（如 group/deepseek-flash）",
+    };
+    let model_name_placeholder = match locale {
+        UiLocale::En => "Display name (optional)",
+        UiLocale::Zh => "显示名称（可选）",
+    };
+    let context_placeholder = match locale {
+        UiLocale::En => "Context window (tokens, 0=auto)",
+        UiLocale::Zh => "上下文窗口（Token，0=自动）",
+    };
+    let max_output_placeholder = match locale {
+        UiLocale::En => "Max output tokens (0=default)",
+        UiLocale::Zh => "最大输出 Token（0=默认）",
+    };
+    let image_label = match locale {
+        UiLocale::En => "Image input",
+        UiLocale::Zh => "支持图片输入",
+    };
+    let api_key_hint = match locale {
+        UiLocale::En => {
+            "API key: set in Winc → Settings → Plugins → Winc Complete (credential store)."
+        }
+        UiLocale::Zh => "API Key：在 Winc → 设置 → 插件 → Winc Complete 的凭据库中填写。",
+    };
+
+    for (p_index, profile) in draft.profiles.iter().enumerate() {
+        let active = profile.id == draft.active_profile;
+        let mut card = Vec::new();
+        let mut header = vec![text_input(
+            &format!("prof:{p_index}:name"),
+            &profile.name,
+            match locale {
+                UiLocale::En => "Service name",
+                UiLocale::Zh => "服务名称",
+            },
+        )];
+        if active {
+            header.push(json!({
+                "type": "text",
+                "spans": [{ "text": active_label, "bold": true }]
+            }));
+        } else {
+            header.push(button(
+                &format!("prof_activate:{p_index}"),
+                use_label,
+                false,
+                true,
+                true,
+                use_tip,
+            ));
+        }
+        if draft.profiles.len() > 1 {
+            header.push(button(
+                &format!("prof_del:{p_index}"),
+                delete_label,
+                false,
+                true,
+                true,
+                delete_label,
+            ));
+        }
+        card.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": header
+        }));
+        card.push(field_group(
+            match locale {
+                UiLocale::En => "Provider type",
+                UiLocale::Zh => "服务类型",
+            },
+            select_control(
+                &format!("prof:{p_index}:provider"),
+                provider_labels(locale),
+                value_index(PROVIDER_VALUES, &profile.provider),
+                false,
+                match locale {
+                    UiLocale::En => "Provider protocol used by this service",
+                    UiLocale::Zh => "该服务使用的提供方协议",
+                },
+            ),
+            None,
+        ));
+        let base_placeholder = match profile.provider.as_str() {
+            "ollama" => "http://localhost:11434",
+            "custom" => "http://localhost:8080/v1",
+            "anthropic" => "https://api.anthropic.com",
+            "codestral" => "https://api.codestral.com",
+            _ => "https://api.deepseek.com",
+        };
+        card.push(field_group(
+            match locale {
+                UiLocale::En => "API base URL",
+                UiLocale::Zh => "API 地址（Base URL）",
+            },
+            text_input(
+                &format!("prof:{p_index}:base_url"),
+                &profile.base_url,
+                base_placeholder,
+            ),
+            None,
+        ));
+
+        let model_ids: Vec<String> = profile
+            .models
+            .iter()
+            .map(|model| {
+                if !model.id.trim().is_empty() {
+                    model.id.trim().to_owned()
+                } else if !model.display_name.trim().is_empty() {
+                    model.display_name.trim().to_owned()
+                } else {
                     match locale {
-                        UiLocale::En => "Pick",
-                        UiLocale::Zh => "选择",
-                    },
+                        UiLocale::En => "(unnamed)".to_owned(),
+                        UiLocale::Zh => "（未命名）".to_owned(),
+                    }
+                }
+            })
+            .collect();
+        if model_ids.is_empty() {
+            card.push(muted_text(match locale {
+                UiLocale::En => "No models yet — add one or fetch available models.",
+                UiLocale::Zh => "尚无模型——请添加模型或点击“获取可用模型”。",
+            }));
+        } else {
+            let mut chat_selected = profile
+                .models
+                .iter()
+                .position(|model| model.id.trim() == profile.chat_model.trim())
+                .unwrap_or(0);
+            if profile.chat_model.trim().is_empty() {
+                chat_selected = 0;
+            }
+            card.push(field_group(
+                chat_model_label,
+                select_control(
+                    &format!("prof:{p_index}:chat"),
+                    model_ids.clone(),
+                    chat_selected,
+                    false,
+                    chat_model_label,
+                ),
+                None,
+            ));
+            let mut completion_options = vec![same_as_chat.to_owned()];
+            completion_options.extend(model_ids.iter().cloned());
+            let completion_selected = if profile.completion_model.trim().is_empty() {
+                0
+            } else {
+                profile
+                    .models
+                    .iter()
+                    .position(|model| model.id.trim() == profile.completion_model.trim())
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0)
+            };
+            card.push(field_group(
+                completion_model_label,
+                select_control(
+                    &format!("prof:{p_index}:completion"),
+                    completion_options,
+                    completion_selected,
+                    false,
+                    completion_model_label,
+                ),
+                None,
+            ));
+        }
+
+        if !profile.models.is_empty() {
+            card.push(muted_text(models_label));
+        }
+        for (m_index, model) in profile.models.iter().enumerate() {
+            let row_children = vec![
+                text_input(
+                    &format!("model:{p_index}:{m_index}:id"),
+                    &model.id,
+                    model_id_placeholder,
+                ),
+                text_input(
+                    &format!("model:{p_index}:{m_index}:name"),
+                    &model.display_name,
+                    model_name_placeholder,
+                ),
+                button(
+                    &format!("model_del:{p_index}:{m_index}"),
+                    delete_label,
                     false,
                     true,
                     true,
-                    match locale {
-                        UiLocale::En => "Pick a chat model from a list",
-                        UiLocale::Zh => "从列表中选择对话模型",
+                    delete_label,
+                ),
+            ];
+            card.push(json!({
+                "type": "box",
+                "style": "card",
+                "gap": 4,
+                "children": [
+                    {
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": row_children
+                    },
+                    {
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": [
+                            text_input(
+                                &format!("model:{p_index}:{m_index}:ctx"),
+                                &model.context_window.to_string(),
+                                context_placeholder,
+                            ),
+                            text_input(
+                                &format!("model:{p_index}:{m_index}:max"),
+                                &model.max_output_tokens.to_string(),
+                                max_output_placeholder,
+                            )
+                        ]
+                    },
+                    {
+                        "type": "checkbox",
+                        "id": format!("model:{p_index}:{m_index}:image"),
+                        "label": image_label,
+                        "value": model.input_image,
+                        "tooltip": image_label
                     }
+                ]
+            }));
+        }
+        card.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                button(
+                    &format!("fetch_models:{p_index}"),
+                    fetch_models_label,
+                    false,
+                    true,
+                    true,
+                    fetch_models_label,
+                ),
+                button(
+                    &format!("model_add:{p_index}"),
+                    add_model_label,
+                    false,
+                    true,
+                    true,
+                    add_model_label,
                 )
             ]
-        }),
-        Some(match locale {
-            UiLocale::En => "Empty uses the provider default.",
-            UiLocale::Zh => "留空使用提供方默认模型。",
-        }),
-    ));
-    model.push(field_group(
-        match locale {
-            UiLocale::En => "Base URL (Ollama / Custom)",
-            UiLocale::Zh => "Base URL（Ollama / 自定义）",
-        },
-        text_input("set_base_url", &draft.base_url, "http://localhost:11434"),
-        None,
-    ));
-    model.push(field_group(
-        match locale {
-            UiLocale::En => "Completion model override (model)",
-            UiLocale::Zh => "补全模型覆盖（model）",
-        },
-        text_input("set_model", &draft.model, "default"),
-        None,
-    ));
+        }));
+        card.push(muted_text(api_key_hint));
+        model.push(json!({
+            "type": "box",
+            "style": "card",
+            "gap": 6,
+            "children": card
+        }));
+    }
+    model.push(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [button(
+            "prof_add",
+            add_profile_label,
+            false,
+            true,
+            true,
+            add_profile_label,
+        )]
+    }));
     model.push(field_group(
         match locale {
             UiLocale::En => "Config file (configFile)",
@@ -3187,8 +3459,10 @@ mod tests {
         assert!(text.contains("settings_form"));
         assert!(text.contains("settings_tabs"));
         assert!(text.contains("settings_tab:0"));
-        assert!(text.contains("set_provider"));
-        assert!(text.contains("set_chat_model"));
+        assert!(text.contains("prof:0:provider"));
+        assert!(text.contains("prof:0:base_url"));
+        assert!(text.contains("prof:0:chat"));
+        assert!(text.contains("prof_add"));
         assert!(text.contains("save_settings"));
         assert!(text.contains("reset_settings"));
         assert!(text.contains("api_key_help"));
