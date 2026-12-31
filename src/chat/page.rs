@@ -1,11 +1,13 @@
 //! Builds the Winc page node tree for the Chat/Agent panel and computes incremental
 //! node updates while streaming. Pure functions — no I/O or RPC here.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use crate::autocomplete::generate::TokenUsage;
+use crate::chat::cost::{self, ModelPrice};
 use crate::chat::hunks::hunk_label;
 use crate::chat::panel_settings::{
     value_index, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
@@ -41,6 +43,8 @@ pub struct ChatViewOptions<'a> {
     pub connection_test: Option<&'a ConnectionTest>,
     /// Task list shown at the top of the chat view.
     pub todo_items: &'a [TodoItem],
+    /// Optional per-model pricing overrides loaded from `.winc-complete/pricing.json`.
+    pub pricing_overrides: &'a HashMap<String, ModelPrice>,
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {
@@ -149,6 +153,8 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.pending_approval,
             opts.edited_paths,
             opts.todo_items,
+            opts.model_label,
+            opts.pricing_overrides,
         )
     };
     let mut children = vec![head, body];
@@ -480,12 +486,14 @@ fn provider_labels(locale: UiLocale) -> Vec<String> {
             "Codestral",
             "Ollama (local)",
             "Custom (OpenAI-compatible)",
+            "Anthropic (Claude)",
         ],
         UiLocale::Zh => &[
             "DeepSeek",
             "Codestral",
             "Ollama（本地）",
             "自定义（OpenAI 兼容）",
+            "Anthropic（Claude）",
         ],
     };
     labels.iter().map(|s| (*s).to_owned()).collect()
@@ -977,6 +985,7 @@ fn summary_card(summary: &str, locale: UiLocale) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chat(
     session: &ChatSession,
     locale: UiLocale,
@@ -984,7 +993,13 @@ fn build_chat(
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
+    model_label: &str,
+    pricing_overrides: &HashMap<String, ModelPrice>,
 ) -> Value {
+    let current_model = model_label
+        .split_once('/')
+        .map(|(_, m)| m)
+        .unwrap_or(model_label);
     let mut children = Vec::new();
     if let Some(card) = todo_card(todo_items, locale) {
         children.push(card);
@@ -1100,7 +1115,24 @@ fn build_chat(
                 }
                 if let Some(usage) = &msg.usage {
                     if has_usage(usage) {
-                        inner.push(muted_text(&usage_label(usage, locale)));
+                        let mut line = usage_label(usage, locale);
+                        let model = msg
+                            .model
+                            .as_deref()
+                            .filter(|model| !model.trim().is_empty())
+                            .unwrap_or(current_model);
+                        if let Some(price) = cost::price_for(model, pricing_overrides) {
+                            let estimated = cost::estimate_cost_usd(&price, usage);
+                            line.push_str(&match locale {
+                                UiLocale::En => {
+                                    format!(" · est. {}", cost::format_cost_usd(estimated))
+                                }
+                                UiLocale::Zh => {
+                                    format!(" · 约 {}", cost::format_cost_usd(estimated))
+                                }
+                            });
+                        }
+                        inner.push(muted_text(&line));
                     }
                 }
                 for call in &msg.tool_calls {
@@ -1212,6 +1244,14 @@ fn build_chat(
             UiLocale::En => "Revert just this hunk in the staged file",
             UiLocale::Zh => "只撤销暂存文件中的这一块修改",
         };
+        let redo_hunk_label = match locale {
+            UiLocale::En => "Redo hunk",
+            UiLocale::Zh => "恢复此块",
+        };
+        let redo_hunk_tip = match locale {
+            UiLocale::En => "Reapply this hunk in the staged file",
+            UiLocale::Zh => "重新应用暂存文件中的这一块修改",
+        };
         let mut inner = vec![muted_text(title)];
         for (i, file) in edited_paths.iter().enumerate() {
             inner.push(json!({
@@ -1223,13 +1263,22 @@ fn build_chat(
                     button(&format!("diff:{i}"), diff_label, false, true, true, diff_label)
                 ]
             }));
-            let active: Vec<(usize, &crate::chat::hunks::EditHunk)> = file
-                .hunks
-                .iter()
-                .enumerate()
-                .filter(|(_, hunk)| hunk.active)
-                .collect();
-            for (hunk_idx, hunk) in active.iter().take(12) {
+            for (hunk_idx, hunk) in file.hunks.iter().enumerate().take(12) {
+                let (label, action_id, action_label, action_tip) = if hunk.active {
+                    (
+                        hunk_label(hunk),
+                        format!("undohunk:{i}:{hunk_idx}"),
+                        undo_hunk_label,
+                        undo_hunk_tip,
+                    )
+                } else {
+                    (
+                        format!("↺ {}", hunk_label(hunk)),
+                        format!("redohunk:{i}:{hunk_idx}"),
+                        redo_hunk_label,
+                        redo_hunk_tip,
+                    )
+                };
                 inner.push(json!({
                     "type": "box",
                     "direction": "row",
@@ -1239,21 +1288,24 @@ fn build_chat(
                             "type": "text",
                             "mono": true,
                             "muted": true,
-                            "text": clip_chars(&hunk_label(hunk), 72)
+                            "text": clip_chars(&label, 72)
                         },
                         button(
-                            &format!("undohunk:{i}:{hunk_idx}"),
-                            undo_hunk_label,
+                            &action_id,
+                            action_label,
                             false,
                             true,
                             true,
-                            undo_hunk_tip
+                            action_tip
                         )
                     ]
                 }));
             }
-            if active.len() > 12 {
-                inner.push(muted_text(&format!("+{} more hunks", active.len() - 12)));
+            if file.hunks.len() > 12 {
+                inner.push(muted_text(&format!(
+                    "+{} more hunks",
+                    file.hunks.len() - 12
+                )));
             }
         }
         inner.push(json!({
@@ -1287,7 +1339,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
 
-    if !session.attached.is_empty() {
+    if !session.attached.is_empty() || !session.attached_images.is_empty() {
         let mut chips = Vec::new();
         for (i, item) in session.attached.iter().enumerate() {
             chips.push(json!({
@@ -1303,6 +1355,25 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 ]
             }));
         }
+        for (i, image) in session.attached_images.iter().enumerate() {
+            let label = if image.name.is_empty() {
+                image.path.as_str()
+            } else {
+                image.name.as_str()
+            };
+            chips.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    { "type": "text", "mono": true, "muted": true, "text": truncate_label(&format!("🖼 {label}"), 60) },
+                    button(&format!("rmimg:{i}"), "×", false, true, true, match locale {
+                        UiLocale::En => "Remove image",
+                        UiLocale::Zh => "移除图片",
+                    })
+                ]
+            }));
+        }
         children.push(json!({ "type": "box", "gap": 2, "children": chips }));
     }
 
@@ -1312,10 +1383,10 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "gap": 2,
         "children": [muted_text(match locale {
             UiLocale::En => {
-                "Tip: /explain /fix …, @file:path or @file:path:10-20 references code, /clear resets."
+                "Tip: /explain /fix …, @file:path or @file:path:10-20 references code, @image:path attaches an image, /clear resets."
             }
             UiLocale::Zh => {
-                "提示：/explain、/fix 等命令，@file:路径 或 @file:路径:10-20 引用代码，/clear 清空。"
+                "提示：/explain、/fix 等命令，@file:路径 或 @file:路径:10-20 引用代码，@image:路径 附加图片，/clear 清空。"
             }
         })]
     }));
@@ -1376,6 +1447,18 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             match locale {
                 UiLocale::En => "Attach all currently open editor files as context",
                 UiLocale::Zh => "将当前打开的所有编辑器文件作为上下文",
+            },
+        ),
+        icon_button(
+            "attach_image",
+            "winc:preview",
+            "",
+            false,
+            true,
+            true,
+            match locale {
+                UiLocale::En => "Attach an image (png/jpg/gif/webp) for the model",
+                UiLocale::Zh => "附加图片（png/jpg/gif/webp）发送给模型",
             },
         ),
     ];
@@ -1486,7 +1569,23 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         children.push(muted_text(&truncate_label(notice, 200)));
     }
     if session.usage.prompt_tokens + session.usage.completion_tokens > 0 {
-        let label = match locale {
+        let current = session.current();
+        let model = opts
+            .model_label
+            .split_once('/')
+            .map(|(_, m)| m)
+            .unwrap_or(opts.model_label);
+        let conversation_cost: f64 = current
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let usage = message.usage.as_ref()?;
+                let model = message.model.as_deref().unwrap_or(model);
+                let price = cost::price_for(model, opts.pricing_overrides)?;
+                Some(cost::estimate_cost_usd(&price, usage))
+            })
+            .sum();
+        let mut label = match locale {
             UiLocale::En => format!(
                 "Tokens: {} in / {} out",
                 session.usage.prompt_tokens, session.usage.completion_tokens
@@ -1496,7 +1595,43 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 session.usage.prompt_tokens, session.usage.completion_tokens
             ),
         };
+        if conversation_cost > 0.0 {
+            label.push_str(&match locale {
+                UiLocale::En => {
+                    format!(" · est. cost {}", cost::format_cost_usd(conversation_cost))
+                }
+                UiLocale::Zh => format!(" · 估算费用 {}", cost::format_cost_usd(conversation_cost)),
+            });
+        }
         children.push(muted_text(&label));
+    }
+    let used_tokens = session
+        .current()
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| message.usage.as_ref())
+        .map(|usage| usage.prompt_tokens + usage.completion_tokens)
+        .filter(|used| *used > 0)
+        .unwrap_or_else(|| {
+            session
+                .current()
+                .messages
+                .iter()
+                .map(|message| cost::estimate_tokens_text(&message.content))
+                .sum()
+        });
+    if used_tokens > 0 {
+        let current_model = opts
+            .model_label
+            .split_once('/')
+            .map(|(_, m)| m)
+            .unwrap_or(opts.model_label);
+        let status = cost::context_status(current_model, used_tokens);
+        children.push(muted_text(&cost::format_context_hint(
+            &status,
+            locale == UiLocale::Zh,
+        )));
     }
 
     json!({ "type": "box", "gap": 4, "children": children })
@@ -1552,6 +1687,9 @@ mod tests {
     use super::*;
     use crate::chat::session::ContextItem;
 
+    static EMPTY_PRICING: std::sync::LazyLock<HashMap<String, ModelPrice>> =
+        std::sync::LazyLock::new(HashMap::new);
+
     fn sample_session() -> ChatSession {
         let mut s = ChatSession::load(std::env::temp_dir().join("winc_complete_page_test.json"));
         s.current_mut().messages.clear();
@@ -1579,6 +1717,7 @@ mod tests {
             approval_policy: Some("ask"),
             connection_test: None,
             todo_items: &[],
+            pricing_overrides: &EMPTY_PRICING,
         }
     }
 
@@ -1795,6 +1934,14 @@ mod tests {
         assert!(text.contains("diff:0"));
         assert!(text.contains("undohunk:0:0"));
         assert!(text.contains("Undo hunk"));
+        let mut reverted = edited.clone();
+        reverted[0].hunks[0].active = false;
+        let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
+        opts.agent_mode = true;
+        opts.edited_paths = &reverted;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("redohunk:0:0"), "{text}");
+        assert!(text.contains("Redo hunk"), "{text}");
         assert!(text.contains("src/a.rs"));
     }
 }

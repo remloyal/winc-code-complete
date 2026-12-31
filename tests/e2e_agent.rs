@@ -429,7 +429,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 15);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -1591,9 +1591,38 @@ async fn e2e_agent_per_hunk_undo_rewrites_staged_file_and_rejects_when_empty() {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && text.contains("Undid one hunk in the staged file.")
             && text.contains("undohunk:0:1")
+            && text.contains("redohunk:0:0")
             && !text.contains("undohunk:0:0")
     })
     .await;
+
+    // Redo the first hunk, then undo it again to get back to the partial state.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "redohunk:0:0" }
+    }))
+    .await;
+    let redo = host.wait_for_request("winc/writeFile").await;
+    assert_eq!(
+        redo["params"]["text"].as_str().unwrap(),
+        "fn a() {\n    let x = 10;\n    let y = 2;\n    let z = 30;\n}\n"
+    );
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reapplied one hunk in the staged file.")
+            && text.contains("undohunk:0:0")
+            && text.contains("undohunk:0:1")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "undohunk:0:0" }
+    }))
+    .await;
+    let _partial_again = host.wait_for_request("winc/writeFile").await;
 
     // Undoing the last remaining hunk rejects the whole file change instead of writing it.
     host.send(json!({
@@ -1629,6 +1658,254 @@ async fn e2e_agent_per_hunk_undo_rewrites_staged_file_and_rejects_when_empty() {
         .expect("plugin exit timed out")
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_multiple_parallel_tool_calls_in_one_turn() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_multi_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    hi();\n}\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = if call_index == 0 {
+                let first = json!({
+                    "choices": [{ "delta": { "tool_calls": [
+                        { "index": 0, "id": "call_read", "type": "function", "function": { "name": "read_file", "arguments": "" } },
+                        { "index": 1, "id": "call_list", "type": "function", "function": { "name": "list_dir", "arguments": "{}" } }
+                    ] } }]
+                });
+                let second = json!({
+                    "choices": [{ "delta": { "tool_calls": [
+                        { "index": 0, "function": { "arguments": "{\"path\":\"src/main.rs\"}" } }
+                    ] } }]
+                });
+                format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n")
+            } else {
+                sse_text("Both done.")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({ "approvalPolicy": "auto" })).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Read and list" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Both done.")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected a single follow-up model call");
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let tool_results: Vec<&Value> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tool_results.len(), 2, "{messages:#?}");
+        let combined = serde_json::to_string(&tool_results).unwrap();
+        assert!(combined.contains("fn main"), "{combined}");
+        assert!(combined.contains("call_list"), "{combined}");
+        assert!(combined.contains("src/"), "{combined}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_ollama_native_tool_calling() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_ollama_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    ollama();\n}\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let line = if call_index == 0 {
+                json!({
+                    "model": "qwen3:8b",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "function": { "name": "read_file", "arguments": { "path": "src/main.rs" } }
+                        }]
+                    },
+                    "done": false
+                })
+            } else {
+                json!({
+                    "model": "qwen3:8b",
+                    "message": { "role": "assistant", "content": "Ollama done." },
+                    "done": true
+                })
+            };
+            let body_text = format!("{line}\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{body_text}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(
+        addr,
+        &root,
+        json!({ "provider": "ollama", "baseUrl": format!("http://{addr}") }),
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Use a tool" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Ollama done.")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected tool result follow-up");
+        assert!(
+            bodies[0]["tools"].is_array(),
+            "Ollama request should include tools"
+        );
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("ollama()"), "{second}");
+        assert!(second.contains("\"role\":\"tool\""), "{second}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_agent_move_and_delete_file_tools() {
+    let root = std::env::temp_dir().join(format!("winc_complete_agent_ops_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.txt"), "hello\n").unwrap();
+    fs::write(root.join("src/b.txt"), "bye\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = if call_index == 0 {
+                let first = json!({
+                    "choices": [{ "delta": { "tool_calls": [
+                        { "index": 0, "id": "call_move", "type": "function", "function": { "name": "move_file", "arguments": "" } },
+                        { "index": 1, "id": "call_del", "type": "function", "function": { "name": "delete_file", "arguments": "" } }
+                    ] } }]
+                });
+                let second = json!({
+                    "choices": [{ "delta": { "tool_calls": [
+                        { "index": 0, "function": { "arguments": "{\"path\":\"src/b.txt\",\"to\":\"src/c.txt\"}" } },
+                        { "index": 1, "function": { "arguments": "{\"path\":\"src/a.txt\"}" } }
+                    ] } }]
+                });
+                format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n")
+            } else {
+                sse_text("Files updated.")
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({ "approvalPolicy": "auto" })).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Move and delete" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Files updated.")
+    })
+    .await;
+    assert!(!root.join("src/a.txt").exists());
+    assert!(!root.join("src/b.txt").exists());
+    assert_eq!(fs::read_to_string(root.join("src/c.txt")).unwrap(), "bye\n");
+    {
+        let bodies = bodies.lock().await;
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("Moved src/b.txt -> src/c.txt"), "{second}");
+        assert!(second.contains("Deleted src/a.txt"), "{second}");
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }

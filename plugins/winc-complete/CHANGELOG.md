@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.14
+
+### Agent protocols, multimodal input, MCP transports and cost hints
+- **Anthropic Claude provider**: new `anthropic` provider (`anthropicApiKey` secret, default `https://api.anthropic.com/v1`, model `claude-sonnet-4-5`) using the native Messages API (`/v1/messages`, `x-api-key`, `anthropic-version: 2023-06-01`) for Chat, Agent, connection tests and inline completion fallback: system extraction, assistant `tool_use` blocks, `tool_result` message merging, OpenAI-style tool schema conversion, SSE streaming (`text_delta`/`input_json_delta`, multiple tool calls) and non-streaming JSON, cache usage parsing and HTTP error mapping.
+- **Multimodal image input**: attach images from the composer (`attach_image` button via `winc/chooseFile`) or reference them with `@image:path` (workspace-bounded, privacy-checked, png/jpg/jpeg/gif/webp, ≤5 MB, up to 4 per message); images are persisted with the user message and sent as OpenAI `image_url` content parts or Anthropic base64 image blocks. The composer shows image chips with remove buttons.
+- **New Agent file tools**: `delete_file` and `move_file` (`path`/`to`, optional `overwrite`) with approval cards, workspace path validation, privacy checks and cross-volume copy fallback; direct filesystem operations are explicitly noted as not reviewable in the staged diff card.
+- **Parallel tool calls**: a single assistant message can request multiple tool calls; all calls are queued and executed in order before the follow-up model request (tests cover OpenAI multi-tool SSE and Ollama native tool calls). Added e2e verification for Ollama `/api/chat` NDJSON tool calling via a local mock (no Ollama binary installed on this machine).
+- **Per-hunk redo**: undone hunks stay visible in the review card marked `↺` with a **Redo hunk** button; redo re-applies the hunk via `winc/writeFile`, and failed undo/redo requests restore the previous state.
+- **ACP terminal client capabilities**: `initialize` now advertises `terminal: true` and handles `terminal/create`, `terminal/output`, `terminal/wait_for_exit` (non-blocking delayed response), `terminal/kill` and `terminal/release` with workspace-bounded cwd, env filtering, output byte limits and cleanup on reset/stop; terminal tool content is displayed. `$/cancel_request` withdraws a pending permission card and answers `cancelled`.
+- **MCP transport and discovery upgrades**: legacy HTTP+SSE transport (`type: "sse"`) in addition to Streamable HTTP; synthetic `list_resources`/`read_resource`/`list_prompts`/`get_prompt` tools when the server advertises resources/prompts capabilities; server-initiated request replies (`ping`, `roots/list`, method-not-found) over stdio/HTTP/SSE; change flags for `tools/list_changed`/`resources/list_changed` with refresh/reconnect helpers.
+- **Chat cost/context hints**: per-reply and conversation estimated USD cost from built-in approximate prices (overridable via `<workspace>/.winc-complete/pricing.json`), plus a context-window usage hint (`Context: 12.3k / 128k tokens (10%)`) in the composer footer.
+- **Inline completion for Anthropic**: falls back to the Messages API with a code-continuation prompt when the provider is Anthropic.
+- Tests: 120 unit tests + 2 ACP + 12 Agent + 12 Chat + 3 protocol e2e passing; clippy clean; includes new e2e for Anthropic SSE chat, image picker/multimodal wire, parallel tool calls, Ollama-style tool calling and move/delete tools.
+
 ## 0.0.13
 
 ### Per-hunk undo for staged Agent / ACP edits

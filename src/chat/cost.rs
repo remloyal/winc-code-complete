@@ -1,0 +1,485 @@
+//! Approximate token cost estimation and context-window hints for chat models.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::autocomplete::generate::TokenUsage;
+
+/// Prices in USD per 1 million tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPrice {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    pub cache_write_per_million: f64,
+}
+
+/// approximate list prices; override via pricing file
+const fn price(
+    input_per_million: f64,
+    output_per_million: f64,
+    cache_read_per_million: f64,
+    cache_write_per_million: f64,
+) -> ModelPrice {
+    ModelPrice {
+        input_per_million,
+        output_per_million,
+        cache_read_per_million,
+        cache_write_per_million,
+    }
+}
+
+/// approximate list prices; override via pricing file
+const BUILTIN_PRICES: &[(&str, ModelPrice)] = &[
+    // Anthropic (cache write is 1.25x input, cache read is 0.1x input)
+    ("claude-opus-4", price(15.0, 75.0, 1.5, 18.75)),
+    ("claude-sonnet-4", price(3.0, 15.0, 0.3, 3.75)),
+    ("claude-3-7-sonnet", price(3.0, 15.0, 0.3, 3.75)),
+    ("claude-3-5-sonnet", price(3.0, 15.0, 0.3, 3.75)),
+    ("claude-3-5-haiku", price(0.8, 4.0, 0.08, 1.0)),
+    // OpenAI
+    ("gpt-4o-mini", price(0.15, 0.6, 0.075, 0.0)),
+    ("gpt-4o", price(2.5, 10.0, 1.25, 0.0)),
+    ("gpt-4.1", price(2.0, 8.0, 0.5, 0.0)),
+    ("o3", price(2.0, 8.0, 0.5, 0.0)),
+    ("o4-mini", price(1.1, 4.4, 0.275, 0.0)),
+    // DeepSeek (cache miss is billed at input price)
+    ("deepseek-reasoner", price(0.55, 2.19, 0.14, 0.55)),
+    ("deepseek-chat", price(0.27, 1.1, 0.07, 0.27)),
+    ("deepseek-flash", price(0.27, 1.1, 0.07, 0.27)),
+    // Mistral
+    ("codestral", price(0.2, 0.6, 0.02, 0.2)),
+    // Google Gemini (approximate; caching varies by tier)
+    ("gemini-2.5-pro", price(1.25, 10.0, 0.3125, 0.0)),
+    ("gemini-2.5-flash", price(0.3, 2.5, 0.075, 0.0)),
+    ("gemini-2.0-flash", price(0.1, 0.4, 0.025, 0.0)),
+    ("gemini-1.5-pro", price(1.25, 5.0, 0.3125, 0.0)),
+    ("gemini-1.5-flash", price(0.075, 0.3, 0.01875, 0.0)),
+    // Qwen (approximate hosted prices; local Ollama models are effectively free)
+    ("qwen2.5-coder", price(0.2, 0.8, 0.04, 0.2)),
+    ("qwen-max", price(1.6, 6.4, 0.4, 1.6)),
+    ("qwen-plus", price(0.4, 1.2, 0.1, 0.4)),
+    ("qwen", price(0.4, 1.2, 0.1, 0.4)),
+];
+
+/// Looks up approximate list prices by case-insensitive substring match.
+/// More specific model names are listed first so `gpt-4o-mini` wins over `gpt-4o`.
+pub fn builtin_price(model: &str) -> Option<ModelPrice> {
+    let needle = model.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    BUILTIN_PRICES
+        .iter()
+        .find(|(name, _)| needle.contains(name))
+        .map(|(_, p)| p.clone())
+}
+
+/// Reads `<workspace>/.winc-complete/pricing.json`.
+/// Accepts `{ "models": { "<name>": {...} } }` or a flat `{ "<name>": {...} }` object.
+/// Missing fields default to 0, except cache prices derived from input.
+/// Returns an empty map when the file is absent or invalid.
+pub fn load_pricing_overrides(workspace_root: &Path) -> HashMap<String, ModelPrice> {
+    let path = workspace_root.join(".winc-complete").join("pricing.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return HashMap::new();
+    };
+    let Some(obj) = value.as_object() else {
+        return HashMap::new();
+    };
+    let models = obj.get("models").and_then(|v| v.as_object()).unwrap_or(obj);
+
+    let mut out = HashMap::new();
+    for (name, raw) in models {
+        let Some(fields) = raw.as_object() else {
+            continue;
+        };
+        let num = |key: &str| {
+            fields
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        let input = num("input").unwrap_or(0.0);
+        let output = num("output").unwrap_or(0.0);
+        let cache_read = num("cache_read").unwrap_or(input * 0.1);
+        let cache_write = num("cache_write").unwrap_or(input * 1.25);
+        out.insert(
+            name.clone(),
+            ModelPrice {
+                input_per_million: input,
+                output_per_million: output,
+                cache_read_per_million: cache_read,
+                cache_write_per_million: cache_write,
+            },
+        );
+    }
+    out
+}
+
+/// Resolves a model's price: exact override, then substring override, then builtin.
+pub fn price_for(model: &str, overrides: &HashMap<String, ModelPrice>) -> Option<ModelPrice> {
+    let needle = model.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+
+    if let Some((_, p)) = overrides
+        .iter()
+        .find(|(k, _)| k.trim().to_ascii_lowercase() == needle)
+    {
+        return Some(p.clone());
+    }
+
+    let mut best: Option<(usize, &ModelPrice)> = None;
+    for (k, p) in overrides {
+        let key = k.trim().to_ascii_lowercase();
+        if !key.is_empty() && needle.contains(&key) && best.is_none_or(|(len, _)| key.len() > len) {
+            best = Some((key.len(), p));
+        }
+    }
+    if let Some((_, p)) = best {
+        return Some(p.clone());
+    }
+
+    builtin_price(&needle)
+}
+
+/// Estimates USD cost for one usage record.
+/// When `prompt_tokens` is non-zero it is treated as total input, with cache hits
+/// billed at cache-read price and the remainder at input price (no double billing).
+pub fn estimate_cost_usd(price: &ModelPrice, usage: &TokenUsage) -> f64 {
+    let prompt = usage.prompt_tokens as f64;
+    let cache_hit = usage.cache_hit_tokens as f64;
+    let cache_miss = usage.cache_miss_tokens as f64;
+    let completion = usage.completion_tokens as f64;
+
+    let input_cost = if prompt > 0.0 {
+        let hit = cache_hit.min(prompt).max(0.0);
+        let uncached = (prompt - hit).max(0.0);
+        hit * price.cache_read_per_million + uncached * price.input_per_million
+    } else if cache_hit > 0.0 || cache_miss > 0.0 {
+        cache_hit * price.cache_read_per_million + cache_miss * price.input_per_million
+    } else {
+        0.0
+    };
+    let output_cost = completion * price.output_per_million;
+
+    let total = (input_cost + output_cost) / 1_000_000.0;
+    if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    }
+}
+
+/// Formats a USD cost: tiny values as `< $0.0001`, otherwise 4 decimals
+/// (6 decimals below $0.001 to keep meaningful digits).
+pub fn format_cost_usd(cost: f64) -> String {
+    let cost = if cost.is_finite() && cost > 0.0 {
+        cost
+    } else {
+        0.0
+    };
+    if cost < 0.0001 {
+        "< $0.0001".to_owned()
+    } else if cost < 0.001 {
+        format!("${cost:.6}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextStatus {
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    pub percent: u8,
+    pub remaining_tokens: u64,
+}
+
+/// Maps a model name (case-insensitive substring) to an approximate context window.
+pub fn context_window_for(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("claude") {
+        200_000
+    } else if m.contains("gemini") {
+        1_000_000
+    } else if m.contains("codestral") || m.contains("qwen") {
+        32_768
+    } else if m.contains("llama") {
+        8_192
+    } else if m.contains("deepseek") {
+        64_000
+    } else if m.contains("gpt-3.5") {
+        16_384
+    } else {
+        128_000
+    }
+}
+
+/// Computes context usage; percent is rounded and clamped to 0..=100.
+pub fn context_status(model: &str, used_tokens: u64) -> ContextStatus {
+    let window_tokens = context_window_for(model);
+    let percent = if window_tokens == 0 {
+        0
+    } else {
+        let rounded =
+            (used_tokens as u128 * 100 + (window_tokens as u128) / 2) / window_tokens as u128;
+        rounded.min(100) as u8
+    };
+    ContextStatus {
+        used_tokens,
+        window_tokens,
+        percent,
+        remaining_tokens: window_tokens.saturating_sub(used_tokens),
+    }
+}
+
+/// Rough token estimate for text: ~4 ASCII chars per token and ~1.5 non-ASCII
+/// (e.g. CJK) chars per token. This is only an approximation, not a tokenizer.
+pub fn estimate_tokens_text(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let weight: f64 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 1.0 } else { 2.7 })
+        .sum();
+    (weight / 4.0).ceil() as u64
+}
+
+fn format_token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let s = format!("{:.1}", tokens as f64 / 1_000_000.0);
+        format!("{}M", s.trim_end_matches(".0"))
+    } else if tokens >= 1_000 {
+        let s = format!("{:.1}", tokens as f64 / 1_000.0);
+        format!("{}k", s.trim_end_matches(".0"))
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Formats a one-line context usage hint, e.g.
+/// `Context: 12.3k / 128k tokens (10%)`.
+pub fn format_context_hint(status: &ContextStatus, locale_zh: bool) -> String {
+    let used = format_token_count(status.used_tokens);
+    let window = format_token_count(status.window_tokens);
+    if locale_zh {
+        format!("上下文：{used} / {window} tokens（{}%）", status.percent)
+    } else {
+        format!("Context: {used} / {window} tokens ({}%)", status.percent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("winc_complete_cost_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn builtin_price_matches_specific_first_case_insensitive() {
+        let sonnet4 = builtin_price("claude-sonnet-4-20250514").unwrap();
+        assert_eq!(sonnet4.input_per_million, 3.0);
+        assert_eq!(sonnet4.output_per_million, 15.0);
+        assert_eq!(sonnet4.cache_read_per_million, 0.3);
+
+        let haiku = builtin_price("CLAUDE-3-5-HAIKU").unwrap();
+        assert_eq!(haiku.input_per_million, 0.8);
+
+        let mini = builtin_price("gpt-4o-mini").unwrap();
+        assert_eq!(mini.input_per_million, 0.15);
+        let gpt4o = builtin_price("gpt-4o").unwrap();
+        assert_eq!(gpt4o.input_per_million, 2.5);
+
+        let ds = builtin_price("deepseek-chat").unwrap();
+        assert_eq!(ds.output_per_million, 1.1);
+        assert_eq!(
+            builtin_price("codestral-latest").unwrap().input_per_million,
+            0.2
+        );
+
+        assert!(builtin_price("unknown-model").is_none());
+        assert!(builtin_price("").is_none());
+    }
+
+    #[test]
+    fn pricing_overrides_load_and_match() {
+        let root = temp_root("overrides");
+        fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        fs::write(
+            root.join(".winc-complete/pricing.json"),
+            r#"{
+                "models": {
+                    "My-Model": {"input": 1.0, "output": 2.0, "cache_read": 0.1, "cache_write": 1.25},
+                    "partial-model": {"input": 4.0},
+                    "gpt-4o": {"input": 9.0, "output": 18.0}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let overrides = load_pricing_overrides(&root);
+        assert_eq!(overrides.len(), 3);
+
+        let my = overrides.get("My-Model").unwrap();
+        assert_eq!(my.input_per_million, 1.0);
+        assert_eq!(my.output_per_million, 2.0);
+        assert_eq!(my.cache_read_per_million, 0.1);
+        assert_eq!(my.cache_write_per_million, 1.25);
+
+        // Missing cache prices derive from input.
+        let partial = overrides.get("partial-model").unwrap();
+        assert_eq!(partial.output_per_million, 0.0);
+        assert!((partial.cache_read_per_million - 0.4).abs() < 1e-9);
+        assert!((partial.cache_write_per_million - 5.0).abs() < 1e-9);
+
+        // Exact override wins over builtin, case-insensitive.
+        let exact = price_for("my-model", &overrides).unwrap();
+        assert_eq!(exact.input_per_million, 1.0);
+        assert_eq!(price_for("MY-MODEL", &overrides).unwrap(), exact);
+
+        // Substring override wins over builtin for a longer model id.
+        let gpt = price_for("openai/gpt-4o-2024-11-20", &overrides).unwrap();
+        assert_eq!(gpt.input_per_million, 9.0);
+
+        // Builtin fallback when no override matches.
+        let builtin = price_for("claude-3-5-sonnet-20241022", &overrides).unwrap();
+        assert_eq!(builtin.input_per_million, 3.0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pricing_overrides_direct_format_and_failures() {
+        let root = temp_root("direct");
+        fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        fs::write(
+            root.join(".winc-complete/pricing.json"),
+            r#"{"direct-model": {"input": 2.0, "output": 3.0}}"#,
+        )
+        .unwrap();
+        let overrides = load_pricing_overrides(&root);
+        assert_eq!(
+            overrides.get("direct-model").unwrap().output_per_million,
+            3.0
+        );
+
+        // Malformed JSON yields an empty map.
+        fs::write(root.join(".winc-complete/pricing.json"), "{ not json").unwrap();
+        assert!(load_pricing_overrides(&root).is_empty());
+
+        // Missing file yields an empty map.
+        let missing = temp_root("missing");
+        assert!(load_pricing_overrides(&missing).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn cost_does_not_double_bill_cache() {
+        let p = price(3.0, 15.0, 0.3, 3.75);
+        let usage = TokenUsage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 500_000,
+            cache_hit_tokens: 200_000,
+            cache_miss_tokens: 800_000,
+        };
+        // 0.2M cache read * 0.3 + 0.8M input * 3 + 0.5M output * 15
+        let expected = 0.06 + 2.4 + 7.5;
+        assert!((estimate_cost_usd(&p, &usage) - expected).abs() < 1e-9);
+
+        // With prompt_tokens == 0, cache buckets are billed directly.
+        let cache_only = TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_hit_tokens: 100_000,
+            cache_miss_tokens: 200_000,
+        };
+        let expected = 0.1 * 0.3 + 0.2 * 3.0;
+        assert!((estimate_cost_usd(&p, &cache_only) - expected).abs() < 1e-9);
+
+        let empty = TokenUsage::default();
+        assert_eq!(estimate_cost_usd(&p, &empty), 0.0);
+    }
+
+    #[test]
+    fn format_cost_thresholds() {
+        assert_eq!(format_cost_usd(0.0), "< $0.0001");
+        assert_eq!(format_cost_usd(0.00005), "< $0.0001");
+        assert_eq!(format_cost_usd(0.000123), "$0.000123");
+        assert_eq!(format_cost_usd(0.0012), "$0.0012");
+        assert_eq!(format_cost_usd(1.23456), "$1.2346");
+        assert_eq!(format_cost_usd(-1.0), "< $0.0001");
+    }
+
+    #[test]
+    fn context_windows_and_clamp() {
+        assert_eq!(context_window_for("claude-sonnet-4"), 200_000);
+        assert_eq!(context_window_for("gpt-4o-mini"), 128_000);
+        assert_eq!(context_window_for("gpt-4.1"), 128_000);
+        assert_eq!(context_window_for("o3-mini"), 128_000);
+        assert_eq!(context_window_for("gpt-3.5-turbo"), 16_384);
+        assert_eq!(context_window_for("deepseek-chat"), 64_000);
+        assert_eq!(context_window_for("qwen2.5-coder:7b"), 32_768);
+        assert_eq!(context_window_for("llama-3.1-8b"), 8_192);
+        assert_eq!(context_window_for("codestral-latest"), 32_768);
+        assert_eq!(context_window_for("gemini-2.5-pro"), 1_000_000);
+        assert_eq!(context_window_for("mystery-model"), 128_000);
+
+        let ok = context_status("gpt-4o", 12_300);
+        assert_eq!(ok.window_tokens, 128_000);
+        assert_eq!(ok.percent, 10);
+        assert_eq!(ok.remaining_tokens, 115_700);
+
+        let full = context_status("claude-sonnet-4", 250_000);
+        assert_eq!(full.percent, 100);
+        assert_eq!(full.remaining_tokens, 0);
+
+        let zero = context_status("claude-sonnet-4", 0);
+        assert_eq!(zero.percent, 0);
+        assert_eq!(zero.remaining_tokens, 200_000);
+    }
+
+    #[test]
+    fn token_estimate_ascii_and_cjk() {
+        assert_eq!(estimate_tokens_text(""), 0);
+        assert_eq!(estimate_tokens_text("hello world"), 3); // 11 chars / 4 -> ceil 3
+        assert_eq!(estimate_tokens_text(&"a".repeat(1000)), 250);
+        assert_eq!(estimate_tokens_text("你好世界"), 3); // 4 * 2.7 / 4 = 2.7 -> ceil 3
+        let mixed = "hello 你好";
+        assert_eq!(estimate_tokens_text(mixed), 3); // (6 + 2 * 2.7) / 4 = 2.85 -> ceil 3
+    }
+
+    #[test]
+    fn context_hint_locales() {
+        let status = ContextStatus {
+            used_tokens: 12_300,
+            window_tokens: 128_000,
+            percent: 10,
+            remaining_tokens: 115_700,
+        };
+        assert_eq!(
+            format_context_hint(&status, false),
+            "Context: 12.3k / 128k tokens (10%)"
+        );
+        assert_eq!(
+            format_context_hint(&status, true),
+            "上下文：12.3k / 128k tokens（10%）"
+        );
+    }
+}

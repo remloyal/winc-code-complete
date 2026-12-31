@@ -111,6 +111,7 @@ pub fn resolve_fim_endpoint(provider: Provider, base_url: &str) -> String {
                 format!("{trimmed}/completions")
             }
         }
+        Provider::Anthropic => crate::chat::anthropic::resolve_messages_endpoint(trimmed),
     }
 }
 
@@ -151,6 +152,11 @@ impl FimClient {
     {
         let started = Instant::now();
         let endpoint = resolve_fim_endpoint(req.provider, &req.base_url);
+        if req.provider == Provider::Anthropic {
+            return self
+                .complete_anthropic_streaming(req, started, &mut on_partial)
+                .await;
+        }
         if req.provider == Provider::Custom && endpoint.ends_with("/chat/completions") {
             return self
                 .complete_chat_streaming(req, started, &mut on_partial)
@@ -321,6 +327,67 @@ impl FimClient {
             }
             other => other,
         }
+    }
+
+    /// Inline completion through Anthropic Messages: asks the chat model to continue the code
+    /// at the cursor and returns the inserted text (streaming partial once a newline arrives).
+    async fn complete_anthropic_streaming<F>(
+        &self,
+        req: &FimRequest,
+        started: Instant,
+        on_partial: &mut F,
+    ) -> Result<FimResponse, FimError>
+    where
+        F: FnMut(&str),
+    {
+        let system = "You are a code completion engine embedded in an editor. Complete the code at the cursor position. Return ONLY the code that should be inserted at the cursor: no markdown fences, no explanations, and do not repeat code that is already present. Match the surrounding indentation style.";
+        let mut user = String::new();
+        if !req.context.trim().is_empty() {
+            user.push_str("Relevant context from other files:\n");
+            user.push_str(req.context.trim());
+            user.push_str("\n\n");
+        }
+        let file = if req.file_path.trim().is_empty() {
+            "current file"
+        } else {
+            req.file_path.trim()
+        };
+        user.push_str(&format!(
+            "File: {file}\n\nCode before cursor:\n{}\n\nCode after cursor:\n{}\n\nWrite only the code to insert at the cursor (between prefix and suffix).",
+            req.prefix, req.suffix
+        ));
+        let messages = vec![
+            crate::chat::session::ChatMessage::new("system", system),
+            crate::chat::session::ChatMessage::new("user", user),
+        ];
+        let mut accumulated = String::new();
+        let mut emitted_partial = false;
+        let mut ttft_ms: Option<u64> = None;
+        let turn = crate::chat::anthropic::stream_messages(
+            &self.http,
+            &req.base_url,
+            &req.model,
+            &req.api_key,
+            &messages,
+            None,
+            &mut |delta: &str| {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                accumulated.push_str(delta);
+                if !emitted_partial && accumulated.contains('\n') {
+                    emitted_partial = true;
+                    on_partial(&accumulated);
+                }
+            },
+        )
+        .await?;
+        Ok(FimResponse {
+            text: accumulated,
+            usage: turn.usage,
+            ttft_ms,
+            total_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     async fn post_and_parse<F>(

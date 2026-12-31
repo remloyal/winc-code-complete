@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 use crate::autocomplete::generate::{FimError, TokenUsage};
 use crate::chat::session::{ChatMessage, ToolCall};
 use crate::config::{
-    load_role, Provider, ALLOWED_SECRET_KEYS, CODESTRAL_DEFAULT_BASE, OLLAMA_DEFAULT_BASE,
+    load_role, Provider, ALLOWED_SECRET_KEYS, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_DEFAULT_MODEL,
+    CODESTRAL_DEFAULT_BASE, OLLAMA_DEFAULT_BASE,
 };
 
 /// Result of one chat completion turn: assistant prose and/or requested tool calls.
@@ -113,6 +114,7 @@ fn default_chat_model(provider: Provider, settings_model: &str) -> &str {
                 ""
             }
         }
+        Provider::Anthropic => ANTHROPIC_DEFAULT_MODEL,
     }
 }
 
@@ -128,6 +130,13 @@ fn default_chat_base(provider: Provider, settings_base: &str) -> String {
             }
         }
         Provider::Custom => settings_base.to_owned(),
+        Provider::Anthropic => {
+            if settings_base.is_empty() {
+                ANTHROPIC_DEFAULT_BASE.to_owned()
+            } else {
+                settings_base.to_owned()
+            }
+        }
     }
 }
 
@@ -155,6 +164,7 @@ pub fn resolve_chat_endpoint(provider: Provider, base_url: &str) -> String {
                 format!("{t}/chat/completions")
             }
         }
+        Provider::Anthropic => crate::chat::anthropic::resolve_messages_endpoint(t),
     }
 }
 
@@ -191,6 +201,72 @@ impl ChatClient {
             return Err("invalid base URL (include http:// or https://)".to_owned());
         }
         let endpoint = resolve_chat_endpoint(cfg.provider, base);
+        if cfg.provider == Provider::Anthropic {
+            let body = json!({
+                "model": cfg.model,
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "ping" }]
+            });
+            let started = std::time::Instant::now();
+            let response = self
+                .http
+                .post(&endpoint)
+                .timeout(Duration::from_secs(25))
+                .header("x-api-key", api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        "request timed out after 25s".to_owned()
+                    } else if e.is_connect() {
+                        format!("connection failed: {e}")
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            let elapsed = started.elapsed().as_millis();
+            let status = response.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                let text = response.text().await.unwrap_or_default();
+                let msg = extract_error_message(&text);
+                let msg = if msg.trim().is_empty() {
+                    status
+                        .canonical_reason()
+                        .unwrap_or("request failed")
+                        .to_owned()
+                } else {
+                    msg
+                };
+                return Err(match code {
+                    401 | 403 => format!("HTTP {code}: {msg} (check API key)"),
+                    404 => format!("HTTP 404: {msg} (check base URL and model)"),
+                    429 => format!("HTTP 429: {msg} (rate limit or quota)"),
+                    _ => format!("HTTP {code}: {msg}"),
+                });
+            }
+            let text = response.text().await.map_err(|e| e.to_string())?;
+            let value: Value = serde_json::from_str(&text).map_err(|_| {
+                let snippet: String = text.chars().take(120).collect();
+                format!(
+                    "HTTP {} but response is not JSON: {snippet}",
+                    status.as_u16()
+                )
+            })?;
+            if value.get("type").and_then(Value::as_str) == Some("error") {
+                return Err(format!("provider error: {}", extract_error_message(&text)));
+            }
+            let model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(cfg.model.as_str());
+            return Ok(format!(
+                "HTTP {} · model {model} · {elapsed} ms",
+                status.as_u16()
+            ));
+        }
         let is_ollama_native = endpoint.ends_with("/api/chat");
         let body = if is_ollama_native {
             json!({
@@ -352,6 +428,21 @@ impl ChatClient {
         let endpoint = resolve_chat_endpoint(cfg.provider, &cfg.base_url);
         if cfg.provider == Provider::Custom && !cfg.base_url.contains("://") {
             return Err(FimError::Network("invalid chat base URL".to_owned()));
+        }
+        if cfg.provider == Provider::Anthropic {
+            let mut turn = crate::chat::anthropic::stream_messages(
+                &self.http,
+                &cfg.base_url,
+                model,
+                api_key,
+                messages,
+                tools,
+                on_delta,
+            )
+            .await?;
+            let usage = turn.usage.clone();
+            turn.usage = usage.clone();
+            return Ok((turn, usage));
         }
         let is_ollama_native = endpoint.ends_with("/api/chat");
         let wire_messages: Vec<Value> = messages.iter().map(ChatMessage::to_wire).collect();
@@ -785,6 +876,26 @@ mod tests {
             resolve_chat_endpoint(Provider::Custom, "http://localhost:8000/v1/"),
             "http://localhost:8000/v1/chat/completions"
         );
+        assert_eq!(
+            resolve_chat_endpoint(Provider::Anthropic, "https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_chat_endpoint(Provider::Anthropic, "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            resolve_chat_endpoint(Provider::Anthropic, "http://localhost:9000/v1/messages"),
+            "http://localhost:9000/v1/messages"
+        );
+        let cfg = PluginConfig::from_settings(&json!({
+            "provider": "anthropic",
+            "chatModel": "claude-sonnet-4-5"
+        }));
+        let chat = ChatModelConfig::resolve(&cfg);
+        assert_eq!(chat.provider, Provider::Anthropic);
+        assert_eq!(chat.api_key_secret.as_deref(), Some("anthropicApiKey"));
+        assert_eq!(chat.model, "claude-sonnet-4-5");
     }
 
     #[test]

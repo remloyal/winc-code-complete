@@ -217,6 +217,36 @@ pub fn tool_schemas() -> Value {
                     "required": ["items"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delete_file",
+                "description": "Delete a single file inside the workspace. This cannot be undone through the review card. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path relative to the workspace root." }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "move_file",
+                "description": "Move or rename a file inside the workspace. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Existing file path relative to the workspace root." },
+                        "to": { "type": "string", "description": "New path relative to the workspace root." },
+                        "overwrite": { "type": "boolean", "description": "Allow replacing an existing destination file (default false)." }
+                    },
+                    "required": ["path", "to"]
+                }
+            }
         }
     ])
 }
@@ -224,7 +254,13 @@ pub fn tool_schemas() -> Value {
 pub fn needs_approval(name: &str) -> bool {
     matches!(
         name,
-        "edit_file" | "create_file" | "run_command" | "apply_patch" | "fetch_url"
+        "edit_file"
+            | "create_file"
+            | "run_command"
+            | "apply_patch"
+            | "fetch_url"
+            | "delete_file"
+            | "move_file"
     )
 }
 
@@ -244,6 +280,8 @@ pub fn is_known_tool(name: &str) -> bool {
             | "find_references"
             | "fetch_url"
             | "update_todo"
+            | "delete_file"
+            | "move_file"
     )
 }
 
@@ -259,6 +297,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use paths relative to the workspace root.\n\
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
          - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
+         - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
          - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\
@@ -299,6 +338,12 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
                 .unwrap_or(0);
             format!("todo {count} items")
         }
+        "delete_file" => format!("delete {}", clip_preview(&str_arg(args, "path"), 120)),
+        "move_file" => format!(
+            "move {} -> {}",
+            clip_preview(&str_arg(args, "path"), 120),
+            clip_preview(&str_arg(args, "to"), 120)
+        ),
         other => other.to_owned(),
     }
 }
@@ -336,6 +381,24 @@ pub fn approval_details(name: &str, args: &Value) -> String {
         "fetch_url" => format!(
             "GET {}\nThe fetched page content will be returned to the model.",
             str_arg(args, "url")
+        ),
+        "delete_file" => format!(
+            "Delete {}\nThis removes the file from disk and cannot be undone from the review card.",
+            str_arg(args, "path")
+        ),
+        "move_file" => format!(
+            "Move {} -> {}\n{}",
+            str_arg(args, "path"),
+            str_arg(args, "to"),
+            if args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "Existing destination file may be overwritten."
+            } else {
+                "Destination must not exist."
+            }
         ),
         _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
     }
@@ -1109,14 +1172,26 @@ mod tests {
         assert!(names.contains(&"run_command"));
         assert!(names.contains(&"fetch_url"));
         assert!(names.contains(&"update_todo"));
+        assert!(names.contains(&"delete_file"));
+        assert!(names.contains(&"move_file"));
         assert!(!needs_approval("read_file"));
         assert!(needs_approval("edit_file"));
         assert!(needs_approval("create_file"));
         assert!(needs_approval("run_command"));
         assert!(needs_approval("fetch_url"));
+        assert!(needs_approval("delete_file"));
+        assert!(needs_approval("move_file"));
         assert!(!needs_approval("update_todo"));
         assert!(is_known_tool("fetch_url"));
         assert!(is_known_tool("update_todo"));
+        assert!(is_known_tool("delete_file"));
+        assert!(is_known_tool("move_file"));
+        assert_eq!(
+            summarize_args("move_file", &json!({ "path": "a.rs", "to": "b.rs" })),
+            "move a.rs -> b.rs"
+        );
+        assert!(approval_details("delete_file", &json!({ "path": "a.rs" }))
+            .contains("cannot be undone"));
         assert_eq!(
             summarize_args("fetch_url", &json!({ "url": "https://example.com/docs" })),
             "fetch https://example.com/docs"

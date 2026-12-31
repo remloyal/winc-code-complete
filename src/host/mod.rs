@@ -135,6 +135,10 @@ enum PendingRpcRequest {
     ChatRename {
         id: u64,
     },
+    /// `winc/chooseFile` reply for attach-image / import-history pickers.
+    ChatChooseFile {
+        purpose: ChatChooseFilePurpose,
+    },
     /// Export: `winc/writeFile` reply, followed by `winc/keepChanges`.
     ChatExportWrite {
         abs_path: String,
@@ -164,6 +168,7 @@ enum PendingRpcRequest {
         abs: String,
         prev_after: String,
         hunk_index: usize,
+        prev_active: bool,
     },
     AgentRevertFile {
         abs: String,
@@ -192,6 +197,13 @@ enum PendingRpcRequest {
 pub(super) enum AgentLspKind {
     Diagnostics,
     References,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum ChatChooseFilePurpose {
+    Image,
+    ImportHistory,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1170,6 +1182,7 @@ impl Engine {
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
+                | PendingRpcRequest::ChatChooseFile { .. }
                 | PendingRpcRequest::ChatExportWrite { .. }
                 | PendingRpcRequest::ChatExportKeep { .. }
                 | PendingRpcRequest::ChatResolveSymbols
@@ -1245,6 +1258,7 @@ impl Engine {
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
+            | PendingRpcRequest::ChatChooseFile { .. }
             | PendingRpcRequest::ChatExportWrite { .. }
             | PendingRpcRequest::ChatExportKeep { .. }
             | PendingRpcRequest::ChatResolveSymbols

@@ -1,10 +1,13 @@
 //! Continue-style Chat panel and built-in Agent: model streaming, context attach,
 //! slash commands, tool calling with approvals, code apply and session history.
 
+pub mod anthropic;
 pub mod commands;
+pub mod cost;
 pub mod export;
 pub mod fetch;
 pub mod hunks;
+pub mod image;
 pub mod llm;
 pub mod mentions;
 pub mod page;
@@ -129,6 +132,8 @@ pub struct ChatRuntime {
     pub dirty_stream: bool,
     pub flush_at: Option<Instant>,
     pub stream_seq: u64,
+    /// Model name used for the in-flight chat/agent stream (for per-message cost).
+    pub stream_model: Option<String>,
     pub next_seq: u64,
     pub history_mode: bool,
     pub settings_mode: bool,
@@ -176,6 +181,7 @@ impl Default for ChatRuntime {
             dirty_stream: false,
             flush_at: None,
             stream_seq: 0,
+            stream_model: None,
             next_seq: 1,
             history_mode: false,
             settings_mode: false,

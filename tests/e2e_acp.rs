@@ -323,3 +323,148 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
     assert!(status.success(), "plugin exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_acp_terminal_flow() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_terminal_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && msg.to_string().contains("ACP · ")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "ACP_TERMINAL"
+        }
+    }))
+    .await;
+
+    let done = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Terminal exit: 0")
+                && msg.to_string().contains("output: hello")
+                && msg.to_string().contains("released: true")
+                && msg.to_string().contains("Done.")
+        })
+        .await;
+    let done_text = done.to_string();
+    assert!(
+        done_text.contains("[terminal term-"),
+        "terminal tool content missing: {done_text}"
+    );
+
+    let log = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        log.contains("prompt: ACP_TERMINAL"),
+        "prompt missing: {log}"
+    );
+    assert!(log.contains("terminal create:"), "{log}");
+    assert!(
+        log.contains("terminal wait:") && log.contains("\"exitCode\":0"),
+        "wait_for_exit response missing: {log}"
+    );
+    assert!(
+        log.contains("terminal output:")
+            && log.contains("hello")
+            && log.contains("\"truncated\":false"),
+        "terminal output missing: {log}"
+    );
+    assert!(
+        log.contains("terminal release:") && log.contains("\"result\":{}"),
+        "terminal release missing: {log}"
+    );
+    for line in log.lines().filter(|line| line.starts_with("terminal ")) {
+        assert!(
+            !line.contains("\"error\""),
+            "terminal request failed: {line}"
+        );
+    }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}

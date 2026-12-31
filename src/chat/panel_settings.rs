@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentBackend, ApprovalPolicy, PluginConfig, Provider};
 
-pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom"];
+pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
 pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
 pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
 pub const ACP_AGENT_VALUES: &[&str] = &["claude", "codex", "gemini", "cline", "qwen", "custom"];

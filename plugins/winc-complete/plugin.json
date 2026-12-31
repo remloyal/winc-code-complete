@@ -6,7 +6,7 @@
   "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.0.13",
+  "version": "0.0.14",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -41,12 +41,13 @@
         "description": "%setting.provider.description%",
         "type": "choice",
         "default": "deepseek",
-        "options": ["deepseek", "codestral", "ollama", "custom"],
+        "options": ["deepseek", "codestral", "ollama", "custom", "anthropic"],
         "optionLabels": [
           "%setting.provider.option.deepseek%",
           "%setting.provider.option.codestral%",
           "%setting.provider.option.ollama%",
-          "%setting.provider.option.custom%"
+          "%setting.provider.option.custom%",
+          "%setting.provider.option.anthropic%"
         ]
       },
       {
@@ -86,6 +87,18 @@
         }
       },
       {
+        "key": "anthropicApiKey",
+        "title": "%setting.apiKey.title%",
+        "description": "%setting.anthropicApiKey.description%",
+        "type": "secret",
+        "placeholder": "%setting.apiKey.placeholder%",
+        "when": {
+          "settings": {
+            "provider": ["anthropic"]
+          }
+        }
+      },
+      {
         "key": "baseUrl",
         "title": "%setting.baseUrl.title%",
         "description": "%setting.baseUrl.description%",
@@ -94,7 +107,7 @@
         "placeholder": "http://localhost:11434",
         "when": {
           "settings": {
-            "provider": ["ollama", "custom"]
+            "provider": ["ollama", "custom", "anthropic"]
           }
         }
       },

@@ -1,6 +1,7 @@
 //! Model Context Protocol (MCP) client for the built-in Agent: loads workspace server
-//! configs (stdio commands and Streamable HTTP URLs), performs the initialize/tools/list
-//! handshake and exposes/calls MCP tools.
+//! configs (stdio commands, Streamable HTTP URLs and legacy HTTP+SSE URLs), performs the
+//! initialize/tools/list handshake and exposes/calls MCP tools (including synthetic resource
+//! and prompt tools when the server advertises those capabilities).
 
 use std::collections::HashMap;
 use std::fs;
@@ -23,20 +24,41 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_TAIL: usize = 8 * 1024;
 
+/// Transport used to reach an MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpTransport {
+    /// Spawn a local server process and speak JSON-RPC over stdio.
+    #[default]
+    Stdio,
+    /// Streamable HTTP (POST JSON-RPC to the configured URL).
+    Http,
+    /// Legacy HTTP+SSE (GET an SSE stream, POST requests to the advertised endpoint).
+    Sse,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Streamable HTTP endpoint; when set, `command`/`args`/`env` are unused.
+    /// HTTP/SSE endpoint; when set, `command`/`args`/`env` are unused.
     pub url: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Selected transport; parsed from `type`/`transport` in config JSON (`"sse"` selects
+    /// legacy HTTP+SSE, `"http"` or a bare `url` selects Streamable HTTP).
+    pub transport: McpTransport,
 }
 
 impl McpServerConfig {
+    /// True when a URL transport (Streamable HTTP or legacy SSE) is configured.
     pub fn is_http(&self) -> bool {
         self.url.is_some()
+    }
+
+    /// True when the legacy HTTP+SSE transport is configured.
+    pub fn is_sse(&self) -> bool {
+        self.transport == McpTransport::Sse && self.url.is_some()
     }
 
     pub fn endpoint_label(&self) -> &str {
@@ -58,6 +80,50 @@ type Pending = Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>;
 pub type McpConnections = Vec<(String, Arc<McpConnection>)>;
 type RawTool = (String, String, Value);
 
+/// Per-connection flags set by server notifications for hot refresh polling.
+#[derive(Clone, Default)]
+struct ChangeFlags {
+    tools: Arc<AtomicBool>,
+    resources: Arc<AtomicBool>,
+}
+
+impl ChangeFlags {
+    fn note(&self, method: &str) {
+        match method {
+            "notifications/tools/list_changed" => self.tools.store(true, Ordering::Release),
+            "notifications/resources/list_changed" => {
+                self.resources.store(true, Ordering::Release);
+                // Resource changes affect the exposed synthetic tools too.
+                self.tools.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    fn take_tools(&self) -> bool {
+        self.tools.swap(false, Ordering::AcqRel)
+    }
+
+    #[allow(dead_code)]
+    fn take_resources(&self) -> bool {
+        self.resources.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Builds the JSON-RPC response to a server-initiated request.
+fn server_request_reply(method: &str, id: &Value) -> Value {
+    match method {
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "roots/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "roots": [] } }),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not supported: {method}") }
+        }),
+    }
+}
+
 pub struct StdioConnection {
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -65,6 +131,8 @@ pub struct StdioConnection {
     pending: Pending,
     stopped: AtomicBool,
     errors: Mutex<String>,
+    changes: ChangeFlags,
+    capabilities: Mutex<Value>,
 }
 
 impl std::fmt::Debug for StdioConnection {
@@ -103,6 +171,8 @@ impl StdioConnection {
             pending: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
             errors: Mutex::new(String::new()),
+            changes: ChangeFlags::default(),
+            capabilities: Mutex::new(Value::Null),
         });
         let reader_conn = conn.clone();
         thread::spawn(move || {
@@ -149,17 +219,9 @@ impl StdioConnection {
         let method = value.get("method").and_then(Value::as_str);
         if let Some(method) = method {
             if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
-                // Server-to-client request: only ping is supported.
-                let reply = if method == "ping" {
-                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32601, "message": format!("method not supported: {method}")}
-                    })
-                };
-                let _ = self.write(&reply);
+                let _ = self.write(&server_request_reply(method, id));
+            } else {
+                self.changes.note(method);
             }
             return;
         }
@@ -270,11 +332,12 @@ impl StdioConnection {
     }
 }
 
-/// A live MCP server connection: either a spawned stdio process or a Streamable HTTP
-/// endpoint handled by a dedicated worker thread.
+/// A live MCP server connection: either a spawned stdio process, a Streamable HTTP
+/// endpoint, or a legacy HTTP+SSE endpoint, the latter two handled by dedicated worker threads.
 pub enum McpConnection {
     Stdio(Arc<StdioConnection>),
     Http(Arc<HttpConnection>),
+    Sse(Arc<SseConnection>),
 }
 
 impl std::fmt::Debug for McpConnection {
@@ -282,6 +345,7 @@ impl std::fmt::Debug for McpConnection {
         match self {
             Self::Stdio(conn) => conn.fmt(f),
             Self::Http(conn) => conn.fmt(f),
+            Self::Sse(conn) => conn.fmt(f),
         }
     }
 }
@@ -295,10 +359,15 @@ impl McpConnection {
         HttpConnection::connect(url, headers).map(|conn| Arc::new(Self::Http(conn)))
     }
 
+    fn connect_sse(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+        SseConnection::connect(url, headers).map(|conn| Arc::new(Self::Sse(conn)))
+    }
+
     pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         match self {
             Self::Stdio(conn) => conn.notify(method, params),
             Self::Http(conn) => conn.notify(method, params),
+            Self::Sse(conn) => conn.notify(method, params),
         }
     }
 
@@ -306,10 +375,17 @@ impl McpConnection {
         match self {
             Self::Stdio(conn) => conn.request(method, params, timeout),
             Self::Http(conn) => conn.request(method, params, timeout),
+            Self::Sse(conn) => conn.request(method, params, timeout),
         }
     }
 
+    /// Calls a server tool. Names starting with `@` select synthetic resource/prompt tools
+    /// (for example `@list_resources` -> `resources/list`, `@read_resource` -> `resources/read`,
+    /// `@list_prompts` -> `prompts/list`, `@get_prompt` -> `prompts/get`).
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        if let Some(synthetic) = name.strip_prefix('@') {
+            return self.call_synthetic_tool(synthetic, arguments);
+        }
         self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
@@ -317,10 +393,52 @@ impl McpConnection {
         )
     }
 
+    fn call_synthetic_tool(&self, kind: &str, arguments: Value) -> Result<Value, String> {
+        match kind {
+            "list_resources" => {
+                let result =
+                    self.request("resources/list", cursor_params(&arguments), CALL_TIMEOUT)?;
+                Ok(text_tool_result(pretty_json(&result)))
+            }
+            "read_resource" => {
+                let uri = arguments
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .or_else(|| arguments.as_str())
+                    .map(str::trim)
+                    .filter(|uri| !uri.is_empty())
+                    .ok_or_else(|| "`uri` argument is required".to_owned())?;
+                let result = self.request("resources/read", json!({ "uri": uri }), CALL_TIMEOUT)?;
+                Ok(text_tool_result(format_resource_read(&result)))
+            }
+            "list_prompts" => {
+                let result =
+                    self.request("prompts/list", cursor_params(&arguments), CALL_TIMEOUT)?;
+                Ok(text_tool_result(pretty_json(&result)))
+            }
+            "get_prompt" => {
+                let name = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| "`name` argument is required".to_owned())?;
+                let mut params = json!({ "name": name });
+                if let Some(values) = arguments.get("arguments").filter(|value| !value.is_null()) {
+                    params["arguments"] = values.clone();
+                }
+                let result = self.request("prompts/get", params, CALL_TIMEOUT)?;
+                Ok(text_tool_result(format_prompt_result(&result)))
+            }
+            other => Err(format!("unknown MCP synthetic tool `@{other}`")),
+        }
+    }
+
     pub fn stop(&self) {
         match self {
             Self::Stdio(conn) => conn.stop(),
             Self::Http(conn) => conn.stop(),
+            Self::Sse(conn) => conn.stop(),
         }
     }
 
@@ -328,7 +446,83 @@ impl McpConnection {
         match self {
             Self::Stdio(conn) => conn.error_output(),
             Self::Http(conn) => conn.error_output(),
+            Self::Sse(conn) => conn.error_output(),
         }
+    }
+
+    /// Returns true (and resets the flag) when the server sent
+    /// `notifications/tools/list_changed` since the last check.
+    #[allow(dead_code)]
+    pub fn take_tools_changed(&self) -> bool {
+        match self {
+            Self::Stdio(conn) => conn.changes.take_tools(),
+            Self::Http(conn) => conn.changes.take_tools(),
+            Self::Sse(conn) => conn.changes.take_tools(),
+        }
+    }
+
+    /// Returns true (and resets the flag) when the server sent
+    /// `notifications/resources/list_changed` since the last check.
+    #[allow(dead_code)]
+    pub fn take_resources_changed(&self) -> bool {
+        match self {
+            Self::Stdio(conn) => conn.changes.take_resources(),
+            Self::Http(conn) => conn.changes.take_resources(),
+            Self::Sse(conn) => conn.changes.take_resources(),
+        }
+    }
+
+    /// Requests all pages of `tools/list` and clears the pending `list_changed` flag on
+    /// success. Use [`refresh_server_tools`] to obtain a rebuilt [`McpTool`] list.
+    #[allow(dead_code)]
+    pub fn refresh_tools(&self) -> Result<(), String> {
+        let _ = self.take_tools_changed();
+        match fetch_server_tools(self, HANDSHAKE_TIMEOUT) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.mark_tools_changed();
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn mark_tools_changed(&self) {
+        match self {
+            Self::Stdio(conn) => conn.changes.tools.store(true, Ordering::Release),
+            Self::Http(conn) => conn.changes.tools.store(true, Ordering::Release),
+            Self::Sse(conn) => conn.changes.tools.store(true, Ordering::Release),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn capabilities(&self) -> Value {
+        match self {
+            Self::Stdio(conn) => conn
+                .capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            Self::Http(conn) => conn
+                .capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            Self::Sse(conn) => conn
+                .capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn set_capabilities(&self, capabilities: Value) {
+        let mut guard = match self {
+            Self::Stdio(conn) => conn.capabilities.lock().unwrap_or_else(|e| e.into_inner()),
+            Self::Http(conn) => conn.capabilities.lock().unwrap_or_else(|e| e.into_inner()),
+            Self::Sse(conn) => conn.capabilities.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        *guard = capabilities;
     }
 }
 
@@ -356,10 +550,13 @@ enum HttpCommand {
 }
 
 pub struct HttpConnection {
-    tx: Mutex<Option<mpsc::Sender<HttpCommand>>>,
+    tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<HttpCommand>>>,
     next: AtomicU64,
     stopped: AtomicBool,
     errors: Arc<Mutex<String>>,
+    #[allow(dead_code)]
+    changes: ChangeFlags,
+    capabilities: Mutex<Value>,
 }
 
 impl std::fmt::Debug for HttpConnection {
@@ -383,11 +580,13 @@ impl HttpConnection {
             }
         }
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<HttpCommand>();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HttpCommand>();
         let url = url.to_owned();
         let headers = headers.to_vec();
         let errors = Arc::new(Mutex::new(String::new()));
         let worker_errors = errors.clone();
+        let changes = ChangeFlags::default();
+        let worker_changes = changes.clone();
         thread::Builder::new()
             .name("mcp-http".to_owned())
             .spawn(move || {
@@ -401,65 +600,74 @@ impl HttpConnection {
                         return;
                     }
                 };
-                let client = match rt.block_on(async {
-                    reqwest::Client::builder()
+                rt.block_on(async move {
+                    let client = match reqwest::Client::builder()
                         .connect_timeout(Duration::from_secs(10))
                         .build()
-                }) {
-                    Ok(client) => client,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("http client: {err}")));
-                        return;
-                    }
-                };
-                let _ = ready_tx.send(Ok(()));
-                let endpoint = HttpEndpoint {
-                    client: &client,
-                    url: &url,
-                    headers: &headers,
-                };
-                let mut state = HttpState::default();
-                while let Ok(command) = cmd_rx.recv() {
-                    match command {
-                        HttpCommand::Stop => break,
-                        HttpCommand::Request {
-                            id,
-                            method,
-                            params,
-                            timeout,
-                            reply,
-                        } => {
-                            let result = rt.block_on(http_rpc(
-                                &endpoint,
-                                &mut state,
-                                Some(id),
-                                &method,
+                    {
+                        Ok(client) => client,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!("http client: {err}")));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    let endpoint = HttpEndpoint {
+                        client: &client,
+                        url: &url,
+                        headers: &headers,
+                    };
+                    let mut state = HttpState::default();
+                    while let Some(command) = cmd_rx.recv().await {
+                        match command {
+                            HttpCommand::Stop => break,
+                            HttpCommand::Request {
+                                id,
+                                method,
                                 params,
                                 timeout,
-                            ));
-                            if let Err(err) = &result {
-                                record_http_error(&worker_errors, err);
+                                reply,
+                            } => {
+                                let result = http_rpc(
+                                    &endpoint,
+                                    &mut state,
+                                    Some(id),
+                                    &method,
+                                    params,
+                                    timeout,
+                                    &worker_changes,
+                                )
+                                .await;
+                                if let Err(err) = &result {
+                                    record_http_error(&worker_errors, err);
+                                }
+                                let _ = reply.send(result);
                             }
-                            let _ = reply.send(result);
-                        }
-                        HttpCommand::Notify {
-                            method,
-                            params,
-                            timeout,
-                            reply,
-                        } => {
-                            let result = rt
-                                .block_on(http_rpc(
-                                    &endpoint, &mut state, None, &method, params, timeout,
-                                ))
+                            HttpCommand::Notify {
+                                method,
+                                params,
+                                timeout,
+                                reply,
+                            } => {
+                                let result = http_rpc(
+                                    &endpoint,
+                                    &mut state,
+                                    None,
+                                    &method,
+                                    params,
+                                    timeout,
+                                    &worker_changes,
+                                )
+                                .await
                                 .map(|_| ());
-                            if let Err(err) = &result {
-                                record_http_error(&worker_errors, err);
+                                if let Err(err) = &result {
+                                    record_http_error(&worker_errors, err);
+                                }
+                                let _ = reply.send(result);
                             }
-                            let _ = reply.send(result);
                         }
                     }
-                }
+                });
             })
             .map_err(|e| format!("spawn MCP HTTP worker: {e}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
@@ -472,6 +680,8 @@ impl HttpConnection {
             next: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             errors,
+            changes,
+            capabilities: Mutex::new(Value::Null),
         }))
     }
 
@@ -545,6 +755,679 @@ impl HttpConnection {
     }
 }
 
+enum SseCommand {
+    Request {
+        id: u64,
+        method: String,
+        params: Value,
+        timeout: Duration,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
+    Notify {
+        method: String,
+        params: Value,
+        timeout: Duration,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Stop,
+}
+
+type SsePending = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>>;
+
+/// A live legacy HTTP+SSE connection: a worker thread maintains the GET SSE stream and
+/// POSTs JSON-RPC requests to the endpoint advertised by the first `endpoint` event.
+pub struct SseConnection {
+    tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<SseCommand>>>,
+    next: AtomicU64,
+    stopped: AtomicBool,
+    errors: Arc<Mutex<String>>,
+    changes: ChangeFlags,
+    capabilities: Mutex<Value>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for SseConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SseConnection")
+            .field("stopped", &self.stopped.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl SseConnection {
+    fn connect(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|e| format!("invalid MCP URL `{url}`: {e}"))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(format!(
+                    "unsupported MCP URL scheme `{other}` (expected http or https)"
+                ))
+            }
+        }
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<SseCommand>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let url = url.to_owned();
+        let headers = headers.to_vec();
+        let errors = Arc::new(Mutex::new(String::new()));
+        let worker_errors = errors.clone();
+        let changes = ChangeFlags::default();
+        let worker_changes = changes.clone();
+        thread::Builder::new()
+            .name("mcp-sse".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("runtime: {err}")));
+                        return;
+                    }
+                };
+                let runtime_handle = rt.handle().clone();
+                rt.block_on(async move {
+                    let mut shutdown_rx = shutdown_rx;
+                    let client = match reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(10))
+                        .build()
+                    {
+                        Ok(client) => client,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!("http client: {err}")));
+                            return;
+                        }
+                    };
+                    let base_url = match reqwest::Url::parse(&url) {
+                        Ok(url) => url,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!("invalid MCP SSE URL: {err}")));
+                            return;
+                        }
+                    };
+                    let pending: SsePending = Arc::new(Mutex::new(HashMap::new()));
+                    let (endpoint_tx, endpoint_rx) = tokio::sync::oneshot::channel();
+                    let reader_pending = pending.clone();
+                    let reader_changes = worker_changes.clone();
+                    let reader_client = client.clone();
+                    let reader_url = base_url.clone();
+                    let reader_headers = headers.clone();
+                    let reader_handle = runtime_handle.spawn(async move {
+                        let result = run_sse_stream(
+                            reader_client,
+                            reader_url,
+                            reader_headers,
+                            reader_pending.clone(),
+                            reader_changes,
+                            endpoint_tx,
+                        )
+                        .await;
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| "MCP SSE stream closed".to_owned());
+                        let mut guard =
+                            reader_pending.lock().unwrap_or_else(|e| e.into_inner());
+                        for (_, tx) in guard.drain() {
+                            let _ = tx.send(Err(reason.clone()));
+                        }
+                    });
+                    let endpoint = tokio::select! {
+                        _ = shutdown_rx.changed() => Err("MCP server stopped".to_owned()),
+                        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, endpoint_rx) => match res {
+                            Ok(Ok(result)) => result,
+                            Ok(Err(_)) => Err("MCP SSE stream closed before endpoint event".to_owned()),
+                            Err(_) => Err(format!(
+                                "MCP SSE handshake timed out after {}s",
+                                HANDSHAKE_TIMEOUT.as_secs()
+                            )),
+                        },
+                    };
+                    let endpoint = match endpoint {
+                        Ok(endpoint) => endpoint,
+                        Err(error) => {
+                            reader_handle.abort();
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    loop {
+                        let command = tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            command = cmd_rx.recv() => match command {
+                                Some(command) => command,
+                                None => break,
+                            },
+                        };
+                        match command {
+                            SseCommand::Stop => break,
+                            SseCommand::Request {
+                                id,
+                                method,
+                                params,
+                                timeout,
+                                reply,
+                            } => {
+                                let result = sse_request(
+                                    &client,
+                                    &endpoint,
+                                    &headers,
+                                    &pending,
+                                    &mut shutdown_rx,
+                                    id,
+                                    &method,
+                                    params,
+                                    timeout,
+                                )
+                                .await;
+                                if let Err(err) = &result {
+                                    record_http_error(&worker_errors, err);
+                                }
+                                let _ = reply.send(result);
+                            }
+                            SseCommand::Notify {
+                                method,
+                                params,
+                                timeout,
+                                reply,
+                            } => {
+                                let result = sse_notify(
+                                    &client,
+                                    &endpoint,
+                                    &headers,
+                                    &mut shutdown_rx,
+                                    &method,
+                                    params,
+                                    timeout,
+                                )
+                                .await;
+                                if let Err(err) = &result {
+                                    record_http_error(&worker_errors, err);
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                    }
+                    reader_handle.abort();
+                    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, tx) in guard.drain() {
+                        let _ = tx.send(Err("MCP server stopped".to_owned()));
+                    }
+                });
+            })
+            .map_err(|e| format!("spawn MCP SSE worker: {e}"))?;
+        match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let _ = shutdown_tx.send(true);
+                return Err("MCP SSE worker failed to start".to_owned());
+            }
+        }
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(cmd_tx)),
+            next: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            errors,
+            changes,
+            capabilities: Mutex::new(Value::Null),
+            shutdown: shutdown_tx,
+        }))
+    }
+
+    fn send_command(&self, command: SseCommand) -> Result<(), String> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("MCP server stopped".to_owned());
+        }
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx
+                .send(command)
+                .map_err(|_| "MCP SSE worker stopped".to_owned()),
+            None => Err("MCP server stopped".to_owned()),
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.send_command(SseCommand::Notify {
+            method: method.to_owned(),
+            params,
+            timeout: HANDSHAKE_TIMEOUT,
+            reply,
+        })?;
+        match rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "MCP request `{method}` timed out after {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("MCP SSE worker stopped".to_owned()),
+        }
+    }
+
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (reply, rx) = mpsc::channel();
+        self.send_command(SseCommand::Request {
+            id,
+            method: method.to_owned(),
+            params,
+            timeout,
+            reply,
+        })?;
+        match rx.recv_timeout(timeout + Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "MCP request `{method}` timed out after {}s",
+                timeout.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("MCP SSE worker stopped".to_owned()),
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self.shutdown.send(true);
+        if let Some(tx) = tx {
+            let _ = tx.send(SseCommand::Stop);
+        }
+    }
+
+    pub fn error_output(&self) -> String {
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim()
+            .to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sse_request(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    headers: &[(String, String)],
+    pending: &SsePending,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    id: u64,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, tx);
+    let deadline = tokio::time::Instant::now() + timeout;
+    if let Err(error) = sse_post(
+        client,
+        endpoint,
+        headers,
+        body,
+        method,
+        deadline,
+        shutdown_rx,
+    )
+    .await
+    {
+        pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        return Err(error);
+    }
+    let result = tokio::select! {
+        _ = shutdown_rx.changed() => Err("MCP server stopped".to_owned()),
+        res = tokio::time::timeout_at(deadline, rx) => match res {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("MCP SSE stream closed".to_owned()),
+            Err(_) => Err(format!(
+                "MCP request `{method}` timed out after {}s",
+                timeout.as_secs()
+            )),
+        },
+    };
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    result
+}
+
+async fn sse_notify(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    headers: &[(String, String)],
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<(), String> {
+    let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    sse_post(
+        client,
+        endpoint,
+        headers,
+        body,
+        method,
+        deadline,
+        shutdown_rx,
+    )
+    .await
+}
+
+async fn sse_post(
+    client: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    headers: &[(String, String)],
+    body: String,
+    method: &str,
+    deadline: tokio::time::Instant,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut builder = client
+        .post(endpoint.as_str())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body(body);
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
+            builder = builder.header(key, value);
+        }
+    }
+    let response = tokio::select! {
+        _ = shutdown_rx.changed() => return Err("MCP server stopped".to_owned()),
+        res = tokio::time::timeout_at(deadline, builder.send()) => match res {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                return Err(format!("MCP SSE request `{method}` failed: {error}"))
+            }
+            Err(_) => return Err(format!("MCP SSE request `{method}` timed out")),
+        },
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("MCP SSE {status}: {}", clip_text(body.trim(), 500)));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SseEventState {
+    event: String,
+    data: Vec<String>,
+}
+
+impl SseEventState {
+    fn push_line(&mut self, line: &str) -> Option<(String, String)> {
+        if line.is_empty() {
+            return self.flush();
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.event = rest.trim().to_owned();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            self.data.push(rest.trim_start().to_owned());
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<(String, String)> {
+        if self.data.is_empty() && self.event.is_empty() {
+            return None;
+        }
+        let event = std::mem::take(&mut self.event);
+        let data = std::mem::take(&mut self.data).join("\n");
+        Some((event, data))
+    }
+}
+
+async fn run_sse_stream(
+    client: reqwest::Client,
+    base_url: reqwest::Url,
+    headers: Vec<(String, String)>,
+    pending: SsePending,
+    changes: ChangeFlags,
+    endpoint_tx: tokio::sync::oneshot::Sender<Result<reqwest::Url, String>>,
+) -> Result<(), String> {
+    let mut endpoint_tx = Some(endpoint_tx);
+    let result = sse_stream_inner(
+        &client,
+        &base_url,
+        &headers,
+        &pending,
+        &changes,
+        &mut endpoint_tx,
+    )
+    .await;
+    if let Err(error) = &result {
+        if let Some(tx) = endpoint_tx.take() {
+            let _ = tx.send(Err(error.clone()));
+        }
+    }
+    result
+}
+
+async fn sse_stream_inner(
+    client: &reqwest::Client,
+    base_url: &reqwest::Url,
+    headers: &[(String, String)],
+    pending: &SsePending,
+    changes: &ChangeFlags,
+    endpoint_tx: &mut Option<tokio::sync::oneshot::Sender<Result<reqwest::Url, String>>>,
+) -> Result<(), String> {
+    let mut builder = client
+        .get(base_url.as_str())
+        .header(reqwest::header::ACCEPT, "text/event-stream");
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("accept") {
+            builder = builder.header(key, value);
+        }
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| format!("MCP SSE connect failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "MCP SSE GET {status}: {}",
+            clip_text(body.trim(), 500)
+        ));
+    }
+    let mut stream = response.bytes_stream();
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut event_state = SseEventState::default();
+    let mut endpoint: Option<reqwest::Url> = None;
+    let mut reply_target: Option<ReplyTarget> = None;
+    loop {
+        let chunk = match stream.next().await {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(error)) => return Err(format!("MCP SSE stream failed: {error}")),
+            None => {
+                if !line_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if let Some((event, data)) = event_state.push_line(line) {
+                        handle_sse_event(
+                            &event,
+                            &data,
+                            base_url,
+                            &mut endpoint,
+                            endpoint_tx,
+                            &mut reply_target,
+                            client,
+                            headers,
+                            pending,
+                            changes,
+                        )?;
+                    }
+                    line_buf.clear();
+                }
+                if let Some((event, data)) = event_state.flush() {
+                    handle_sse_event(
+                        &event,
+                        &data,
+                        base_url,
+                        &mut endpoint,
+                        endpoint_tx,
+                        &mut reply_target,
+                        client,
+                        headers,
+                        pending,
+                        changes,
+                    )?;
+                }
+                return Err("MCP SSE stream ended".to_owned());
+            }
+        };
+        line_buf.extend_from_slice(&chunk);
+        if line_buf.len() > MAX_LINE_BYTES {
+            line_buf.clear();
+        }
+        while let Some(pos) = line_buf.iter().position(|&byte| byte == b'\n') {
+            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some((event, data)) = event_state.push_line(line) {
+                handle_sse_event(
+                    &event,
+                    &data,
+                    base_url,
+                    &mut endpoint,
+                    endpoint_tx,
+                    &mut reply_target,
+                    client,
+                    headers,
+                    pending,
+                    changes,
+                )?;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sse_event(
+    event: &str,
+    data: &str,
+    base_url: &reqwest::Url,
+    endpoint: &mut Option<reqwest::Url>,
+    endpoint_tx: &mut Option<tokio::sync::oneshot::Sender<Result<reqwest::Url, String>>>,
+    reply_target: &mut Option<ReplyTarget>,
+    client: &reqwest::Client,
+    headers: &[(String, String)],
+    pending: &SsePending,
+    changes: &ChangeFlags,
+) -> Result<(), String> {
+    let trimmed = data.trim();
+    let is_endpoint = event.eq_ignore_ascii_case("endpoint")
+        || (event.is_empty() && endpoint.is_none() && looks_like_endpoint_payload(trimmed));
+    if is_endpoint {
+        let url = resolve_sse_endpoint(base_url, trimmed)?;
+        if let Some(tx) = endpoint_tx.take() {
+            let _ = tx.send(Ok(url.clone()));
+        }
+        *reply_target = Some(ReplyTarget {
+            client: client.clone(),
+            url: url.as_str().to_owned(),
+            headers: headers.to_vec(),
+            session_id: None,
+            protocol_version: None,
+        });
+        *endpoint = Some(url);
+        return Ok(());
+    }
+    if endpoint.is_none() || trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some(target) = reply_target.as_ref() else {
+        return Ok(());
+    };
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(());
+    };
+    route_sse_message(&value, pending, target, changes);
+    Ok(())
+}
+
+fn looks_like_endpoint_payload(data: &str) -> bool {
+    if data.is_empty() || serde_json::from_str::<Value>(data).is_ok() {
+        return false;
+    }
+    data.starts_with('/')
+        || data.starts_with("http://")
+        || data.starts_with("https://")
+        || !data.chars().any(char::is_whitespace)
+}
+
+fn resolve_sse_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<reqwest::Url, String> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("MCP SSE endpoint event was empty".to_owned());
+    }
+    let url = base
+        .join(endpoint)
+        .map_err(|error| format!("invalid MCP SSE endpoint: {error}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        other => Err(format!(
+            "unsupported MCP SSE endpoint scheme `{other}` (expected http or https)"
+        )),
+    }
+}
+
+fn route_sse_message(
+    value: &Value,
+    pending: &SsePending,
+    target: &ReplyTarget,
+    changes: &ChangeFlags,
+) {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            route_sse_message(item, pending, target, changes);
+        }
+        return;
+    }
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
+            target.spawn_reply(server_request_reply(method, id));
+        } else {
+            changes.note(method);
+        }
+        return;
+    }
+    let Some(id) = value.get("id").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(tx) = pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+    else {
+        return;
+    };
+    let result = if let Some(error) = value.get("error") {
+        Err(error_message(error))
+    } else {
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    };
+    let _ = tx.send(result);
+}
+
 fn record_http_error(errors: &Mutex<String>, message: &str) {
     let mut tail = errors.lock().unwrap_or_else(|e| e.into_inner());
     if !tail.is_empty() {
@@ -566,6 +1449,76 @@ struct HttpEndpoint<'a> {
     headers: &'a [(String, String)],
 }
 
+/// Destination for JSON-RPC responses to server-initiated requests.
+#[derive(Clone)]
+struct ReplyTarget {
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl ReplyTarget {
+    fn spawn_reply(&self, message: Value) {
+        let target = self.clone();
+        tokio::spawn(async move {
+            let _ = target.post(message).await;
+        });
+    }
+
+    async fn post(&self, message: Value) -> Result<(), String> {
+        let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+        let mut builder = self
+            .client
+            .post(&self.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(10))
+            .body(body);
+        if let Some(session) = &self.session_id {
+            builder = builder.header("Mcp-Session-Id", session);
+        }
+        if let Some(version) = &self.protocol_version {
+            builder = builder.header("MCP-Protocol-Version", version);
+        }
+        for (key, value) in &self.headers {
+            if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
+                builder = builder.header(key, value);
+            }
+        }
+        let response = builder.send().await.map_err(|e| e.to_string())?;
+        let _ = response.status();
+        Ok(())
+    }
+}
+
+fn handle_incoming_message(
+    value: &Value,
+    target_id: Option<u64>,
+    reply_target: &ReplyTarget,
+    changes: &ChangeFlags,
+) -> Option<Result<Value, String>> {
+    if let Some(items) = value.as_array() {
+        let mut found = None;
+        for item in items {
+            if let Some(result) = handle_incoming_message(item, target_id, reply_target, changes) {
+                found = Some(result);
+            }
+        }
+        return found;
+    }
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
+            reply_target.spawn_reply(server_request_reply(method, id));
+        } else {
+            changes.note(method);
+        }
+        return None;
+    }
+    target_id.and_then(|id| find_response(value, id))
+}
+
 async fn http_rpc(
     endpoint: &HttpEndpoint<'_>,
     state: &mut HttpState,
@@ -573,6 +1526,7 @@ async fn http_rpc(
     method: &str,
     params: Value,
     timeout: Duration,
+    changes: &ChangeFlags,
 ) -> Result<Value, String> {
     let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
     if let Some(id) = id {
@@ -631,7 +1585,14 @@ async fn http_rpc(
         .unwrap_or("")
         .to_ascii_lowercase();
     let value = if content_type.contains("text/event-stream") {
-        read_sse_response(response, id, method, timeout).await?
+        let reply_target = ReplyTarget {
+            client: endpoint.client.clone(),
+            url: endpoint.url.to_owned(),
+            headers: endpoint.headers.to_vec(),
+            session_id: state.session_id.clone(),
+            protocol_version: state.protocol_version.clone(),
+        };
+        read_sse_response(response, id, method, timeout, &reply_target, changes).await?
     } else {
         let text = response
             .text()
@@ -656,6 +1617,8 @@ async fn read_sse_response(
     target_id: u64,
     method: &str,
     timeout: Duration,
+    reply_target: &ReplyTarget,
+    changes: &ChangeFlags,
 ) -> Result<Value, String> {
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
@@ -674,7 +1637,9 @@ async fn read_sse_response(
                 let line = String::from_utf8_lossy(&line_bytes);
                 let line = line.trim_end_matches(['\r', '\n']);
                 if line.is_empty() {
-                    if let Some(result) = take_sse_event(&mut data_lines, target_id) {
+                    if let Some(result) =
+                        take_sse_event(&mut data_lines, target_id, reply_target, changes)
+                    {
                         return result;
                     }
                 } else if let Some(rest) = line.strip_prefix("data:") {
@@ -688,7 +1653,7 @@ async fn read_sse_response(
                 data_lines.push(rest.trim_start().to_owned());
             }
         }
-        if let Some(result) = take_sse_event(&mut data_lines, target_id) {
+        if let Some(result) = take_sse_event(&mut data_lines, target_id, reply_target, changes) {
             return result;
         }
         Err(format!(
@@ -703,7 +1668,12 @@ async fn read_sse_response(
     })?
 }
 
-fn take_sse_event(data_lines: &mut Vec<String>, target_id: u64) -> Option<Result<Value, String>> {
+fn take_sse_event(
+    data_lines: &mut Vec<String>,
+    target_id: u64,
+    reply_target: &ReplyTarget,
+    changes: &ChangeFlags,
+) -> Option<Result<Value, String>> {
     if data_lines.is_empty() {
         return None;
     }
@@ -712,7 +1682,7 @@ fn take_sse_event(data_lines: &mut Vec<String>, target_id: u64) -> Option<Result
     let Ok(value) = serde_json::from_str::<Value>(&data) else {
         return None;
     };
-    find_response(&value, target_id)
+    handle_incoming_message(&value, Some(target_id), reply_target, changes)
 }
 
 fn parse_jsonrpc_response(text: &str, id: u64, method: &str) -> Result<Value, String> {
@@ -798,8 +1768,8 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
         };
         let kind = obj
             .get("type")
-            .or_else(|| obj.get("transport"))
             .and_then(Value::as_str)
+            .or_else(|| obj.get("transport").and_then(Value::as_str))
             .unwrap_or("")
             .to_ascii_lowercase();
         let command = obj
@@ -828,9 +1798,15 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
                 headers
             })
             .unwrap_or_default();
-        let explicit_http = kind.contains("http") || kind == "sse";
+        let is_sse_kind = kind.contains("sse");
+        let explicit_http = kind.contains("http") || is_sse_kind;
         if let Some(url) = url.filter(|_| command.is_none() || explicit_http) {
             if url.starts_with("http://") || url.starts_with("https://") {
+                let transport = if is_sse_kind {
+                    McpTransport::Sse
+                } else {
+                    McpTransport::Http
+                };
                 out.push(McpServerConfig {
                     name: name.clone(),
                     command: String::new(),
@@ -838,6 +1814,7 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
                     env: Vec::new(),
                     url: Some(url),
                     headers,
+                    transport,
                 });
             }
             continue;
@@ -872,6 +1849,7 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
             env,
             url: None,
             headers: Vec::new(),
+            transport: McpTransport::Stdio,
         });
     }
     Ok(out)
@@ -943,7 +1921,98 @@ pub fn tool_schema(tool: &McpTool) -> Value {
     })
 }
 
-/// Formats a `tools/call` result into plain text for the model.
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn text_tool_result(text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }] })
+}
+
+fn cursor_params(arguments: &Value) -> Value {
+    match arguments
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+    {
+        Some(cursor) => json!({ "cursor": cursor }),
+        None => json!({}),
+    }
+}
+
+fn format_resource_read(result: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(contents) = result.get("contents").and_then(Value::as_array) {
+        for item in contents {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                parts.push(text.to_owned());
+            } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
+                let mime = item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
+                parts.push(format!("[blob {mime}, {} bytes]", blob.len()));
+            } else {
+                parts.push(pretty_json(item));
+            }
+        }
+    }
+    if parts.is_empty() {
+        pretty_json(result)
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn content_text(content: &serde_json::Map<String, Value>) -> Option<String> {
+    if content
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "text")
+    {
+        content
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn format_prompt_result(result: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(messages) = result.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let text = match message.get("content") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Object(object)) => content_text(object).unwrap_or_default(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|item| item.as_object().and_then(content_text))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if text.trim().is_empty() {
+                parts.push(format!("{role}: {}", pretty_json(message)));
+            } else {
+                parts.push(format!("{role}: {text}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        pretty_json(result)
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// Formats a `tools/call` result (or a raw resource/prompt result) into plain text.
 pub fn format_tool_result(value: &Value) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(content) = value.get("content").and_then(Value::as_array) {
@@ -971,6 +2040,15 @@ pub fn format_tool_result(value: &Value) -> Result<String, String> {
             parts.push(
                 serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string()),
             );
+        }
+    }
+    if parts.is_empty() {
+        if value.get("contents").is_some() {
+            parts.push(format_resource_read(value));
+        } else if value.get("messages").is_some() {
+            parts.push(format_prompt_result(value));
+        } else if value.get("resources").is_some() || value.get("prompts").is_some() {
+            parts.push(pretty_json(value));
         }
     }
     let text = parts.join("\n");
@@ -1002,15 +2080,8 @@ pub fn connect_servers(configs: &[McpServerConfig], cwd: &Path) -> (McpConnectio
     for config in configs {
         match connect_one(config, &cwd) {
             Ok((connection, server_tools)) => {
-                for (name, description, schema) in server_tools {
-                    let exposed_name = exposed_tool_name(&config.name, &name);
-                    tools.push(McpTool {
-                        exposed_name,
-                        server: config.name.clone(),
-                        original_name: name,
-                        description,
-                        schema,
-                    });
+                for raw in server_tools {
+                    tools.push(build_mcp_tool(&config.name, raw));
                 }
                 connections.push((config.name.clone(), connection));
             }
@@ -1025,12 +2096,70 @@ pub fn connect_servers(configs: &[McpServerConfig], cwd: &Path) -> (McpConnectio
     (connections, tools)
 }
 
+/// Opens a fresh connection to `config` (initialize, notifications/initialized, tools/list
+/// and synthetic resource/prompt tools when advertised) and returns the connection plus its
+/// exposed [`McpTool`] list. Callers should stop any previous connection for the same server.
+pub fn reconnect(
+    config: &McpServerConfig,
+    cwd: &Path,
+) -> Result<(Arc<McpConnection>, Vec<McpTool>), String> {
+    let cwd = cwd.to_string_lossy();
+    let (connection, raw) = connect_inner(config, &cwd)?;
+    let tools = raw
+        .into_iter()
+        .map(|raw| build_mcp_tool(&config.name, raw))
+        .collect();
+    Ok((connection, tools))
+}
+
+/// Re-queries `tools/list` on an existing connection and rebuilds the exposed [`McpTool`]
+/// list, including synthetic resource/prompt tools when the server advertised them. The
+/// pending `tools/list_changed` flag is consumed on success; poll
+/// [`McpConnection::take_tools_changed`] and call this to hot-refresh tools.
+#[allow(dead_code)]
+pub fn refresh_server_tools(
+    config: &McpServerConfig,
+    connection: &McpConnection,
+) -> Result<Vec<McpTool>, String> {
+    let pending = connection.take_tools_changed();
+    let mut raw = match fetch_server_tools(connection, HANDSHAKE_TIMEOUT) {
+        Ok(raw) => raw,
+        Err(error) => {
+            if pending {
+                connection.mark_tools_changed();
+            }
+            return Err(error);
+        }
+    };
+    raw.extend(synthetic_tools(&connection.capabilities()));
+    Ok(raw
+        .into_iter()
+        .map(|raw| build_mcp_tool(&config.name, raw))
+        .collect())
+}
+
 fn connect_one(
     config: &McpServerConfig,
     cwd: &str,
 ) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
+    let (connection, tools) = reconnect(config, Path::new(cwd))?;
+    let raw = tools
+        .into_iter()
+        .map(|tool| (tool.original_name, tool.description, tool.schema))
+        .collect();
+    Ok((connection, raw))
+}
+
+fn connect_inner(
+    config: &McpServerConfig,
+    cwd: &str,
+) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
     let connection = if let Some(url) = &config.url {
-        McpConnection::connect_http(url, &config.headers)?
+        if config.transport == McpTransport::Sse {
+            McpConnection::connect_sse(url, &config.headers)?
+        } else {
+            McpConnection::connect_http(url, &config.headers)?
+        }
     } else {
         let launch = launch_for_program(&config.command, &config.args, config.env.clone())?;
         McpConnection::spawn(&launch, cwd).map_err(|e| format!("spawn failed: {e}"))?
@@ -1061,7 +2190,13 @@ fn connect_one(
     crate::log_debug!(
         "mcp server `{}` initialized ({}): protocol={}",
         config.name,
-        if config.is_http() { "http" } else { "stdio" },
+        if config.is_sse() {
+            "sse"
+        } else if config.is_http() {
+            "http"
+        } else {
+            "stdio"
+        },
         init.get("protocolVersion")
             .and_then(Value::as_str)
             .unwrap_or("?")
@@ -1070,6 +2205,23 @@ fn connect_one(
         connection.stop();
         return Err(error);
     }
+    let capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
+    connection.set_capabilities(capabilities.clone());
+    let mut tools = match fetch_server_tools(&connection, HANDSHAKE_TIMEOUT) {
+        Ok(tools) => tools,
+        Err(error) => {
+            connection.stop();
+            return Err(error);
+        }
+    };
+    tools.extend(synthetic_tools(&capabilities));
+    Ok((connection, tools))
+}
+
+fn fetch_server_tools(
+    connection: &McpConnection,
+    timeout: Duration,
+) -> Result<Vec<RawTool>, String> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..10 {
@@ -1077,13 +2229,7 @@ fn connect_one(
             .as_ref()
             .map(|cursor| json!({ "cursor": cursor }))
             .unwrap_or_else(|| json!({}));
-        let result = match connection.request("tools/list", params, HANDSHAKE_TIMEOUT) {
-            Ok(result) => result,
-            Err(error) => {
-                connection.stop();
-                return Err(error);
-            }
-        };
+        let result = connection.request("tools/list", params, timeout)?;
         if let Some(items) = result.get("tools").and_then(Value::as_array) {
             for item in items {
                 let Some(name) = item
@@ -1115,7 +2261,81 @@ fn connect_one(
             break;
         }
     }
-    Ok((connection, tools))
+    Ok(tools)
+}
+
+fn capability_present(capabilities: &Value, key: &str) -> bool {
+    match capabilities.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(_) => true,
+    }
+}
+
+fn synthetic_tools(capabilities: &Value) -> Vec<RawTool> {
+    let mut tools = Vec::new();
+    if capability_present(capabilities, "resources") {
+        tools.push((
+            "@list_resources".to_owned(),
+            "List resources available on this MCP server.".to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "cursor": { "type": "string", "description": "Opaque pagination cursor from a previous call." }
+                }
+            }),
+        ));
+        tools.push((
+            "@read_resource".to_owned(),
+            "Read a resource by URI from this MCP server.".to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "uri": { "type": "string", "description": "Resource URI to read." }
+                },
+                "required": ["uri"]
+            }),
+        ));
+    }
+    if capability_present(capabilities, "prompts") {
+        tools.push((
+            "@list_prompts".to_owned(),
+            "List prompt templates available on this MCP server.".to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "cursor": { "type": "string", "description": "Opaque pagination cursor from a previous call." }
+                }
+            }),
+        ));
+        tools.push((
+            "@get_prompt".to_owned(),
+            "Render a prompt template from this MCP server.".to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Prompt name." },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Optional prompt arguments.",
+                        "additionalProperties": { "type": "string" }
+                    }
+                },
+                "required": ["name"]
+            }),
+        ));
+    }
+    tools
+}
+
+fn build_mcp_tool(server: &str, (name, description, schema): RawTool) -> McpTool {
+    let exposed_suffix = name.strip_prefix('@').unwrap_or(&name);
+    McpTool {
+        exposed_name: exposed_tool_name(server, exposed_suffix),
+        server: server.to_owned(),
+        original_name: name,
+        description,
+        schema,
+    }
 }
 
 /// Hidden mock MCP server used by tests (`winc-complete --mcp-mock`).
@@ -1466,6 +2686,7 @@ mod tests {
             env: Vec::new(),
             url: Some(format!("http://{addr}/mcp")),
             headers: vec![("Authorization".into(), "Bearer test".into())],
+            transport: McpTransport::Http,
         };
         let (connections, tools) =
             tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
@@ -1511,6 +2732,567 @@ mod tests {
             call.2.pointer("/params/name").and_then(Value::as_str),
             Some("echo")
         );
+    }
+
+    #[test]
+    fn parses_sse_config_and_transport_types() {
+        let root =
+            std::env::temp_dir().join(format!("winc_complete_mcp_sse_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mcp.json");
+        fs::write(
+            &path,
+            r#"{
+              "mcpServers": {
+                "legacy": { "type": "sse", "url": "https://example.com/sse", "headers": { "X-Api-Key": "k" } },
+                "legacy2": { "transport": "sse", "serverUrl": "http://localhost:7000/sse" },
+                "stream": { "url": "http://localhost:7000/mcp" },
+                "stream2": { "type": "http", "url": "http://localhost:7000/mcp" },
+                "local": { "command": "node", "args": ["server.js"] }
+              }
+            }"#,
+        )
+        .unwrap();
+        let configs = parse_config_file(&path).unwrap();
+        let by_name = |name: &str| configs.iter().find(|config| config.name == name).unwrap();
+        assert_eq!(by_name("legacy").transport, McpTransport::Sse);
+        assert!(by_name("legacy").is_sse());
+        assert!(by_name("legacy").is_http());
+        assert_eq!(
+            by_name("legacy").headers,
+            vec![("X-Api-Key".to_owned(), "k".to_owned())]
+        );
+        assert_eq!(by_name("legacy2").transport, McpTransport::Sse);
+        assert_eq!(by_name("stream").transport, McpTransport::Http);
+        assert!(!by_name("stream").is_sse());
+        assert_eq!(by_name("stream2").transport, McpTransport::Http);
+        assert_eq!(by_name("local").transport, McpTransport::Stdio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn server_request_reply_handles_ping_roots_and_unknown() {
+        assert_eq!(server_request_reply("ping", &json!(7))["result"], json!({}));
+        assert_eq!(
+            server_request_reply("roots/list", &json!(8))["result"]["roots"],
+            json!([])
+        );
+        let unknown = server_request_reply("sampling/createMessage", &json!("a"));
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(unknown["id"], "a");
+    }
+
+    async fn write_sse_socket(
+        socket: &tokio::sync::Mutex<Option<tokio::net::TcpStream>>,
+        payload: &str,
+    ) -> bool {
+        use tokio::io::AsyncWriteExt;
+        let mut guard = socket.lock().await;
+        let Some(stream) = guard.as_mut() else {
+            return false;
+        };
+        if stream.write_all(payload.as_bytes()).await.is_err() {
+            return false;
+        }
+        stream.flush().await.is_ok()
+    }
+
+    fn sse_message_events(messages: &[Value]) -> String {
+        let mut out = String::new();
+        for message in messages {
+            out.push_str("event: message\ndata: ");
+            out.push_str(&message.to_string());
+            out.push_str("\n\n");
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_handshake_tools_resources_prompts_and_server_requests() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_socket: Arc<tokio::sync::Mutex<Option<tokio::net::TcpStream>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let seen_get = Arc::new(Mutex::new(String::new()));
+        let seen_posts = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let tools_list_calls = Arc::new(Mutex::new(0usize));
+        let server = tokio::spawn({
+            let sse_socket = sse_socket.clone();
+            let seen_get = seen_get.clone();
+            let seen_posts = seen_posts.clone();
+            let replies = replies.clone();
+            let tools_list_calls = tools_list_calls.clone();
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let sse_socket = sse_socket.clone();
+                    let seen_get = seen_get.clone();
+                    let seen_posts = seen_posts.clone();
+                    let replies = replies.clone();
+                    let tools_list_calls = tools_list_calls.clone();
+                    tokio::spawn(async move {
+                        let Some((headers, body)) = read_http_request(&mut socket).await else {
+                            return;
+                        };
+                        let request_line = headers.lines().next().unwrap_or("").to_owned();
+                        if request_line.starts_with("GET ") {
+                            *seen_get.lock().unwrap() = headers;
+                            let mut guard = sse_socket.lock().await;
+                            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages?sessionId=abc\n\n";
+                            if socket.write_all(response.as_bytes()).await.is_ok() {
+                                let _ = socket.flush().await;
+                                *guard = Some(socket);
+                            }
+                            return;
+                        }
+                        let Ok(message) = serde_json::from_str::<Value>(&body) else {
+                            return;
+                        };
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = socket.shutdown().await;
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+                        seen_posts
+                            .lock()
+                            .unwrap()
+                            .push((path, headers, message.clone()));
+                        if message.get("method").is_none() {
+                            replies.lock().unwrap().push(message);
+                            return;
+                        }
+                        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+                        let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+                            return;
+                        };
+                        let result = match method {
+                            "initialize" => json!({
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {
+                                    "tools": {},
+                                    "resources": { "subscribe": true, "listChanged": true },
+                                    "prompts": {}
+                                },
+                                "serverInfo": { "name": "sse-mock", "version": "1.0.0" }
+                            }),
+                            "tools/list" => json!({
+                                "tools": [{
+                                    "name": "echo",
+                                    "description": "Echo supplied text.",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "text": { "type": "string" } }
+                                    }
+                                }]
+                            }),
+                            "tools/call" => {
+                                let name = message
+                                    .pointer("/params/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let text = if name == "echo" {
+                                    format!(
+                                        "echo: {}",
+                                        message
+                                            .pointer("/params/arguments/text")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                    )
+                                } else {
+                                    "ok".to_owned()
+                                };
+                                json!({ "content": [{ "type": "text", "text": text }] })
+                            }
+                            "resources/list" => json!({
+                                "resources": [{
+                                    "uri": "file:///tmp/a.txt",
+                                    "name": "a",
+                                    "mimeType": "text/plain"
+                                }]
+                            }),
+                            "resources/read" => json!({
+                                "contents": [{
+                                    "uri": "file:///tmp/a.txt",
+                                    "mimeType": "text/plain",
+                                    "text": "file contents"
+                                }]
+                            }),
+                            "prompts/list" => json!({
+                                "prompts": [{ "name": "greet", "description": "Greeting prompt" }]
+                            }),
+                            "prompts/get" => json!({
+                                "description": "Greeting prompt",
+                                "messages": [{
+                                    "role": "user",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!(
+                                            "hello {}",
+                                            message
+                                                .pointer("/params/arguments/name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("world")
+                                        )
+                                    }
+                                }]
+                            }),
+                            _ => {
+                                let payload = sse_message_events(&[json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": format!("unknown: {method}") }
+                                })]);
+                                write_sse_socket(&sse_socket, &payload).await;
+                                return;
+                            }
+                        };
+                        let target = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        let first_list = if method == "tools/list" {
+                            let mut count = tools_list_calls.lock().unwrap();
+                            *count += 1;
+                            *count == 1
+                        } else {
+                            false
+                        };
+                        let mut messages = Vec::new();
+                        if first_list {
+                            messages.push(
+                                json!({"jsonrpc":"2.0","id":101,"method":"ping","params":{}}),
+                            );
+                            messages.push(
+                                json!({"jsonrpc":"2.0","id":102,"method":"roots/list","params":{}}),
+                            );
+                            messages.push(json!({"jsonrpc":"2.0","id":103,"method":"custom/unknown","params":{}}));
+                            messages.push(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}));
+                            messages.push(json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed","params":{}}));
+                        }
+                        messages.push(target);
+                        write_sse_socket(&sse_socket, &sse_message_events(&messages)).await;
+                    });
+                }
+            }
+        });
+
+        let config = McpServerConfig {
+            name: "legacy".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(format!("http://{addr}/sse")),
+            headers: vec![("Authorization".into(), "Bearer sse-secret".into())],
+            transport: McpTransport::Sse,
+        };
+        let connect_config = config.clone();
+        let (connections, tools) = tokio::task::spawn_blocking(move || {
+            connect_servers(&[connect_config], &std::env::temp_dir())
+        })
+        .await
+        .unwrap();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(tools.len(), 5);
+        for expected in [
+            "mcp__legacy__echo",
+            "mcp__legacy__list_resources",
+            "mcp__legacy__read_resource",
+            "mcp__legacy__list_prompts",
+            "mcp__legacy__get_prompt",
+        ] {
+            assert!(
+                tools.iter().any(|tool| tool.exposed_name == expected),
+                "missing {expected}"
+            );
+        }
+        let list_resources = tools
+            .iter()
+            .find(|tool| tool.exposed_name == "mcp__legacy__list_resources")
+            .unwrap();
+        assert_eq!(list_resources.original_name, "@list_resources");
+        assert_eq!(list_resources.server, "legacy");
+
+        let connection = connections[0].1.clone();
+        assert!(connection.take_tools_changed());
+        assert!(!connection.take_tools_changed());
+        assert!(connection.take_resources_changed());
+        assert!(!connection.take_resources_changed());
+
+        let call_connection = connection.clone();
+        let (echo, list, read, prompts, prompt) = tokio::task::spawn_blocking(move || {
+            let echo = call_connection
+                .call_tool("echo", json!({ "text": "hi" }))
+                .and_then(|value| format_tool_result(&value));
+            let list = call_connection
+                .call_tool("@list_resources", json!({}))
+                .and_then(|value| format_tool_result(&value));
+            let read = call_connection
+                .call_tool("@read_resource", json!({ "uri": "file:///tmp/a.txt" }))
+                .and_then(|value| format_tool_result(&value));
+            let prompts = call_connection
+                .call_tool("@list_prompts", json!({}))
+                .and_then(|value| format_tool_result(&value));
+            let prompt = call_connection
+                .call_tool(
+                    "@get_prompt",
+                    json!({ "name": "greet", "arguments": { "name": "Bob" } }),
+                )
+                .and_then(|value| format_tool_result(&value));
+            (echo, list, read, prompts, prompt)
+        })
+        .await
+        .unwrap();
+        assert_eq!(echo.unwrap(), "echo: hi");
+        assert!(list.unwrap().contains("file:///tmp/a.txt"));
+        assert_eq!(read.unwrap(), "file contents");
+        assert!(prompts.unwrap().contains("greet"));
+        assert_eq!(prompt.unwrap(), "user: hello Bob");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if replies.lock().unwrap().len() >= 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server requests were not answered: {:?}",
+                replies.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let replies = replies.lock().unwrap().clone();
+        let reply_for = |id: i64| {
+            replies
+                .iter()
+                .find(|message| message.get("id").and_then(Value::as_i64) == Some(id))
+                .unwrap()
+        };
+        assert_eq!(reply_for(101).get("result"), Some(&json!({})));
+        assert_eq!(reply_for(102).get("result"), Some(&json!({ "roots": [] })));
+        assert_eq!(reply_for(103).pointer("/error/code"), Some(&json!(-32601)));
+
+        let get_headers = seen_get.lock().unwrap().to_ascii_lowercase();
+        assert!(get_headers.contains("accept: text/event-stream"));
+        assert!(get_headers.contains(&format!("authorization: bearer {}", "sse-secret")));
+        let posts = seen_posts.lock().unwrap().clone();
+        assert!(!posts.is_empty());
+        for (path, headers, _) in &posts {
+            assert_eq!(path, "/messages?sessionId=abc");
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {}", "sse-secret")));
+        }
+        let methods: Vec<String> = posts
+            .iter()
+            .filter_map(|(_, _, message)| {
+                message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        for expected in [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call",
+            "resources/list",
+            "resources/read",
+            "prompts/list",
+            "prompts/get",
+        ] {
+            assert!(
+                methods.iter().any(|method| method == expected),
+                "missing {expected} in {methods:?}"
+            );
+        }
+
+        let refresh_config = config.clone();
+        let refresh_connection = connection.clone();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            refresh_server_tools(&refresh_config, &refresh_connection)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refreshed.len(), 5);
+        assert!(refreshed.iter().any(|tool| {
+            tool.exposed_name == "mcp__legacy__read_resource"
+                && tool.original_name == "@read_resource"
+        }));
+        assert!(!connection.take_tools_changed());
+        let refresh_connection = connection.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || refresh_connection.refresh_tools())
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        connection.stop();
+        let stopped_connection = connection.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            stopped_connection.call_tool("echo", json!({ "text": "bye" }))
+        })
+        .await
+        .unwrap();
+        assert!(stopped.is_err());
+
+        let reconnect_config = config.clone();
+        let (new_connection, new_tools) = tokio::task::spawn_blocking(move || {
+            reconnect(&reconnect_config, &std::env::temp_dir())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(new_tools.len(), 5);
+        new_connection.stop();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_handles_server_requests_and_list_changed() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let server = tokio::spawn({
+            let replies = replies.clone();
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let replies = replies.clone();
+                    tokio::spawn(async move {
+                        let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                            return;
+                        };
+                        let Ok(message) = serde_json::from_str::<Value>(&body) else {
+                            return;
+                        };
+                        if message.get("method").is_none() {
+                            replies.lock().unwrap().push(message);
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
+                        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = message.get("id").cloned().unwrap_or(Value::Null);
+                        let response = match method {
+                            "initialize" => {
+                                let body = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": { "name": "http-mock", "version": "1.0.0" }
+                                    }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "notifications/initialized" => {
+                                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                            "tools/list" => {
+                                let target = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "echo",
+                                            "description": "Echo.",
+                                            "inputSchema": { "type": "object", "properties": {} }
+                                        }]
+                                    }
+                                });
+                                let events = sse_message_events(&[
+                                    json!({"jsonrpc":"2.0","id":71,"method":"ping","params":{}}),
+                                    json!({"jsonrpc":"2.0","id":72,"method":"roots/list","params":{}}),
+                                    json!({"jsonrpc":"2.0","id":73,"method":"custom/unknown","params":{}}),
+                                    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}),
+                                    json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed","params":{}}),
+                                    target,
+                                ]);
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                                    events.len()
+                                )
+                            }
+                            _ => {
+                                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            }
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            }
+        });
+        let config = McpServerConfig {
+            name: "remote".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: vec![("Authorization".into(), "Bearer test".into())],
+            transport: McpTransport::Http,
+        };
+        let (connections, tools) =
+            tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
+                .await
+                .unwrap();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(tools.len(), 1);
+        let connection = connections[0].1.clone();
+        assert!(connection.take_tools_changed());
+        assert!(!connection.take_tools_changed());
+        assert!(connection.take_resources_changed());
+        assert!(!connection.take_resources_changed());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if replies.lock().unwrap().len() >= 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server requests were not answered: {:?}",
+                replies.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let replies = replies.lock().unwrap().clone();
+        let reply_for = |id: i64| {
+            replies
+                .iter()
+                .find(|message| message.get("id").and_then(Value::as_i64) == Some(id))
+                .unwrap()
+        };
+        assert_eq!(reply_for(71).get("result"), Some(&json!({})));
+        assert_eq!(reply_for(72).get("result"), Some(&json!({ "roots": [] })));
+        assert_eq!(reply_for(73).pointer("/error/code"), Some(&json!(-32601)));
+        connection.stop();
+        server.abort();
     }
 
     #[test]

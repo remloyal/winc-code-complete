@@ -4,6 +4,7 @@ pub mod cache;
 pub mod classify;
 pub mod context;
 pub mod crossfile;
+pub mod embeddings;
 pub mod generate;
 pub mod lsp_context;
 pub mod postprocess;

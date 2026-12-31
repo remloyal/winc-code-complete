@@ -70,7 +70,9 @@ impl Engine {
                         .session
                         .push_assistant_tool_calls(turn.content, turn.tool_calls.clone());
                     if let Some(usage) = turn_usage {
-                        self.chat.session.set_last_usage(usage);
+                        self.chat
+                            .session
+                            .set_last_usage_with_model(usage, self.chat.stream_model.clone());
                     }
                     self.chat.pending_tool_calls = turn.tool_calls.into_iter().collect();
                     self.render_chat_full();
@@ -89,7 +91,10 @@ impl Engine {
                     if ok {
                         if self.chat.session.current().messages.len() > before {
                             if let Some(usage) = turn_usage {
-                                self.chat.session.set_last_usage(usage);
+                                self.chat.session.set_last_usage_with_model(
+                                    usage,
+                                    self.chat.stream_model.clone(),
+                                );
                             }
                         }
                         if let Some(target) = self.chat.pending_apply_target.take() {
@@ -124,7 +129,9 @@ impl Engine {
         if ok {
             if self.chat.session.current().messages.len() > before {
                 if let Some(usage) = turn_usage {
-                    self.chat.session.set_last_usage(usage);
+                    self.chat
+                        .session
+                        .set_last_usage_with_model(usage, self.chat.stream_model.clone());
                 }
             }
             if let Some(target) = self.chat.pending_apply_target.take() {
@@ -347,6 +354,9 @@ impl Engine {
             PendingRpcRequest::ChatGetEditor { purpose } => {
                 self.handle_chat_editor_result(purpose, msg);
             }
+            PendingRpcRequest::ChatChooseFile { purpose } => {
+                self.handle_chat_choose_file(purpose, msg);
+            }
             PendingRpcRequest::ChatApplyEdit => {
                 if let Some(err) = msg.get("error") {
                     let detail = err
@@ -393,7 +403,8 @@ impl Engine {
                 abs,
                 prev_after,
                 hunk_index,
-            } => self.on_agent_hunk_write_response(&abs, &prev_after, hunk_index, msg),
+                prev_active,
+            } => self.on_agent_hunk_write_response(&abs, &prev_after, hunk_index, prev_active, msg),
             PendingRpcRequest::AgentRevertFile { abs, hunk_index } => {
                 self.on_agent_revert_file_response(&abs, hunk_index, msg)
             }
@@ -688,6 +699,11 @@ impl Engine {
                     self.attach_open_files();
                 }
             }
+            "attach_image" => {
+                if !busy {
+                    self.choose_image_file();
+                }
+            }
             "send" => self.start_chat_turn(),
             "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
@@ -751,9 +767,22 @@ impl Engine {
                             self.undo_agent_hunk(file_idx, hunk_idx);
                         }
                     }
+                } else if let Some(rest) = id.strip_prefix("redohunk:") {
+                    if let Some((file_idx, hunk_idx)) = rest.split_once(':') {
+                        if let (Ok(file_idx), Ok(hunk_idx)) =
+                            (file_idx.parse::<usize>(), hunk_idx.parse::<usize>())
+                        {
+                            self.redo_agent_hunk(file_idx, hunk_idx);
+                        }
+                    }
                 } else if let Some(i_str) = id.strip_prefix("rmctx:") {
                     if let Ok(i) = i_str.parse::<usize>() {
                         self.chat.session.remove_attachment(i);
+                        self.render_chat_full();
+                    }
+                } else if let Some(i_str) = id.strip_prefix("rmimg:") {
+                    if let Ok(i) = i_str.parse::<usize>() {
+                        self.chat.session.remove_image(i);
                         self.render_chat_full();
                     }
                 } else if let Some(idx_str) = id.strip_prefix("retry:") {
@@ -908,6 +937,80 @@ impl Engine {
 
     /// Exports the current conversation (or all conversations in history view) to a workspace
     /// file via `winc/writeFile` + `winc/keepChanges`.
+    fn choose_image_file(&mut self) {
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatChooseFile {
+                    purpose: super::ChatChooseFilePurpose::Image,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/chooseFile",
+            json!({
+                "title": match self.locale {
+                    UiLocale::En => "Choose an image",
+                    UiLocale::Zh => "选择图片",
+                },
+                "extensions": ["png", "jpg", "jpeg", "gif", "webp"],
+                "multiple": false
+            }),
+        );
+    }
+
+    fn handle_chat_choose_file(&mut self, purpose: super::ChatChooseFilePurpose, msg: &Value) {
+        match purpose {
+            super::ChatChooseFilePurpose::Image => {
+                let path = msg
+                    .pointer("/result/paths/0")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match path {
+                    Some(path) => {
+                        match crate::chat::image::ImageAttachment::from_path(std::path::Path::new(
+                            &path,
+                        )) {
+                            Ok(image) => {
+                                let name = image.name.clone();
+                                if let Err(err) = self.chat.session.attach_image(image) {
+                                    self.chat.session.notice = Some(err);
+                                } else {
+                                    self.chat.session.notice = Some(match self.locale {
+                                        UiLocale::En => format!("Attached image {name}."),
+                                        UiLocale::Zh => format!("已附加图片 {name}。"),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                self.chat.session.notice = Some(format!("image: {err}"));
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(err) = msg.get("error") {
+                            let detail = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("file picker unavailable");
+                            self.chat.session.notice = Some(match self.locale {
+                                UiLocale::En => format!("Could not choose an image: {detail}"),
+                                UiLocale::Zh => format!("无法选择图片：{detail}"),
+                            });
+                        }
+                    }
+                }
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            super::ChatChooseFilePurpose::ImportHistory => {}
+        }
+    }
+
     fn start_chat_export(&mut self, action: &str) {
         if self.chat.export_pending {
             return;
@@ -1134,6 +1237,11 @@ impl Engine {
             self.chat.connection_test = None;
         }
         let connection_test = self.chat.connection_test.as_ref();
+        let pricing_overrides = crate::chat::cost::load_pricing_overrides(
+            self.workspace_root
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("")),
+        );
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -1151,6 +1259,7 @@ impl Engine {
             approval_policy,
             connection_test,
             todo_items: &self.chat.todo_items,
+            pricing_overrides: &pricing_overrides,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.rpc.notify(
@@ -1581,6 +1690,37 @@ impl Engine {
                         }
                     }
                 }
+                Mention::Image(path) => {
+                    let resolved = match tools::resolve_path(&root, &path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            self.chat.session.notice = Some(format!("@image:{path}: {err}"));
+                            continue;
+                        }
+                    };
+                    let rel = resolved.strip_prefix(&root_canon).unwrap_or(&resolved);
+                    let check_path = root.join(rel);
+                    let name = check_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if self.sensitive.is_sensitive(Some(&check_path), name) {
+                        self.chat.session.notice =
+                            Some(format!("@image:{path}: blocked by privacy policy"));
+                        continue;
+                    }
+                    match crate::chat::image::ImageAttachment::from_path(&resolved) {
+                        Ok(image) => {
+                            if let Err(err) = self.chat.session.attach_image(image) {
+                                self.chat.session.notice = Some(format!("@image:{path}: {err}"));
+                            }
+                        }
+                        Err(err) => {
+                            self.chat.session.notice = Some(format!("@image:{path}: {err}"));
+                        }
+                    }
+                    continue;
+                }
             };
             self.chat.session.attach_context(item);
         }
@@ -1768,6 +1908,7 @@ impl Engine {
     }
 
     fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
+        self.chat.stream_model = Some(cfg.model.clone());
         let base_system = if self.chat.agent_mode {
             tools::agent_system_prompt(self.workspace_root.as_deref())
         } else {
@@ -1985,6 +2126,7 @@ impl Engine {
             }
             "edit_file" | "create_file" => self.execute_write_tool(call, args),
             "apply_patch" => self.execute_patch_tool(call, args),
+            "delete_file" | "move_file" => self.execute_delete_move_tool(call, args),
             "get_diagnostics" | "get_symbols" | "find_references" => {
                 self.execute_lsp_tool(call, args)
             }
@@ -2367,6 +2509,100 @@ impl Engine {
         );
     }
 
+    fn execute_delete_move_tool(&mut self, call: ToolCall, args: Value) {
+        self.sensitive.refresh();
+        let Some(root) = self.workspace_root.clone() else {
+            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
+            self.process_next_tool_call();
+            return;
+        };
+        let Ok(root_canon) = root.canonicalize() else {
+            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
+            self.process_next_tool_call();
+            return;
+        };
+        let input_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let resolved = match tools::resolve_path(&root, input_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
+                self.process_next_tool_call();
+                return;
+            }
+        };
+        let display = tools::display_rel(&root, &resolved);
+        let allowed = |resolved: &std::path::Path| -> bool {
+            let rel = resolved.strip_prefix(&root_canon).unwrap_or(resolved);
+            let check_path = root.join(rel);
+            let name = check_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            !self.sensitive.is_sensitive(Some(&check_path), name)
+        };
+        if !allowed(&resolved) {
+            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
+            self.process_next_tool_call();
+            return;
+        }
+        let result = if call.name == "delete_file" {
+            if !resolved.exists() {
+                Err(format!("{display} does not exist"))
+            } else if resolved.is_dir() {
+                Err("delete_file only removes files, not directories".to_owned())
+            } else {
+                std::fs::remove_file(&resolved)
+                    .map(|_| format!("Deleted {display}"))
+                    .map_err(|err| format!("delete failed: {err}"))
+            }
+        } else {
+            let to_input = args.get("to").and_then(Value::as_str).unwrap_or("").trim();
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match tools::resolve_path(&root, to_input) {
+                Err(err) => Err(err),
+                Ok(dest) => {
+                    let dest_display = tools::display_rel(&root, &dest);
+                    if dest == resolved {
+                        Err("source and destination are identical".to_owned())
+                    } else if !resolved.exists() {
+                        Err(format!("{display} does not exist"))
+                    } else if resolved.is_dir() {
+                        Err("move_file only moves files, not directories".to_owned())
+                    } else if dest.exists() && !overwrite {
+                        Err(format!(
+                            "{dest_display} already exists (set overwrite=true to replace it)"
+                        ))
+                    } else if !allowed(&dest) {
+                        Err(format!("{dest_display} is blocked by privacy policy"))
+                    } else if dest.is_dir() {
+                        Err(format!("{dest_display} is a directory"))
+                    } else {
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let moved = std::fs::rename(&resolved, &dest).or_else(|_| {
+                            std::fs::copy(&resolved, &dest)
+                                .and_then(|_| std::fs::remove_file(&resolved))
+                                .map(|_| ())
+                        });
+                        moved
+                            .map(|_| format!("Moved {display} -> {dest_display}"))
+                            .map_err(|err| format!("move failed: {err}"))
+                    }
+                }
+            }
+        };
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.append_agent_tool_result(&call.id, &text);
+        self.process_next_tool_call();
+    }
+
     fn execute_lsp_tool(&mut self, call: ToolCall, args: Value) {
         self.sensitive.refresh();
         let (Some(root), Ok(root_canon)) = (
@@ -2725,6 +2961,7 @@ impl Engine {
                         abs: abs.clone(),
                         prev_after,
                         hunk_index: hunk_idx,
+                        prev_active: true,
                     },
                 },
             );
@@ -2738,11 +2975,53 @@ impl Engine {
         self.render_chat_full();
     }
 
+    fn redo_agent_hunk(&mut self, file_idx: usize, hunk_idx: usize) {
+        let (abs, content, prev_after) = {
+            let Some(file) = self.chat.edited_paths.get_mut(file_idx) else {
+                return;
+            };
+            let Some(hunk) = file.hunks.get_mut(hunk_idx) else {
+                return;
+            };
+            if hunk.active {
+                return;
+            }
+            hunk.active = true;
+            let content = crate::chat::hunks::rebuild_content(
+                file.before.as_deref().unwrap_or(""),
+                &file.hunks,
+            );
+            let prev_after = file.after.clone();
+            file.after = content.clone();
+            (file.abs.clone(), content, prev_after)
+        };
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::AgentHunkWrite {
+                    abs: abs.clone(),
+                    prev_after,
+                    hunk_index: hunk_idx,
+                    prev_active: false,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/writeFile",
+            json!({ "path": abs, "text": content }),
+        );
+        self.render_chat_full();
+    }
+
     fn on_agent_hunk_write_response(
         &mut self,
         abs: &str,
         prev_after: &str,
         hunk_index: usize,
+        prev_active: bool,
         msg: &Value,
     ) {
         if let Some(err) = msg.get("error") {
@@ -2753,18 +3032,22 @@ impl Engine {
             if let Some(file) = self.chat.edited_paths.iter_mut().find(|f| f.abs == abs) {
                 file.after = prev_after.to_owned();
                 if let Some(hunk) = file.hunks.get_mut(hunk_index) {
-                    hunk.active = true;
+                    hunk.active = prev_active;
                 }
             }
-            self.chat.session.last_error = Some(match self.locale {
-                UiLocale::En => format!("Undo hunk failed: {detail}"),
-                UiLocale::Zh => format!("撤销该块失败：{detail}"),
+            self.chat.session.last_error = Some(match (prev_active, self.locale) {
+                (true, UiLocale::En) => format!("Undo hunk failed: {detail}"),
+                (true, UiLocale::Zh) => format!("撤销该块失败：{detail}"),
+                (false, UiLocale::En) => format!("Redo hunk failed: {detail}"),
+                (false, UiLocale::Zh) => format!("恢复该块失败：{detail}"),
             });
         } else {
             self.chat.session.last_error = None;
-            self.chat.session.notice = Some(match self.locale {
-                UiLocale::En => "Undid one hunk in the staged file.".to_owned(),
-                UiLocale::Zh => "已撤销暂存文件中的一块修改。".to_owned(),
+            self.chat.session.notice = Some(match (prev_active, self.locale) {
+                (true, UiLocale::En) => "Undid one hunk in the staged file.".to_owned(),
+                (true, UiLocale::Zh) => "已撤销暂存文件中的一块修改。".to_owned(),
+                (false, UiLocale::En) => "Reapplied one hunk in the staged file.".to_owned(),
+                (false, UiLocale::Zh) => "已恢复暂存文件中的一块修改。".to_owned(),
             });
         }
         self.render_chat_full();

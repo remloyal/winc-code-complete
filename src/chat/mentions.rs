@@ -9,6 +9,7 @@ pub enum Mention {
         end: Option<usize>,
     },
     Symbol(String),
+    Image(String),
 }
 
 pub fn parse_mentions(input: &str) -> Vec<Mention> {
@@ -22,6 +23,8 @@ pub fn parse_mentions(input: &str) -> Vec<Mention> {
         };
         if let Some(raw) = rest.strip_prefix("file:").filter(|s| !s.is_empty()) {
             out.push(parse_file_mention(raw));
+        } else if let Some(path) = rest.strip_prefix("image:").filter(|s| !s.is_empty()) {
+            out.push(Mention::Image(path.to_owned()));
         } else if let Some(name) = rest.strip_prefix("symbol:").filter(|s| !s.is_empty()) {
             out.push(Mention::Symbol(name.to_owned()));
         } else if !rest.is_empty() && (rest.contains('/') || rest.contains('\\')) {
@@ -116,6 +119,10 @@ mod tests {
             ]
         );
         assert!(parse_mentions("email user@example.com and @hello").is_empty());
+        assert_eq!(
+            parse_mentions("look at @image:src/shot.png please"),
+            vec![Mention::Image("src/shot.png".into())]
+        );
     }
 
     #[test]

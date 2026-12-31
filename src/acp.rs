@@ -373,6 +373,7 @@ pub enum Content {
         old: Option<String>,
         new: String,
     },
+    Terminal(String),
 }
 
 /// The reported fields of a tool call.
@@ -420,6 +421,9 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
                             .map(str::to_owned),
                         new: item.get("newText").and_then(Value::as_str)?.to_owned(),
                     }),
+                    "terminal" => Some(Content::Terminal(
+                        item.get("terminalId").and_then(Value::as_str)?.to_owned(),
+                    )),
                     _ => None,
                 })
                 .collect()
@@ -972,6 +976,108 @@ pub fn run_mock_agent() {
                     let first = content.lines().next().unwrap_or("").to_owned();
                     chunk(&mut out, &session, &format!(" Read: {first}."));
                 }
+                if prompt.contains("ACP_TERMINAL") {
+                    let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+                        ("cmd", vec!["/C", "echo hello"])
+                    } else {
+                        ("sh", vec!["-c", "echo hello"])
+                    };
+                    let rid = next_id;
+                    next_id += 1;
+                    send(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "terminal/create",
+                            "params": {
+                                "sessionId": session,
+                                "command": program,
+                                "args": args,
+                                "cwd": cwd
+                            }
+                        }),
+                    );
+                    let created = wait_reply(&mut reader, rid, &log);
+                    log(&format!("terminal create: {created}"));
+                    let terminal_id = created
+                        .pointer("/result/terminalId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if terminal_id.is_empty() {
+                        chunk(&mut out, &session, " Terminal create failed.");
+                    } else {
+                        update(
+                            &mut out,
+                            &session,
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_terminal",
+                                "title": "Run terminal command",
+                                "kind": "execute",
+                                "status": "in_progress",
+                                "rawInput": { "command": "echo hello" },
+                                "content": [{ "type": "terminal", "terminalId": terminal_id }]
+                            }),
+                        );
+                        let wait_rid = next_id;
+                        next_id += 1;
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": wait_rid,
+                                "method": "terminal/wait_for_exit",
+                                "params": { "sessionId": session, "terminalId": terminal_id }
+                            }),
+                        );
+                        let waited = wait_reply(&mut reader, wait_rid, &log);
+                        log(&format!("terminal wait: {waited}"));
+                        let code = waited.pointer("/result/exitCode").and_then(Value::as_i64);
+                        let output_rid = next_id;
+                        next_id += 1;
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": output_rid,
+                                "method": "terminal/output",
+                                "params": { "sessionId": session, "terminalId": terminal_id }
+                            }),
+                        );
+                        let output = wait_reply(&mut reader, output_rid, &log);
+                        log(&format!("terminal output: {output}"));
+                        let text = output
+                            .pointer("/result/output")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let release_rid = next_id;
+                        next_id += 1;
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": release_rid,
+                                "method": "terminal/release",
+                                "params": { "sessionId": session, "terminalId": terminal_id }
+                            }),
+                        );
+                        let released = wait_reply(&mut reader, release_rid, &log);
+                        log(&format!("terminal release: {released}"));
+                        let released_ok = released.get("error").is_none();
+                        let exit_text = code.map_or_else(|| "null".to_owned(), |c| c.to_string());
+                        chunk(
+                            &mut out,
+                            &session,
+                            &format!(
+                                " Terminal exit: {exit_text}, output: {text}, released: {released_ok}."
+                            ),
+                        );
+                    }
+                }
                 chunk(&mut out, &session, " Done.");
                 reply(&mut out, &id, json!({ "stopReason": "end_turn" }));
             }
@@ -1035,6 +1141,18 @@ mod tests {
                 old: Some("a".into()),
                 new: "b".into()
             }
+        );
+
+        let Update::Tool(terminal) = update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "content": [{ "type": "terminal", "terminalId": "term-1" }]
+        })) else {
+            panic!("expected terminal tool update");
+        };
+        assert_eq!(
+            terminal.content,
+            Some(vec![Content::Terminal("term-1".into())])
         );
 
         let (tool, options) = permission_request(&json!({

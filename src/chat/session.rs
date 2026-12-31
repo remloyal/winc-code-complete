@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::autocomplete::generate::TokenUsage;
+use crate::chat::image::ImageAttachment;
 use crate::rpc::Position;
 
 const MAX_CONVERSATIONS: usize = 20;
@@ -42,6 +43,12 @@ pub struct ChatMessage {
     /// Token usage reported for this assistant reply (not sent to the model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Images attached to a user message (OpenAI/Anthropic multimodal content).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+    /// Model that produced this assistant reply (for cost estimates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl ChatMessage {
@@ -52,6 +59,8 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             usage: None,
+            images: Vec::new(),
+            model: None,
         }
     }
 
@@ -62,6 +71,8 @@ impl ChatMessage {
             tool_calls,
             tool_call_id: None,
             usage: None,
+            images: Vec::new(),
+            model: None,
         }
     }
 
@@ -72,11 +83,14 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.to_owned()),
             usage: None,
+            images: Vec::new(),
+            model: None,
         }
     }
 
     /// OpenAI/Ollama wire shape. Assistant messages with tool calls carry `content: null`
-    /// when they have no prose; tool messages carry `tool_call_id`.
+    /// when they have no prose; tool messages carry `tool_call_id`. User messages with
+    /// images become a content array with `text` and `image_url` parts.
     pub fn to_wire(&self) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("role".to_owned(), json!(self.role));
@@ -98,6 +112,18 @@ impl ChatMessage {
                 })
                 .collect();
             map.insert("tool_calls".to_owned(), Value::Array(calls));
+        } else if !self.images.is_empty() && self.role == "user" {
+            let mut parts = vec![json!({ "type": "text", "text": self.content })];
+            for image in &self.images {
+                match image.openai_part() {
+                    Ok(part) => parts.push(part),
+                    Err(err) => parts.push(json!({
+                        "type": "text",
+                        "text": format!("[image unavailable: {} ({err})]", image.name)
+                    })),
+                }
+            }
+            map.insert("content".to_owned(), Value::Array(parts));
         } else {
             map.insert("content".to_owned(), json!(self.content));
         }
@@ -147,6 +173,8 @@ pub struct ChatSession {
     next_id: u64,
     pub draft: String,
     pub attached: Vec<ContextItem>,
+    /// Images attached to the next user message (not persisted until sent).
+    pub attached_images: Vec<ImageAttachment>,
     pub streaming: bool,
     pub stream_buf: String,
     pub last_error: Option<String>,
@@ -178,6 +206,7 @@ impl ChatSession {
             next_id: 1,
             draft: String::new(),
             attached: Vec::new(),
+            attached_images: Vec::new(),
             streaming: false,
             stream_buf: String::new(),
             last_error: None,
@@ -234,6 +263,7 @@ impl ChatSession {
         }
         self.push_empty_conversation();
         self.attached.clear();
+        self.attached_images.clear();
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
@@ -253,6 +283,7 @@ impl ChatSession {
         {
             self.active = idx;
             self.attached.clear();
+            self.attached_images.clear();
             self.last_error = None;
             self.notice = None;
             self.pending_delete = None;
@@ -268,6 +299,7 @@ impl ChatSession {
         conv.messages.clear();
         conv.summary = None;
         self.attached.clear();
+        self.attached_images.clear();
         self.draft.clear();
         self.last_error = None;
         self.notice = None;
@@ -381,7 +413,13 @@ impl ChatSession {
     }
 
     /// Attaches usage to the most recent assistant message (after a reply/tool call was pushed).
+    #[allow(dead_code)]
     pub fn set_last_usage(&mut self, usage: TokenUsage) {
+        self.set_last_usage_with_model(usage, None);
+    }
+
+    /// Same as [`Self::set_last_usage`], also recording the model that produced the reply.
+    pub fn set_last_usage_with_model(&mut self, usage: TokenUsage, model: Option<String>) {
         let conv = self.current_mut();
         if let Some(msg) = conv
             .messages
@@ -389,6 +427,9 @@ impl ChatSession {
             .filter(|msg| msg.role == "assistant")
         {
             msg.usage = Some(usage);
+            if model.is_some() {
+                msg.model = model;
+            }
             conv.updated_at = unix_millis();
         }
         self.save();
@@ -415,6 +456,31 @@ impl ChatSession {
         }
     }
 
+    pub fn attach_image(&mut self, image: ImageAttachment) -> Result<(), String> {
+        if self.attached_images.len() >= crate::chat::image::MAX_IMAGES_PER_MESSAGE {
+            return Err(format!(
+                "at most {} images per message",
+                crate::chat::image::MAX_IMAGES_PER_MESSAGE
+            ));
+        }
+        if self
+            .attached_images
+            .iter()
+            .any(|existing| existing.path.eq_ignore_ascii_case(&image.path))
+        {
+            return Ok(());
+        }
+        self.attached_images.push(image);
+        self.notice = None;
+        Ok(())
+    }
+
+    pub fn remove_image(&mut self, index: usize) {
+        if index < self.attached_images.len() {
+            self.attached_images.remove(index);
+        }
+    }
+
     /// Appends the user turn (expanding a built-in slash command), clears the draft and
     /// returns `(expanded_text, attached_context)` so the caller can assemble model messages.
     #[cfg(test)]
@@ -434,9 +500,10 @@ impl ChatSession {
         }
         let expanded = crate::chat::commands::expand_slash_command(raw, custom);
         let context = std::mem::take(&mut self.attached);
-        self.current_mut()
-            .messages
-            .push(ChatMessage::new("user", expanded.clone()));
+        let images = std::mem::take(&mut self.attached_images);
+        let mut user_message = ChatMessage::new("user", expanded.clone());
+        user_message.images = images;
+        self.current_mut().messages.push(user_message);
         if self.current().messages.len() == 1 {
             self.current_mut().title = short_title(&expanded);
         }
@@ -481,7 +548,9 @@ impl ChatSession {
         }
         let msgs = &mut self.current_mut().messages;
         let text = msgs.get(idx).filter(|m| m.role == "user")?.content.clone();
+        let images = msgs.get(idx).map(|m| m.images.clone()).unwrap_or_default();
         msgs.truncate(idx);
+        self.attached_images = images;
         self.current_mut().updated_at = unix_millis();
         self.last_error = None;
         self.notice = None;

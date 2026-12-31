@@ -5,10 +5,12 @@ use serde_json::Value;
 pub const DEEPSEEK_DEFAULT_BASE: &str = "https://api.deepseek.com/beta";
 pub const CODESTRAL_DEFAULT_BASE: &str = "https://api.mistral.ai/v1";
 pub const OLLAMA_DEFAULT_BASE: &str = "http://localhost:11434";
+pub const ANTHROPIC_DEFAULT_BASE: &str = "https://api.anthropic.com/v1";
 
 pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
 pub const CODESTRAL_DEFAULT_MODEL: &str = "codestral-latest";
 pub const OLLAMA_DEFAULT_MODEL: &str = "qwen2.5-coder:7b";
+pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -16,6 +18,7 @@ pub enum Provider {
     Codestral,
     Ollama,
     Custom,
+    Anthropic,
 }
 
 impl Provider {
@@ -24,6 +27,7 @@ impl Provider {
             "codestral" | "mistral" => Self::Codestral,
             "ollama" => Self::Ollama,
             "custom" => Self::Custom,
+            "anthropic" | "claude" => Self::Anthropic,
             _ => Self::DeepSeek,
         }
     }
@@ -34,6 +38,7 @@ impl Provider {
             Self::Codestral => "codestral",
             Self::Ollama => "ollama",
             Self::Custom => "custom",
+            Self::Anthropic => "anthropic",
         }
     }
 
@@ -43,11 +48,12 @@ impl Provider {
             Self::Codestral => "Codestral",
             Self::Ollama => "Ollama",
             Self::Custom => "Custom",
+            Self::Anthropic => "Anthropic",
         }
     }
 
     pub fn requires_api_key(self) -> bool {
-        matches!(self, Self::DeepSeek | Self::Codestral)
+        matches!(self, Self::DeepSeek | Self::Codestral | Self::Anthropic)
     }
 
     /// Keychain secret key for this provider, or `None` for Ollama (never reads a key).
@@ -56,6 +62,7 @@ impl Provider {
             Self::DeepSeek => Some("deepseekApiKey"),
             Self::Codestral => Some("codestralApiKey"),
             Self::Custom => Some("customApiKey"),
+            Self::Anthropic => Some("anthropicApiKey"),
             Self::Ollama => None,
         }
     }
@@ -65,6 +72,7 @@ impl Provider {
             Self::DeepSeek => Some(DEEPSEEK_DEFAULT_MODEL),
             Self::Codestral => Some(CODESTRAL_DEFAULT_MODEL),
             Self::Ollama => Some(OLLAMA_DEFAULT_MODEL),
+            Self::Anthropic => Some(ANTHROPIC_DEFAULT_MODEL),
             Self::Custom => None,
         }
     }
@@ -341,6 +349,13 @@ impl PluginConfig {
                     Some(&self.base_url)
                 }
             }
+            Provider::Anthropic => {
+                if self.base_url.is_empty() {
+                    Some(ANTHROPIC_DEFAULT_BASE)
+                } else {
+                    Some(&self.base_url)
+                }
+            }
             Provider::Custom => (!self.base_url.is_empty()).then_some(self.base_url.as_str()),
         }
     }
@@ -405,7 +420,12 @@ impl PluginConfig {
 }
 
 /// Secret setting keys declared as `secret` in plugin.json; a role config `apiKey` must name one.
-pub const ALLOWED_SECRET_KEYS: &[&str] = &["deepseekApiKey", "codestralApiKey", "customApiKey"];
+pub const ALLOWED_SECRET_KEYS: &[&str] = &[
+    "deepseekApiKey",
+    "codestralApiKey",
+    "customApiKey",
+    "anthropicApiKey",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleModel {
@@ -522,6 +542,19 @@ mod tests {
             PluginConfig::from_settings(&json!({ "provider": "ollama" })).config_issue(false),
             None
         );
+        assert_eq!(Provider::parse("anthropic"), Provider::Anthropic);
+        assert_eq!(
+            Provider::Anthropic.api_key_secret_key(),
+            Some("anthropicApiKey")
+        );
+        let anthropic = PluginConfig::from_settings(&json!({ "provider": "anthropic" }));
+        assert_eq!(anthropic.effective_base_url(), Some(ANTHROPIC_DEFAULT_BASE));
+        assert_eq!(
+            anthropic.config_issue(false),
+            Some(ConfigIssue::MissingApiKey)
+        );
+        assert_eq!(anthropic.config_issue(true), None);
+        assert!(ALLOWED_SECRET_KEYS.contains(&"anthropicApiKey"));
 
         let cfg = PluginConfig::from_settings(&json!({
             "provider": "custom",
