@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.12
+
+### Streamable HTTP MCP transport
+- MCP configs in `.winc-complete/mcp.json` (or `.mcp.json`) now accept remote Streamable HTTP servers with `url` (or `serverUrl`) and optional `headers` (`type: "http"` optional); stdio `command` entries continue to work as before.
+- The HTTP transport runs on a dedicated worker thread and speaks MCP Streamable HTTP: JSON-RPC POSTs with `Content-Type: application/json` and `Accept: application/json, text/event-stream`, captures `Mcp-Session-Id` from responses and sends it (plus `MCP-Protocol-Version` after initialize) on later requests, and accepts both `application/json` replies and `text/event-stream` responses (ignoring unrelated SSE events until the matching JSON-RPC id). Notifications such as `notifications/initialized` are POSTed and expected to return 2xx (e.g. 202).
+- Workspace connection logs now include the transport (`initialized (http)` / `initialized (stdio)`).
+- Legacy HTTP+SSE-only servers (GET stream handshake) are still not supported; invalid/non-http URLs are ignored or reported as connection warnings.
+- Tests: config parsing tests for `url`/`serverUrl`/`headers`/invalid scheme; new async unit test with a local mock Streamable HTTP server covering initialize over JSON + session id, initialized notification, `tools/list` over SSE (with an unrelated SSE event first), and `tools/call`.
+
 ## 0.0.11
 
 ### Line-range file mentions and per-reply token details

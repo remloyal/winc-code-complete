@@ -1,6 +1,6 @@
-//! Minimal Model Context Protocol (MCP) stdio client for the built-in Agent:
-//! loads workspace server configs, performs the initialize/tools/list handshake and
-//! exposes/calls MCP tools.
+//! Model Context Protocol (MCP) client for the built-in Agent: loads workspace server
+//! configs (stdio commands and Streamable HTTP URLs), performs the initialize/tools/list
+//! handshake and exposes/calls MCP tools.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,11 +12,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::acp::{launch_for_program, Launch};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STDERR_TAIL: usize = 8 * 1024;
@@ -27,6 +29,19 @@ pub struct McpServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Streamable HTTP endpoint; when set, `command`/`args`/`env` are unused.
+    pub url: Option<String>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl McpServerConfig {
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
+    pub fn endpoint_label(&self) -> &str {
+        self.url.as_deref().unwrap_or(&self.command)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +58,7 @@ type Pending = Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>;
 pub type McpConnections = Vec<(String, Arc<McpConnection>)>;
 type RawTool = (String, String, Value);
 
-pub struct McpConnection {
+pub struct StdioConnection {
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     next: AtomicU64,
@@ -52,15 +67,15 @@ pub struct McpConnection {
     errors: Mutex<String>,
 }
 
-impl std::fmt::Debug for McpConnection {
+impl std::fmt::Debug for StdioConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpConnection")
+        f.debug_struct("StdioConnection")
             .field("stopped", &self.stopped.load(Ordering::Acquire))
             .finish()
     }
 }
 
-impl McpConnection {
+impl StdioConnection {
     pub fn spawn(launch: &Launch, cwd: &str) -> Result<Arc<Self>, String> {
         let mut command = Command::new(&launch.program);
         command
@@ -230,14 +245,6 @@ impl McpConnection {
         }
     }
 
-    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
-        self.request(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-            CALL_TIMEOUT,
-        )
-    }
-
     pub fn stop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -261,6 +268,494 @@ impl McpConnection {
             .trim()
             .to_owned()
     }
+}
+
+/// A live MCP server connection: either a spawned stdio process or a Streamable HTTP
+/// endpoint handled by a dedicated worker thread.
+pub enum McpConnection {
+    Stdio(Arc<StdioConnection>),
+    Http(Arc<HttpConnection>),
+}
+
+impl std::fmt::Debug for McpConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio(conn) => conn.fmt(f),
+            Self::Http(conn) => conn.fmt(f),
+        }
+    }
+}
+
+impl McpConnection {
+    fn spawn(launch: &Launch, cwd: &str) -> Result<Arc<Self>, String> {
+        StdioConnection::spawn(launch, cwd).map(|conn| Arc::new(Self::Stdio(conn)))
+    }
+
+    fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+        HttpConnection::connect(url, headers).map(|conn| Arc::new(Self::Http(conn)))
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        match self {
+            Self::Stdio(conn) => conn.notify(method, params),
+            Self::Http(conn) => conn.notify(method, params),
+        }
+    }
+
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        match self {
+            Self::Stdio(conn) => conn.request(method, params, timeout),
+            Self::Http(conn) => conn.request(method, params, timeout),
+        }
+    }
+
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+            CALL_TIMEOUT,
+        )
+    }
+
+    pub fn stop(&self) {
+        match self {
+            Self::Stdio(conn) => conn.stop(),
+            Self::Http(conn) => conn.stop(),
+        }
+    }
+
+    pub fn error_output(&self) -> String {
+        match self {
+            Self::Stdio(conn) => conn.error_output(),
+            Self::Http(conn) => conn.error_output(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HttpState {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+enum HttpCommand {
+    Request {
+        id: u64,
+        method: String,
+        params: Value,
+        timeout: Duration,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
+    Notify {
+        method: String,
+        params: Value,
+        timeout: Duration,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Stop,
+}
+
+pub struct HttpConnection {
+    tx: Mutex<Option<mpsc::Sender<HttpCommand>>>,
+    next: AtomicU64,
+    stopped: AtomicBool,
+    errors: Arc<Mutex<String>>,
+}
+
+impl std::fmt::Debug for HttpConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpConnection")
+            .field("stopped", &self.stopped.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl HttpConnection {
+    fn connect(url: &str, headers: &[(String, String)]) -> Result<Arc<Self>, String> {
+        let parsed =
+            reqwest::Url::parse(url).map_err(|e| format!("invalid MCP URL `{url}`: {e}"))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(format!(
+                    "unsupported MCP URL scheme `{other}` (expected http or https)"
+                ))
+            }
+        }
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<HttpCommand>();
+        let url = url.to_owned();
+        let headers = headers.to_vec();
+        let errors = Arc::new(Mutex::new(String::new()));
+        let worker_errors = errors.clone();
+        thread::Builder::new()
+            .name("mcp-http".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("runtime: {err}")));
+                        return;
+                    }
+                };
+                let client = match rt.block_on(async {
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(10))
+                        .build()
+                }) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("http client: {err}")));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let endpoint = HttpEndpoint {
+                    client: &client,
+                    url: &url,
+                    headers: &headers,
+                };
+                let mut state = HttpState::default();
+                while let Ok(command) = cmd_rx.recv() {
+                    match command {
+                        HttpCommand::Stop => break,
+                        HttpCommand::Request {
+                            id,
+                            method,
+                            params,
+                            timeout,
+                            reply,
+                        } => {
+                            let result = rt.block_on(http_rpc(
+                                &endpoint,
+                                &mut state,
+                                Some(id),
+                                &method,
+                                params,
+                                timeout,
+                            ));
+                            if let Err(err) = &result {
+                                record_http_error(&worker_errors, err);
+                            }
+                            let _ = reply.send(result);
+                        }
+                        HttpCommand::Notify {
+                            method,
+                            params,
+                            timeout,
+                            reply,
+                        } => {
+                            let result = rt
+                                .block_on(http_rpc(
+                                    &endpoint, &mut state, None, &method, params, timeout,
+                                ))
+                                .map(|_| ());
+                            if let Err(err) = &result {
+                                record_http_error(&worker_errors, err);
+                            }
+                            let _ = reply.send(result);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn MCP HTTP worker: {e}"))?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err("MCP HTTP worker failed to start".to_owned()),
+        }
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(cmd_tx)),
+            next: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            errors,
+        }))
+    }
+
+    fn send_command(&self, command: HttpCommand) -> Result<(), String> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("MCP server stopped".to_owned());
+        }
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx
+                .send(command)
+                .map_err(|_| "MCP HTTP worker stopped".to_owned()),
+            None => Err("MCP server stopped".to_owned()),
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.send_command(HttpCommand::Notify {
+            method: method.to_owned(),
+            params,
+            timeout: HANDSHAKE_TIMEOUT,
+            reply,
+        })?;
+        match rx.recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "MCP request `{method}` timed out after {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("MCP HTTP worker stopped".to_owned()),
+        }
+    }
+
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (reply, rx) = mpsc::channel();
+        self.send_command(HttpCommand::Request {
+            id,
+            method: method.to_owned(),
+            params,
+            timeout,
+            reply,
+        })?;
+        match rx.recv_timeout(timeout + Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "MCP request `{method}` timed out after {}s",
+                timeout.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("MCP HTTP worker stopped".to_owned()),
+        }
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(HttpCommand::Stop);
+        }
+    }
+
+    pub fn error_output(&self) -> String {
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim()
+            .to_owned()
+    }
+}
+
+fn record_http_error(errors: &Mutex<String>, message: &str) {
+    let mut tail = errors.lock().unwrap_or_else(|e| e.into_inner());
+    if !tail.is_empty() {
+        tail.push('\n');
+    }
+    tail.push_str(message);
+    if tail.len() > MAX_STDERR_TAIL {
+        let mut cut = tail.len() - MAX_STDERR_TAIL;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+struct HttpEndpoint<'a> {
+    client: &'a reqwest::Client,
+    url: &'a str,
+    headers: &'a [(String, String)],
+}
+
+async fn http_rpc(
+    endpoint: &HttpEndpoint<'_>,
+    state: &mut HttpState,
+    id: Option<u64>,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+    if let Some(id) = id {
+        message["id"] = json!(id);
+    }
+    let body = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+    let mut builder = endpoint
+        .client
+        .post(endpoint.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .timeout(timeout)
+        .body(body);
+    if let Some(session) = &state.session_id {
+        builder = builder.header("Mcp-Session-Id", session);
+    }
+    if let Some(version) = &state.protocol_version {
+        builder = builder.header("MCP-Protocol-Version", version);
+    }
+    for (key, value) in endpoint.headers {
+        if !key.eq_ignore_ascii_case("content-type") && !key.eq_ignore_ascii_case("accept") {
+            builder = builder.header(key, value);
+        }
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| format!("MCP HTTP request `{method}` failed: {e}"))?;
+    let status = response.status();
+    if let Some(session) = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        state.session_id = Some(session.to_owned());
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "MCP HTTP {status}: {}",
+            clip_text(body.trim(), 500)
+        ));
+    }
+    let Some(id) = id else {
+        return Ok(Value::Null);
+    };
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let value = if content_type.contains("text/event-stream") {
+        read_sse_response(response, id, method, timeout).await?
+    } else {
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("MCP HTTP read `{method}` failed: {e}"))?;
+        parse_jsonrpc_response(&text, id, method)?
+    };
+    if method == "initialize" {
+        state.protocol_version = Some(
+            value
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05")
+                .to_owned(),
+        );
+    }
+    Ok(value)
+}
+
+async fn read_sse_response(
+    response: reqwest::Response,
+    target_id: u64,
+    method: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let fut = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("MCP HTTP stream `{method}` failed: {e}"))?;
+            total += chunk.len();
+            if total > MAX_HTTP_RESPONSE_BYTES {
+                return Err(format!("MCP HTTP `{method}` response is too large"));
+            }
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|&byte| byte == b'\n') {
+                let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    if let Some(result) = take_sse_event(&mut data_lines, target_id) {
+                        return result;
+                    }
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim_start().to_owned());
+                }
+            }
+        }
+        if !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            if let Some(rest) = line.trim_end_matches(['\r', '\n']).strip_prefix("data:") {
+                data_lines.push(rest.trim_start().to_owned());
+            }
+        }
+        if let Some(result) = take_sse_event(&mut data_lines, target_id) {
+            return result;
+        }
+        Err(format!(
+            "MCP HTTP `{method}` SSE stream ended without a response"
+        ))
+    };
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        format!(
+            "MCP request `{method}` timed out after {}s",
+            timeout.as_secs()
+        )
+    })?
+}
+
+fn take_sse_event(data_lines: &mut Vec<String>, target_id: u64) -> Option<Result<Value, String>> {
+    if data_lines.is_empty() {
+        return None;
+    }
+    let data = data_lines.join("\n");
+    data_lines.clear();
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return None;
+    };
+    find_response(&value, target_id)
+}
+
+fn parse_jsonrpc_response(text: &str, id: u64, method: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Err(format!("MCP HTTP `{method}` returned an empty response"));
+    }
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("MCP HTTP `{method}` returned invalid JSON: {e}"))?;
+    find_response(&value, id).ok_or_else(|| {
+        format!(
+            "MCP HTTP `{method}` response missing id {id}: {}",
+            clip_text(text.trim(), 300)
+        )
+    })?
+}
+
+fn find_response(value: &Value, id: u64) -> Option<Result<Value, String>> {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(result) = find_response(item, id) {
+                return Some(result);
+            }
+        }
+        return None;
+    }
+    let message_id = value.get("id").and_then(Value::as_u64)?;
+    if message_id != id || value.get("method").is_some() {
+        return None;
+    }
+    Some(if let Some(error) = value.get("error") {
+        Err(error_message(error))
+    } else {
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+    })
+}
+
+fn clip_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn error_message(error: &Value) -> String {
@@ -301,13 +796,53 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        // Only stdio servers (command) are supported; HTTP/SSE entries are skipped.
-        let Some(command) = obj
+        let kind = obj
+            .get("type")
+            .or_else(|| obj.get("transport"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let command = obj
             .get("command")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|command| !command.is_empty())
-        else {
+            .map(str::to_owned);
+        let url = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+        let headers = obj
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|map| {
+                let mut headers: Vec<(String, String)> = map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value_text(value)))
+                    .filter(|(_, value)| !value.is_empty())
+                    .collect();
+                headers.sort_by(|a, b| a.0.cmp(&b.0));
+                headers
+            })
+            .unwrap_or_default();
+        let explicit_http = kind.contains("http") || kind == "sse";
+        if let Some(url) = url.filter(|_| command.is_none() || explicit_http) {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                out.push(McpServerConfig {
+                    name: name.clone(),
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                    url: Some(url),
+                    headers,
+                });
+            }
+            continue;
+        }
+        let Some(command) = command else {
             continue;
         };
         let args = obj
@@ -332,9 +867,11 @@ pub fn parse_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String> {
             .unwrap_or_default();
         out.push(McpServerConfig {
             name: name.clone(),
-            command: command.to_owned(),
+            command,
             args,
             env,
+            url: None,
+            headers: Vec::new(),
         });
     }
     Ok(out)
@@ -481,7 +1018,7 @@ pub fn connect_servers(configs: &[McpServerConfig], cwd: &Path) -> (McpConnectio
                 "mcp server `{}` failed: {} ({})",
                 config.name,
                 error,
-                config.command
+                config.endpoint_label()
             ),
         }
     }
@@ -492,9 +1029,12 @@ fn connect_one(
     config: &McpServerConfig,
     cwd: &str,
 ) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
-    let launch = launch_for_program(&config.command, &config.args, config.env.clone())?;
-    let connection =
-        McpConnection::spawn(&launch, cwd).map_err(|e| format!("spawn failed: {e}"))?;
+    let connection = if let Some(url) = &config.url {
+        McpConnection::connect_http(url, &config.headers)?
+    } else {
+        let launch = launch_for_program(&config.command, &config.args, config.env.clone())?;
+        McpConnection::spawn(&launch, cwd).map_err(|e| format!("spawn failed: {e}"))?
+    };
     let init = match connection.request(
         "initialize",
         json!({
@@ -519,8 +1059,9 @@ fn connect_one(
         }
     };
     crate::log_debug!(
-        "mcp server `{}` initialized: protocol={}",
+        "mcp server `{}` initialized ({}): protocol={}",
         config.name,
+        if config.is_http() { "http" } else { "stdio" },
         init.get("protocolVersion")
             .and_then(Value::as_str)
             .unwrap_or("?")
@@ -718,16 +1259,21 @@ mod tests {
             r#"{
               "mcpServers": {
                 "fs server": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "env": { "TOKEN": "abc", "N": 3 } },
-                "remote": { "url": "https://example.com/mcp" },
+                "remote": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer abc" } },
+                "typed": { "type": "http", "serverUrl": "http://localhost:9000/mcp" },
+                "bad url": { "url": "ftp://example.com/mcp" },
                 "broken": { "args": ["x"] }
               }
             }"#,
         )
         .unwrap();
         let configs = load_configs(&root).unwrap();
-        assert_eq!(configs.len(), 1);
-        let fs_server = &configs[0];
-        assert_eq!(fs_server.name, "fs server");
+        assert_eq!(configs.len(), 3);
+        let fs_server = configs
+            .iter()
+            .find(|config| config.name == "fs server")
+            .unwrap();
+        assert!(!fs_server.is_http());
         assert_eq!(fs_server.command, "npx");
         assert_eq!(fs_server.args.len(), 3);
         assert_eq!(
@@ -737,8 +1283,234 @@ mod tests {
                 ("TOKEN".to_owned(), "abc".to_owned())
             ]
         );
+        let remote = configs
+            .iter()
+            .find(|config| config.name == "remote")
+            .unwrap();
+        assert!(remote.is_http());
+        assert_eq!(remote.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            remote.headers,
+            vec![("Authorization".to_owned(), "Bearer abc".to_owned())]
+        );
+        assert_eq!(remote.endpoint_label(), "https://example.com/mcp");
+        let typed = configs
+            .iter()
+            .find(|config| config.name == "typed")
+            .unwrap();
+        assert_eq!(typed.url.as_deref(), Some("http://localhost:9000/mcp"));
+        assert!(!configs.iter().any(|config| config.name == "bad url"));
         assert!(parse_config_file(&root.join("missing.json")).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_length {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        Some((headers, String::from_utf8_lossy(&body).to_string()))
+    }
+
+    #[tokio::test]
+    async fn streamable_http_handshake_and_tool_call() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+        let seen_server = seen.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((headers, body)) = read_http_request(&mut socket).await else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                let method = message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push((headers, method.clone(), message.clone()));
+                let response = match method.as_str() {
+                    "initialize" => {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "http-mock", "version": "1.0.0" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    "tools/list" => {
+                        let event = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "echo",
+                                        "description": "Echo supplied text back.",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "text": { "type": "string" } }
+                                        }
+                                    },
+                                    {
+                                        "name": "add",
+                                        "description": "Add two numbers.",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    }
+                                ]
+                            }
+                        });
+                        let body = format!(
+                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\nevent: message\ndata: {event}\n\n"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "tools/call" => {
+                        let name = message
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let text = if name == "echo" {
+                            format!(
+                                "echo: {}",
+                                message
+                                    .pointer("/params/arguments/text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                            )
+                        } else {
+                            "ok".to_owned()
+                        };
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": text }] }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let config = McpServerConfig {
+            name: "remote".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: vec![("Authorization".into(), "Bearer test".into())],
+        };
+        let (connections, tools) =
+            tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
+                .await
+                .unwrap();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].exposed_name, "mcp__remote__echo");
+        let connection = connections[0].1.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            connection.call_tool("echo", json!({ "text": "hi" }))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(format_tool_result(&result).unwrap(), "echo: hi");
+        connections[0].1.stop();
+        server.abort();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let request_headers = |method: &str| {
+            seen.iter()
+                .find(|(_, name, _)| name == method)
+                .map(|(headers, _, _)| headers.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let initialize = request_headers("initialize");
+        assert!(initialize.contains("authorization: bearer test"));
+        assert!(!initialize.contains("mcp-session-id"));
+        assert!(!initialize.contains("mcp-protocol-version"));
+        let notification = request_headers("notifications/initialized");
+        assert!(notification.contains("mcp-session-id: sess-123"));
+        assert!(notification.contains("mcp-protocol-version: 2025-03-26"));
+        let list = request_headers("tools/list");
+        assert!(list.contains("mcp-session-id: sess-123"));
+        assert!(list.contains("mcp-protocol-version: 2025-03-26"));
+        let call = seen
+            .iter()
+            .find(|(_, name, _)| name == "tools/call")
+            .unwrap();
+        assert_eq!(
+            call.2.pointer("/params/name").and_then(Value::as_str),
+            Some("echo")
+        );
     }
 
     #[test]

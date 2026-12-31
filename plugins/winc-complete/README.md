@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.11): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, agent web fetch + task list, chat-completions fallback for custom FIM gateways, chat compaction + history export, MCP tool support, LSP-backed `@symbol:` resolution, line-range `@file:` mentions, and per-reply token/cache usage details.
+> Development preview (`remloyal.winc-complete`, v0.0.12): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, agent web fetch + task list, chat-completions fallback for custom FIM gateways, chat compaction + history export, MCP tools (stdio + Streamable HTTP), LSP-backed `@symbol:` resolution, line-range `@file:` mentions, and per-reply token/cache usage details.
 
 ## Features
 
@@ -90,7 +90,7 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 - Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
 - The panel shows a **Todo** card at the top of the chat when the agent uses `update_todo` (or an ACP agent sends a `plan` update), with progress (`1/3`), `✓` / `◐` / `○` status marks and a **Clear** button; the list resets on new/clear/conversation or mode switch.
 - `fetch_url` asks for approval with a `GET <url>` preview; after approval the page/API text is returned to the model (never put secrets in URLs). HTML scripts/styles are stripped and the output is truncated.
-- **MCP tools**: configure stdio Model Context Protocol servers in `.winc-complete/mcp.json` (or `.mcp.json`) in the workspace root:
+- **MCP tools**: configure stdio servers (`command`/`args`/`env`) or Streamable HTTP servers (`url`/`serverUrl`, optional `headers`, optional `type: "http"`) in `.winc-complete/mcp.json` (or `.mcp.json`) in the workspace root:
 
 ```json
 {
@@ -99,12 +99,17 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
       "env": {}
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
     }
   }
 }
 ```
 
-  On workspace load the plugin connects each server, runs `initialize` and `tools/list`, and exposes its tools to the built-in Agent as `mcp__<server>__<tool>` with their input schemas. Every MCP tool call requires approval (the card shows `mcp <server>/<tool>` and the arguments) and runs with a 30s timeout; results are returned to the model. HTTP/SSE-only entries are ignored, and server processes are stopped when the workspace changes or Winc exits.
+  On workspace load the plugin connects each server, runs `initialize` and `tools/list`, and exposes its tools to the built-in Agent as `mcp__<server>__<tool>` with their input schemas. Every MCP tool call requires approval (the card shows `mcp <server>/<tool>` and the arguments) and runs with a 30s timeout; results are returned to the model. HTTP servers use the Streamable HTTP transport (JSON-RPC POSTs, `application/json` or `text/event-stream` replies, `Mcp-Session-Id` and `MCP-Protocol-Version` headers); legacy HTTP+SSE-only endpoints (GET stream handshake) are not supported. Connections are stopped when the workspace changes or Winc exits.
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
 - This adds broad `process` permission so approved `run_command` calls can run; commands only execute after your approval.
 
