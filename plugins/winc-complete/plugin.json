@@ -3,10 +3,10 @@
   "manifestVersion": 1,
   "type": "code",
   "license": "MIT",
-  "id": "dev.winc-complete",
+  "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.7.0",
+  "version": "0.0.1",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -207,20 +207,20 @@
     "keybindings": [
       {
         "key": "alt+\\",
-        "command": "main:dev.winc-complete.trigger"
+        "command": "main:remloyal.winc-complete.trigger"
       },
       {
         "key": "alt+shift+i",
-        "command": "main:dev.winc-complete.toggle"
+        "command": "main:remloyal.winc-complete.toggle"
       },
       {
         "key": "ctrl+alt+c",
-        "command": "page:dev.winc-complete.chat"
+        "command": "page:remloyal.winc-complete.chat"
       }
     ],
     "buttons": [
       {
-        "command": "page:dev.winc-complete.chat",
+        "command": "page:remloyal.winc-complete.chat",
         "where": "tabBar",
         "title": "%button.chat.title%",
         "icon": "icons/winc-complete.svg"
@@ -236,17 +236,17 @@
     ],
     "menus": [
       {
-        "command": "main:dev.winc-complete.add-selection",
+        "command": "main:remloyal.winc-complete.add-selection",
         "where": ["selection"],
         "title": "%menu.addSelection.title%"
       },
       {
-        "command": "main:dev.winc-complete.explain",
+        "command": "main:remloyal.winc-complete.explain",
         "where": ["selection"],
         "title": "%menu.explain.title%"
       },
       {
-        "command": "main:dev.winc-complete.fix",
+        "command": "main:remloyal.winc-complete.fix",
         "where": ["selection"],
         "title": "%menu.fix.title%"
       }

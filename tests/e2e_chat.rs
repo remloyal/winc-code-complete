@@ -255,7 +255,7 @@ async fn e2e_chat_render_stream_and_apply() {
                 "requests": ["winc/showPage", "winc/getEditor"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": {
                 "provider": "custom",
@@ -469,7 +469,7 @@ async fn e2e_chat_quick_actions_explain_and_fix_selection() {
                 "requests": ["winc/showPage", "winc/getEditor"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": {
                 "provider": "custom",
@@ -603,7 +603,7 @@ async fn e2e_chat_quick_action_without_show_page_notifies_instead() {
                 "requests": ["winc/getEditor"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": {
                 "provider": "custom",
@@ -728,7 +728,7 @@ async fn e2e_chat_mentions_usage_edit_and_history() {
                 "requests": ["winc/showPage"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": {
                 "provider": "custom",

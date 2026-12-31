@@ -164,7 +164,7 @@ fn initialize_params(settings: Value) -> Value {
             "notifications": ["winc/setGhostText"],
             "limits": { "ghostBytes": 16384, "ghostLines": 64 }
         },
-        "plugin": "dev.winc-complete",
+        "plugin": "remloyal.winc-complete",
         "locale": "en-US",
         "settings": settings,
         "workspace": { "path": "C:\\tmp\\proj" },

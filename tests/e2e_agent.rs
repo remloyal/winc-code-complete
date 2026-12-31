@@ -312,7 +312,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
                 "notifications": ["winc/setGhostText"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": {
                 "provider": "custom",
@@ -520,7 +520,7 @@ async fn start_agent_host(
                 "notifications": ["winc/setGhostText"],
                 "limits": { "ghostBytes": 16384, "ghostLines": 64 }
             },
-            "plugin": "dev.winc-complete",
+            "plugin": "remloyal.winc-complete",
             "locale": "en-US",
             "settings": settings,
             "workspace": { "path": root.to_string_lossy() },

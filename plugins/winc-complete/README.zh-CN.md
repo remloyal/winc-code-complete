@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`dev.winc-complete`，v0.7.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
+> 开发预览（`remloyal.winc-complete`，v0.0.1）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
 
 ## 功能
 
