@@ -26,6 +26,21 @@ pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
 
+pub const TEMPLATE_VALUES: &[&str] = &[
+    "auto",
+    "qwen-coder",
+    "deepseek",
+    "codestral",
+    "starcoder",
+    "codellama",
+    "codegemma",
+    "granite4",
+    "seed-coder",
+    "hole-filler",
+];
+pub const CONTEXT_SIZE_VALUES: &[&str] = &["compact", "balanced", "large"];
+pub const MULTILINE_VALUES: &[&str] = &["auto", "always", "never"];
+
 /// Snapshot of the active ACP session shown by the panel (modes, config options, commands and
 /// streaming thought text). Only present while an ACP session is ready in Agent mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -877,12 +892,49 @@ fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
     labels.iter().map(|s| (*s).to_owned()).collect()
 }
 
+fn template_labels(locale: UiLocale) -> Vec<String> {
+    let auto = match locale {
+        UiLocale::En => "Auto (match model name)",
+        UiLocale::Zh => "自动（按模型名匹配）",
+    };
+    let mut labels = vec![auto.to_owned()];
+    labels.extend(TEMPLATE_VALUES.iter().skip(1).map(|s| (*s).to_owned()));
+    labels
+}
+
+fn context_size_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Compact", "Balanced", "Large"],
+        UiLocale::Zh => &["精简", "均衡", "大"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn multiline_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Auto", "Always", "Never"],
+        UiLocale::Zh => &["自动", "始终", "从不"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
 fn field_group(label: &str, control: Value, hint: Option<&str>) -> Value {
     let mut children = vec![muted_text(label), control];
     if let Some(hint) = hint {
         children.push(muted_text(hint));
     }
     json!({ "type": "box", "gap": 2, "children": children })
+}
+
+fn settings_section(title: &str, body: Vec<Value>) -> Value {
+    let mut children = vec![bold_text(title)];
+    children.extend(body);
+    json!({
+        "type": "box",
+        "style": "surface",
+        "gap": 8,
+        "children": children
+    })
 }
 
 fn text_input(id: &str, value: &str, placeholder: &str) -> Value {
@@ -906,20 +958,20 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
     let mut children = Vec::new();
 
     let status_on = match locale {
-        UiLocale::En => "Using page overrides (saved locally, overrides Winc settings).",
-        UiLocale::Zh => "正在使用页面设置（保存在本机，覆盖 Winc 插件设置）。",
+        UiLocale::En => "Using page settings (saved locally).",
+        UiLocale::Zh => "正在使用页面设置（保存在本机）。",
     };
     let status_off = match locale {
-        UiLocale::En => "Using Winc plugin settings.",
-        UiLocale::Zh => "正在使用 Winc 插件设置。",
+        UiLocale::En => "Using default settings.",
+        UiLocale::Zh => "正在使用默认设置。",
     };
     let save_label = match locale {
         UiLocale::En => "Save",
         UiLocale::Zh => "保存",
     };
     let reset_label = match locale {
-        UiLocale::En => "Reset to Winc",
-        UiLocale::Zh => "恢复 Winc 设置",
+        UiLocale::En => "Reset to defaults",
+        UiLocale::Zh => "恢复默认",
     };
     let cancel_label = match locale {
         UiLocale::En => "Cancel",
@@ -953,12 +1005,9 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         ]
     }));
 
-    let section_model = match locale {
-        UiLocale::En => "Model & service",
-        UiLocale::Zh => "模型与服务",
-    };
-    children.push(bold_text(section_model));
-    children.push(field_group(
+    // 1. Model & service
+    let mut model = Vec::new();
+    model.push(field_group(
         match locale {
             UiLocale::En => "Provider",
             UiLocale::Zh => "服务提供方",
@@ -975,7 +1024,7 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         ),
         None,
     ));
-    children.push(field_group(
+    model.push(field_group(
         match locale {
             UiLocale::En => "Chat model (chatModel)",
             UiLocale::Zh => "对话模型（chatModel）",
@@ -1007,13 +1056,36 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             UiLocale::Zh => "留空使用提供方默认模型。",
         }),
     ));
-    children.push(field_group(
+    model.push(field_group(
         match locale {
             UiLocale::En => "Base URL (Ollama / Custom)",
             UiLocale::Zh => "Base URL（Ollama / 自定义）",
         },
         text_input("set_base_url", &draft.base_url, "http://localhost:11434"),
         None,
+    ));
+    model.push(field_group(
+        match locale {
+            UiLocale::En => "Completion model override (model)",
+            UiLocale::Zh => "补全模型覆盖（model）",
+        },
+        text_input("set_model", &draft.model, "default"),
+        None,
+    ));
+    model.push(field_group(
+        match locale {
+            UiLocale::En => "Config file (configFile)",
+            UiLocale::Zh => "配置文件（configFile）",
+        },
+        text_input(
+            "set_config_file",
+            &draft.config_file,
+            ".winc-complete/config.json",
+        ),
+        Some(match locale {
+            UiLocale::En => "Optional Continue-style models/roles JSON config.",
+            UiLocale::Zh => "可选的 Continue 风格 models/roles JSON 配置。",
+        }),
     ));
 
     let test_label = match locale {
@@ -1070,12 +1142,7 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         }
         None => {}
     }
-    children.push(json!({
-        "type": "box",
-        "style": "surface",
-        "gap": 4,
-        "children": test_children
-    }));
+    model.push(json!({ "type": "box", "gap": 4, "children": test_children }));
 
     let key_status = match (opts.api_key_present, locale) {
         (true, UiLocale::En) => "API key for the current provider: configured",
@@ -1087,77 +1154,191 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         UiLocale::En => "How to set API keys",
         UiLocale::Zh => "如何设置 API Key",
     };
-    children.push(json!({
+    model.push(json!({
         "type": "box",
-        "style": "surface",
         "gap": 4,
         "children": [
             muted_text(key_status),
             button("api_key_help", key_label, false, true, true, key_label)
         ]
     }));
-
-    children.push(bold_text(match locale {
-        UiLocale::En => "Agent & context",
-        UiLocale::Zh => "Agent 与上下文",
-    }));
-    children.push(field_group(
+    children.push(settings_section(
         match locale {
-            UiLocale::En => "Context window override (tokens)",
-            UiLocale::Zh => "上下文窗口覆盖（Token）",
+            UiLocale::En => "Model & service",
+            UiLocale::Zh => "模型与服务",
         },
-        text_input("set_context_window", &draft.context_window, "0"),
-        Some(match locale {
-            UiLocale::En => "0 uses the model-name heuristic; also trims old history to fit.",
-            UiLocale::Zh => "0 表示按模型名启发式判断；同时用于裁剪过旧历史以适配预算。",
-        }),
+        model,
     ));
-    children.push(field_group(
+
+    // 2. Inline completion (FIM)
+    let mut fim = Vec::new();
+    fim.push(field_group(
         match locale {
-            UiLocale::En => "Approval policy",
-            UiLocale::Zh => "审批策略",
+            UiLocale::En => "FIM template",
+            UiLocale::Zh => "FIM 模板",
         },
         select_control(
-            "set_approval",
-            approval_labels(locale),
-            value_index(APPROVAL_VALUES, &draft.approval_policy),
+            "set_template",
+            template_labels(locale),
+            value_index(TEMPLATE_VALUES, &draft.template),
             false,
             match locale {
-                UiLocale::En => "Which agent tools run without approval",
-                UiLocale::Zh => "哪些 Agent 工具无需审批即可执行",
+                UiLocale::En => "Prompt template for custom FIM endpoints",
+                UiLocale::Zh => "自定义 FIM 端点的提示模板",
             },
         ),
         None,
     ));
-    children.push(json!({
-        "type": "checkbox",
-        "id": "set_auto_context",
-        "label": match locale {
-            UiLocale::En => "Auto context (attach selection or current file on send)",
-            UiLocale::Zh => "自动上下文（发送时附带选区或当前文件）",
-        },
-        "value": draft.auto_context,
-        "tooltip": match locale {
-            UiLocale::En => "Automatically attach the active editor selection or file when sending with no explicit context",
-            UiLocale::Zh => "发送消息且未手动附加上下文时，自动附带当前编辑器选区或文件",
-        }
-    }));
-    children.push(field_group(
+    fim.push(field_group(
         match locale {
-            UiLocale::En => "Always-allow tools (all conversations)",
-            UiLocale::Zh => "始终允许的工具（所有对话）",
+            UiLocale::En => "Context size",
+            UiLocale::Zh => "上下文大小",
         },
-        text_input(
-            "set_always_allow_tools",
-            &draft.always_allow_tools,
-            "run_command, fetch_url",
+        select_control(
+            "set_context_size",
+            context_size_labels(locale),
+            value_index(CONTEXT_SIZE_VALUES, &draft.context_size),
+            false,
+            match locale {
+                UiLocale::En => "Inline completion context budget",
+                UiLocale::Zh => "行内补全上下文预算",
+            },
         ),
+        None,
+    ));
+    fim.push(field_group(
+        match locale {
+            UiLocale::En => "Multiline completions",
+            UiLocale::Zh => "多行补全",
+        },
+        select_control(
+            "set_multiline",
+            multiline_labels(locale),
+            value_index(MULTILINE_VALUES, &draft.multiline),
+            false,
+            match locale {
+                UiLocale::En => "Whether inline completions may span lines",
+                UiLocale::Zh => "行内补全是否允许跨行",
+            },
+        ),
+        None,
+    ));
+    fim.push(field_group(
+        match locale {
+            UiLocale::En => "Debounce (ms)",
+            UiLocale::Zh => "防抖（毫秒）",
+        },
+        text_input("set_debounce_ms", &draft.debounce_ms, "250"),
         Some(match locale {
-            UiLocale::En => "Comma-separated tool names that run without approval everywhere (also updated by Always allow).",
-            UiLocale::Zh => "以逗号分隔的工具名，在所有对话中无需审批即可运行（点击“总是允许”也会更新）。",
+            UiLocale::En => "50–3000 ms between a keystroke and an auto completion request.",
+            UiLocale::Zh => "按键后到自动补全请求的延迟（50–3000 毫秒）。",
         }),
     ));
-    children.push(field_group(
+    fim.push(field_group(
+        match locale {
+            UiLocale::En => "Completion candidates (1–4)",
+            UiLocale::Zh => "补全候选数（1–4）",
+        },
+        text_input("set_candidates", &draft.candidates, "1"),
+        Some(match locale {
+            UiLocale::En => "Cycle multiple candidates with Alt+] / Alt+[.",
+            UiLocale::Zh => "可用 Alt+] / Alt+[ 在多个候选间切换。",
+        }),
+    ));
+    fim.push(field_group(
+        match locale {
+            UiLocale::En => "Disabled languages",
+            UiLocale::Zh => "禁用语言",
+        },
+        text_input(
+            "set_disabled_languages",
+            &draft.disabled_languages,
+            "markdown,plaintext",
+        ),
+        Some(match locale {
+            UiLocale::En => {
+                "Comma-separated language ids with automatic inline completion disabled."
+            }
+            UiLocale::Zh => "以逗号分隔的语言 id，这些语言禁用自动行内补全。",
+        }),
+    ));
+    fim.push(json!({
+        "type": "checkbox",
+        "id": "set_terminal_context",
+        "label": match locale {
+            UiLocale::En => "Terminal context (include recent command output in FIM)",
+            UiLocale::Zh => "终端上下文（把最近命令输出加入 FIM）",
+        },
+        "value": draft.terminal_context,
+        "tooltip": match locale {
+            UiLocale::En => "Append recent approved run_command output to inline completion context",
+            UiLocale::Zh => "把最近一次已批准 run_command 的输出附加到行内补全上下文",
+        }
+    }));
+    fim.push(json!({
+        "type": "checkbox",
+        "id": "set_clipboard_context",
+        "label": match locale {
+            UiLocale::En => "Clipboard context (include clipboard text in FIM)",
+            UiLocale::Zh => "剪贴板上下文（把剪贴板文本加入 FIM）",
+        },
+        "value": draft.clipboard_context,
+        "tooltip": match locale {
+            UiLocale::En => "Disabled by default because the clipboard may contain sensitive text",
+            UiLocale::Zh => "默认关闭，因为剪贴板可能含敏感内容",
+        }
+    }));
+    children.push(settings_section(
+        match locale {
+            UiLocale::En => "Inline completion (FIM)",
+            UiLocale::Zh => "行内补全（FIM）",
+        },
+        fim,
+    ));
+
+    // 3. Embeddings & semantic search
+    let embeddings = vec![
+        field_group(
+            match locale {
+                UiLocale::En => "Embedding model (embeddingModel)",
+                UiLocale::Zh => "嵌入模型（embeddingModel）",
+            },
+            text_input(
+                "set_embedding_model",
+                &draft.embedding_model,
+                "text-embedding-3-small / nomic-embed-text",
+            ),
+            Some(match locale {
+                UiLocale::En => {
+                    "Empty disables @codebase semantic search and semantic FIM context."
+                }
+                UiLocale::Zh => "留空关闭 @codebase 语义检索与 FIM 语义上下文。",
+            }),
+        ),
+        field_group(
+            match locale {
+                UiLocale::En => "Embedding base URL (embeddingBaseUrl)",
+                UiLocale::Zh => "嵌入端点 Base URL（embeddingBaseUrl）",
+            },
+            text_input(
+                "set_embedding_base_url",
+                &draft.embedding_base_url,
+                "https://api.example.com/v1",
+            ),
+            None,
+        ),
+    ];
+    children.push(settings_section(
+        match locale {
+            UiLocale::En => "Embeddings & semantic search",
+            UiLocale::Zh => "嵌入与语义检索",
+        },
+        embeddings,
+    ));
+
+    // 4. Agent & context
+    let mut agent = Vec::new();
+    agent.push(field_group(
         match locale {
             UiLocale::En => "Agent backend",
             UiLocale::Zh => "Agent 后端",
@@ -1175,7 +1356,7 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         None,
     ));
     if draft.agent_backend == "acp" {
-        children.push(field_group(
+        agent.push(field_group(
             match locale {
                 UiLocale::En => "ACP agent",
                 UiLocale::Zh => "ACP Agent",
@@ -1192,7 +1373,7 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             ),
             None,
         ));
-        children.push(field_group(
+        agent.push(field_group(
             match locale {
                 UiLocale::En => "ACP command (used when Custom)",
                 UiLocale::Zh => "ACP 命令（选择自定义时使用）",
@@ -1208,29 +1389,92 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
             }),
         ));
     }
-
-    children.push(bold_text(match locale {
-        UiLocale::En => "Rules",
-        UiLocale::Zh => "项目规则",
-    }));
-    children.push(field_group(
+    agent.push(field_group(
         match locale {
-            UiLocale::En => "Rules file (rulesFile)",
-            UiLocale::Zh => "规则文件（rulesFile）",
+            UiLocale::En => "Approval policy",
+            UiLocale::Zh => "审批策略",
         },
-        text_input("set_rules_file", &draft.rules_file, "AGENTS.md"),
+        select_control(
+            "set_approval",
+            approval_labels(locale),
+            value_index(APPROVAL_VALUES, &draft.approval_policy),
+            false,
+            match locale {
+                UiLocale::En => "Which agent tools run without approval",
+                UiLocale::Zh => "哪些 Agent 工具无需审批即可执行",
+            },
+        ),
+        None,
+    ));
+    agent.push(field_group(
+        match locale {
+            UiLocale::En => "Always-allow tools (all conversations)",
+            UiLocale::Zh => "始终允许的工具（所有对话）",
+        },
+        text_input(
+            "set_always_allow_tools",
+            &draft.always_allow_tools,
+            "run_command, fetch_url",
+        ),
         Some(match locale {
-            UiLocale::En => "Empty auto-loads AGENTS.md and .winc-complete/rules/*.md (frontmatter globs supported).",
-            UiLocale::Zh => "留空自动读取 AGENTS.md 与 .winc-complete/rules/*.md（支持 frontmatter globs）。",
+            UiLocale::En => "Comma-separated tool names that run without approval everywhere (also updated by Always allow).",
+            UiLocale::Zh => "以逗号分隔的工具名，在所有对话中无需审批即可运行（点击“总是允许”也会更新）。",
         }),
     ));
-    children.push(muted_text(match locale {
-        UiLocale::En => "Only values that differ from Winc settings are stored. API keys stay in the Winc credential store.",
-        UiLocale::Zh => "仅保存与 Winc 设置不同的值；API Key 仍只保存在 Winc 系统凭据库。",
+    agent.push(json!({
+        "type": "checkbox",
+        "id": "set_auto_context",
+        "label": match locale {
+            UiLocale::En => "Auto context (attach selection or current file on send)",
+            UiLocale::Zh => "自动上下文（发送时附带选区或当前文件）",
+        },
+        "value": draft.auto_context,
+        "tooltip": match locale {
+            UiLocale::En => "Automatically attach the active editor selection or file when sending with no explicit context",
+            UiLocale::Zh => "发送消息且未手动附加上下文时，自动附带当前编辑器选区或文件",
+        }
     }));
+    agent.push(field_group(
+        match locale {
+            UiLocale::En => "Context window override (tokens)",
+            UiLocale::Zh => "上下文窗口覆盖（Token）",
+        },
+        text_input("set_context_window", &draft.context_window, "0"),
+        Some(match locale {
+            UiLocale::En => "0 uses the model-name heuristic; also trims old history to fit.",
+            UiLocale::Zh => "0 表示按模型名启发式判断；同时用于裁剪过旧历史以适配预算。",
+        }),
+    ));
+    children.push(settings_section(
+        match locale {
+            UiLocale::En => "Agent & context",
+            UiLocale::Zh => "Agent 与上下文",
+        },
+        agent,
+    ));
+
+    // 5. Rules
+    children.push(settings_section(
+        match locale {
+            UiLocale::En => "Project rules",
+            UiLocale::Zh => "项目规则",
+        },
+        vec![field_group(
+            match locale {
+                UiLocale::En => "Rules file (rulesFile)",
+                UiLocale::Zh => "规则文件（rulesFile）",
+            },
+            text_input("set_rules_file", &draft.rules_file, "AGENTS.md"),
+            Some(match locale {
+                UiLocale::En => "Empty auto-loads AGENTS.md and .winc-complete/rules/*.md (frontmatter globs supported).",
+                UiLocale::Zh => "留空自动读取 AGENTS.md 与 .winc-complete/rules/*.md（支持 frontmatter globs）。",
+            }),
+        )],
+    ));
+
     children.push(muted_text(match locale {
-        UiLocale::En => "Inline-completion settings (FIM template, context size, multiline, debounce, candidates, disabled languages, embedding, config file, terminal/clipboard context) are in Winc → Settings → Plugins → Winc Complete.",
-        UiLocale::Zh => "行内补全相关设置（FIM 模板、上下文大小、多行、防抖、候选数、禁用语言、嵌入模型、配置文件、终端/剪贴板上下文）请在 Winc → 设置 → 插件 → Winc Complete 中调整。",
+        UiLocale::En => "All non-secret settings are saved locally in panel-settings.json. API keys stay in the Winc credential store — set them in Winc → Settings → Plugins → Winc Complete.",
+        UiLocale::Zh => "所有非密钥设置都保存在本机 panel-settings.json。API Key 仍保存在 Winc 凭据库——请在 Winc → 设置 → 插件 → Winc Complete 中填写。",
     }));
 
     json!({

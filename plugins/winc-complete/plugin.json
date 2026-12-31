@@ -1,397 +1,151 @@
 {
-  "$schema": "https://winc.si/schema/plugin.schema.json",
-  "manifestVersion": 1,
-  "type": "code",
-  "license": "MIT",
-  "id": "remloyal.winc-complete",
-  "name": "%plugin.name%",
-  "description": "%plugin.description%",
-  "version": "0.0.20",
-  "winc": ">=0.4.0",
-  "platforms": ["macos", "linux", "windows"],
-  "categories": ["ai"],
-  "permissions": [
-    "file",
-    "edit",
-    "process",
-    "commands",
-    "terminals",
-    {
-      "kind": "process",
-      "command": "${plugin:dir}/.winc-bin/winc-complete"
-    },
-    {
-      "kind": "process",
-      "command": "${plugin:dir}/.winc-bin/winc-complete.exe"
-    }
-  ],
-  "main": {
-    "command": {
-      "default": "${plugin:dir}/.winc-bin/winc-complete",
-      "windows": "${plugin:dir}/.winc-bin/winc-complete.exe"
-    },
-    "documents": ["*"],
-    "completion": {
-      "languages": ["*"],
-      "transform": true
-    },
-    "formatting": {
-      "languages": ["*"]
-    }
-  },
-  "contributes": {
-    "settings": [
-      {
-        "key": "provider",
-        "title": "%setting.provider.title%",
-        "description": "%setting.provider.description%",
-        "type": "choice",
-        "default": "deepseek",
-        "options": ["deepseek", "codestral", "ollama", "custom", "anthropic"],
-        "optionLabels": [
-          "%setting.provider.option.deepseek%",
-          "%setting.provider.option.codestral%",
-          "%setting.provider.option.ollama%",
-          "%setting.provider.option.custom%",
-          "%setting.provider.option.anthropic%"
-        ]
-      },
-      {
-        "key": "deepseekApiKey",
-        "title": "%setting.apiKey.title%",
-        "description": "%setting.deepseekApiKey.description%",
-        "type": "secret",
-        "placeholder": "%setting.apiKey.placeholder%",
-        "when": {
-          "settings": {
-            "provider": ["deepseek"]
-          }
-        }
-      },
-      {
-        "key": "codestralApiKey",
-        "title": "%setting.apiKey.title%",
-        "description": "%setting.codestralApiKey.description%",
-        "type": "secret",
-        "placeholder": "%setting.apiKey.placeholder%",
-        "when": {
-          "settings": {
-            "provider": ["codestral"]
-          }
-        }
-      },
-      {
-        "key": "customApiKey",
-        "title": "%setting.apiKey.title%",
-        "description": "%setting.customApiKey.description%",
-        "type": "secret",
-        "placeholder": "%setting.apiKey.placeholder%",
-        "when": {
-          "settings": {
-            "provider": ["custom"]
-          }
-        }
-      },
-      {
-        "key": "anthropicApiKey",
-        "title": "%setting.apiKey.title%",
-        "description": "%setting.anthropicApiKey.description%",
-        "type": "secret",
-        "placeholder": "%setting.apiKey.placeholder%",
-        "when": {
-          "settings": {
-            "provider": ["anthropic"]
-          }
-        }
-      },
-      {
-        "key": "baseUrl",
-        "title": "%setting.baseUrl.title%",
-        "description": "%setting.baseUrl.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "http://localhost:11434",
-        "when": {
-          "settings": {
-            "provider": ["ollama", "custom", "anthropic"]
-          }
-        }
-      },
-      {
-        "key": "model",
-        "title": "%setting.model.title%",
-        "description": "%setting.model.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "deepseek-flash"
-      },
-      {
-        "key": "template",
-        "title": "%setting.template.title%",
-        "description": "%setting.template.description%",
-        "type": "choice",
-        "default": "auto",
-        "options": [
-          "auto",
-          "qwen-coder",
-          "deepseek",
-          "codestral",
-          "starcoder",
-          "codellama",
-          "codegemma",
-          "granite4",
-          "seed-coder",
-          "hole-filler"
-        ]
-      },
-      {
-        "key": "contextSize",
-        "title": "%setting.contextSize.title%",
-        "description": "%setting.contextSize.description%",
-        "type": "choice",
-        "default": "balanced",
-        "options": ["compact", "balanced", "large"],
-        "optionLabels": [
-          "%setting.contextSize.option.compact%",
-          "%setting.contextSize.option.balanced%",
-          "%setting.contextSize.option.large%"
-        ]
-      },
-      {
-        "key": "multiline",
-        "title": "%setting.multiline.title%",
-        "description": "%setting.multiline.description%",
-        "type": "choice",
-        "default": "auto",
-        "options": ["auto", "always", "never"],
-        "optionLabels": [
-          "%setting.multiline.option.auto%",
-          "%setting.multiline.option.always%",
-          "%setting.multiline.option.never%"
-        ]
-      },
-      {
-        "key": "debounceMs",
-        "title": "%setting.debounceMs.title%",
-        "description": "%setting.debounceMs.description%",
-        "type": "number",
-        "default": 250,
-        "min": 50,
-        "max": 3000,
-        "integer": true
-      },
-      {
-        "key": "disabledLanguages",
-        "title": "%setting.disabledLanguages.title%",
-        "description": "%setting.disabledLanguages.description%",
-        "type": "string",
-        "default": "markdown,plaintext"
-      },
-      {
-        "key": "configFile",
-        "title": "%setting.configFile.title%",
-        "description": "%setting.configFile.description%",
-        "type": "file",
-        "default": ""
-      },
-      {
-        "key": "chatModel",
-        "title": "%setting.chatModel.title%",
-        "description": "%setting.chatModel.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "deepseek-flash"
-      },
-      {
-        "key": "rulesFile",
-        "title": "%setting.rulesFile.title%",
-        "description": "%setting.rulesFile.description%",
-        "type": "file",
-        "default": ""
-      },
-      {
-        "key": "autoContext",
-        "title": "%setting.autoContext.title%",
-        "description": "%setting.autoContext.description%",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "approvalPolicy",
-        "title": "%setting.approvalPolicy.title%",
-        "description": "%setting.approvalPolicy.description%",
-        "type": "choice",
-        "default": "ask",
-        "options": ["ask", "edits", "auto"],
-        "optionLabels": [
-          "%setting.approvalPolicy.option.ask%",
-          "%setting.approvalPolicy.option.edits%",
-          "%setting.approvalPolicy.option.auto%"
-        ]
-      },
-      {
-        "key": "agentBackend",
-        "title": "%setting.agentBackend.title%",
-        "description": "%setting.agentBackend.description%",
-        "type": "choice",
-        "default": "builtin",
-        "options": ["builtin", "acp"],
-        "optionLabels": [
-          "%setting.agentBackend.option.builtin%",
-          "%setting.agentBackend.option.acp%"
-        ]
-      },
-      {
-        "key": "acpAgent",
-        "title": "%setting.acpAgent.title%",
-        "description": "%setting.acpAgent.description%",
-        "type": "choice",
-        "default": "claude",
-        "options": ["claude", "codex", "gemini", "cline", "qwen", "custom"],
-        "optionLabels": [
-          "%setting.acpAgent.option.claude%",
-          "%setting.acpAgent.option.codex%",
-          "%setting.acpAgent.option.gemini%",
-          "%setting.acpAgent.option.cline%",
-          "%setting.acpAgent.option.qwen%",
-          "%setting.acpAgent.option.custom%"
-        ],
-        "when": {
-          "settings": {
-            "agentBackend": ["acp"]
-          }
-        }
-      },
-      {
-        "key": "acpCommand",
-        "title": "%setting.acpCommand.title%",
-        "description": "%setting.acpCommand.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "npx -y @agentclientprotocol/claude-agent-acp",
-        "when": {
-          "settings": {
-            "agentBackend": ["acp"]
-          }
-        }
-      },
-      {
-        "key": "embeddingModel",
-        "title": "%setting.embeddingModel.title%",
-        "description": "%setting.embeddingModel.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "text-embedding-3-small / nomic-embed-text"
-      },
-      {
-        "key": "embeddingBaseUrl",
-        "title": "%setting.embeddingBaseUrl.title%",
-        "description": "%setting.embeddingBaseUrl.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "https://api.example.com/v1"
-      },
-      {
-        "key": "terminalContext",
-        "title": "%setting.terminalContext.title%",
-        "description": "%setting.terminalContext.description%",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "candidates",
-        "title": "%setting.candidates.title%",
-        "description": "%setting.candidates.description%",
-        "type": "number",
-        "default": 1,
-        "min": 1,
-        "max": 4,
-        "integer": true
-      },
-      {
-        "key": "clipboardContext",
-        "title": "%setting.clipboardContext.title%",
-        "description": "%setting.clipboardContext.description%",
-        "type": "boolean",
-        "default": false
-      },
-      {
-        "key": "contextWindow",
-        "title": "%setting.contextWindow.title%",
-        "description": "%setting.contextWindow.description%",
-        "type": "number",
-        "default": 0,
-        "min": 0,
-        "max": 2000000,
-        "integer": true
-      },
-      {
-        "key": "alwaysAllowTools",
-        "title": "%setting.alwaysAllowTools.title%",
-        "description": "%setting.alwaysAllowTools.description%",
-        "type": "string",
-        "default": "",
-        "placeholder": "run_command, fetch_url"
-      }
-    ],
-    "keybindings": [
-      {
-        "key": "alt+\\",
-        "command": "main:remloyal.winc-complete.trigger"
-      },
-      {
-        "key": "alt+shift+i",
-        "command": "main:remloyal.winc-complete.toggle"
-      },
-      {
-        "key": "alt+]",
-        "command": "main:remloyal.winc-complete.next-candidate"
-      },
-      {
-        "key": "alt+[",
-        "command": "main:remloyal.winc-complete.prev-candidate"
-      },
-      {
-        "key": "alt+n",
-        "command": "main:remloyal.winc-complete.next-edit"
-      },
-      {
-        "key": "ctrl+alt+c",
-        "command": "page:remloyal.winc-complete.chat"
-      }
-    ],
-    "buttons": [
-      {
-        "command": "page:remloyal.winc-complete.chat",
-        "where": "tabBar",
-        "title": "%button.chat.title%",
-        "icon": "icons/winc-complete.svg"
-      }
-    ],
-    "pages": [
-      {
-        "id": "chat",
-        "title": "%page.chat.title%",
-        "where": "panel",
-        "icon": "winc:generate"
-      }
-    ],
-    "menus": [
-      {
-        "command": "main:remloyal.winc-complete.add-selection",
-        "where": ["selection"],
-        "title": "%menu.addSelection.title%"
-      },
-      {
-        "command": "main:remloyal.winc-complete.explain",
-        "where": ["selection"],
-        "title": "%menu.explain.title%"
-      },
-      {
-        "command": "main:remloyal.winc-complete.fix",
-        "where": ["selection"],
-        "title": "%menu.fix.title%"
-      }
-    ]
-  }
+    "$schema":  "https://winc.si/schema/plugin.schema.json",
+    "manifestVersion":  1,
+    "type":  "code",
+    "license":  "MIT",
+    "id":  "remloyal.winc-complete",
+    "name":  "%plugin.name%",
+    "description":  "%plugin.description%",
+    "version":  "0.0.20",
+    "winc":  "\u003e=0.4.0",
+    "platforms":  [
+                      "macos",
+                      "linux",
+                      "windows"
+                  ],
+    "categories":  [
+                       "ai"
+                   ],
+    "permissions":  [
+                        "file",
+                        "edit",
+                        "process",
+                        "commands",
+                        "terminals",
+                        {
+                            "kind":  "process",
+                            "command":  "${plugin:dir}/.winc-bin/winc-complete"
+                        },
+                        {
+                            "kind":  "process",
+                            "command":  "${plugin:dir}/.winc-bin/winc-complete.exe"
+                        }
+                    ],
+    "main":  {
+                 "command":  {
+                                 "default":  "${plugin:dir}/.winc-bin/winc-complete",
+                                 "windows":  "${plugin:dir}/.winc-bin/winc-complete.exe"
+                             },
+                 "documents":  [
+                                   "*"
+                               ],
+                 "completion":  {
+                                    "languages":  [
+                                                      "*"
+                                                  ],
+                                    "transform":  true
+                                },
+                 "formatting":  {
+                                    "languages":  [
+                                                      "*"
+                                                  ]
+                                }
+             },
+    "contributes":  {
+                        "settings":  [
+                                         {
+                                             "key":  "deepseekApiKey",
+                                             "title":  "%setting.apiKey.title%",
+                                             "description":  "%setting.deepseekApiKey.description%",
+                                             "type":  "secret",
+                                             "placeholder":  "%setting.apiKey.placeholder%"
+                                         },
+                                         {
+                                             "key":  "codestralApiKey",
+                                             "title":  "%setting.apiKey.title%",
+                                             "description":  "%setting.codestralApiKey.description%",
+                                             "type":  "secret",
+                                             "placeholder":  "%setting.apiKey.placeholder%"
+                                         },
+                                         {
+                                             "key":  "customApiKey",
+                                             "title":  "%setting.apiKey.title%",
+                                             "description":  "%setting.customApiKey.description%",
+                                             "type":  "secret",
+                                             "placeholder":  "%setting.apiKey.placeholder%"
+                                         },
+                                         {
+                                             "key":  "anthropicApiKey",
+                                             "title":  "%setting.apiKey.title%",
+                                             "description":  "%setting.anthropicApiKey.description%",
+                                             "type":  "secret",
+                                             "placeholder":  "%setting.apiKey.placeholder%"
+                                         }
+                                     ],
+                        "keybindings":  [
+                                            {
+                                                "key":  "alt+\\",
+                                                "command":  "main:remloyal.winc-complete.trigger"
+                                            },
+                                            {
+                                                "key":  "alt+shift+i",
+                                                "command":  "main:remloyal.winc-complete.toggle"
+                                            },
+                                            {
+                                                "key":  "alt+]",
+                                                "command":  "main:remloyal.winc-complete.next-candidate"
+                                            },
+                                            {
+                                                "key":  "alt+[",
+                                                "command":  "main:remloyal.winc-complete.prev-candidate"
+                                            },
+                                            {
+                                                "key":  "alt+n",
+                                                "command":  "main:remloyal.winc-complete.next-edit"
+                                            },
+                                            {
+                                                "key":  "ctrl+alt+c",
+                                                "command":  "page:remloyal.winc-complete.chat"
+                                            }
+                                        ],
+                        "buttons":  [
+                                        {
+                                            "command":  "page:remloyal.winc-complete.chat",
+                                            "where":  "tabBar",
+                                            "title":  "%button.chat.title%",
+                                            "icon":  "icons/winc-complete.svg"
+                                        }
+                                    ],
+                        "pages":  [
+                                      {
+                                          "id":  "chat",
+                                          "title":  "%page.chat.title%",
+                                          "where":  "panel",
+                                          "icon":  "winc:generate"
+                                      }
+                                  ],
+                        "menus":  [
+                                      {
+                                          "command":  "main:remloyal.winc-complete.add-selection",
+                                          "where":  [
+                                                        "selection"
+                                                    ],
+                                          "title":  "%menu.addSelection.title%"
+                                      },
+                                      {
+                                          "command":  "main:remloyal.winc-complete.explain",
+                                          "where":  [
+                                                        "selection"
+                                                    ],
+                                          "title":  "%menu.explain.title%"
+                                      },
+                                      {
+                                          "command":  "main:remloyal.winc-complete.fix",
+                                          "where":  [
+                                                        "selection"
+                                                    ],
+                                          "title":  "%menu.fix.title%"
+                                      }
+                                  ]
+                    }
 }

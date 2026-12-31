@@ -824,9 +824,9 @@ impl Engine {
         }
         if let Some(settings) = params.get("settings") {
             self.raw_settings = settings.clone();
-            self.config = PluginConfig::from_settings(settings);
-            self.api_key_setting = apply_autocomplete_role(&mut self.config);
-            self.apply_panel_overrides();
+            let (cfg, key_setting) = self.effective_config();
+            self.config = cfg;
+            self.api_key_setting = key_setting;
         }
         self.workspace_root = extract_workspace_root(params);
         self.sensitive
@@ -905,6 +905,9 @@ impl Engine {
         if let Some(settings) = params.get("settings") {
             self.raw_settings = settings.clone();
             let mut new_cfg = PluginConfig::from_settings(settings);
+            if let Some(saved) = &self.panel_settings {
+                saved.apply_to(&mut new_cfg);
+            }
             let new_key_setting = apply_autocomplete_role(&mut new_cfg);
             let provider_changed = new_cfg.provider != self.config.provider;
             let key_changed = new_key_setting != self.api_key_setting || provider_changed;
@@ -934,7 +937,6 @@ impl Engine {
             let config_file_changed = new_cfg.config_file != self.config.config_file;
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
-            self.apply_panel_overrides();
             if config_file_changed {
                 self.watch_config_file();
             }
@@ -949,8 +951,7 @@ impl Engine {
 
     fn on_files_changed(&mut self, _params: &Value) {
         self.sensitive.refresh();
-        let mut new_cfg = PluginConfig::from_settings(&self.raw_settings);
-        let new_key_setting = apply_autocomplete_role(&mut new_cfg);
+        let (new_cfg, new_key_setting) = self.effective_config();
         let behavior_changed = new_cfg.provider != self.config.provider
             || new_cfg.effective_model() != self.config.effective_model()
             || new_cfg.effective_base_url() != self.config.effective_base_url()
@@ -958,7 +959,6 @@ impl Engine {
         if !behavior_changed {
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
-            self.apply_panel_overrides();
             return;
         }
         self.cancel_in_flight();
@@ -977,49 +977,60 @@ impl Engine {
         }
         self.api_key_setting = new_key_setting;
         self.config = new_cfg;
-        self.apply_panel_overrides();
         self.request_api_key(false, None);
         self.update_status();
     }
 
-    /// Applies saved in-page panel overrides on top of the current Winc-derived config.
-    pub(super) fn apply_panel_overrides(&mut self) {
-        let Some(saved) = &self.panel_settings else {
-            return;
-        };
-        let before = self.config.provider;
-        saved.apply_to(&mut self.config);
-        if self.config.provider != before {
-            self.api_key_setting = self.config.provider.api_key_secret_key().map(str::to_owned);
-        }
-    }
-
-    /// Rebuilds the effective config from Winc settings + autocomplete role + panel overrides.
-    pub(super) fn rebuild_config_with_overrides(&mut self) {
-        let old_provider = self.config.provider;
+    /// Effective config: Winc settings (secrets) + saved panel settings, then the config-file role.
+    fn effective_config(&self) -> (PluginConfig, Option<String>) {
         let mut cfg = PluginConfig::from_settings(&self.raw_settings);
-        self.api_key_setting = apply_autocomplete_role(&mut cfg);
         if let Some(saved) = &self.panel_settings {
             saved.apply_to(&mut cfg);
         }
+        let key_setting = apply_autocomplete_role(&mut cfg);
+        (cfg, key_setting)
+    }
+
+    /// Rebuilds the effective config from Winc settings + saved panel settings + autocomplete role.
+    pub(super) fn rebuild_config_with_overrides(&mut self) {
+        let old = self.config.clone();
+        let old_key_setting = self.api_key_setting.clone();
+        let (cfg, key_setting) = self.effective_config();
+        self.api_key_setting = key_setting;
         self.config = cfg;
-        if self.config.provider != old_provider {
-            self.api_key_setting = self.config.provider.api_key_secret_key().map(str::to_owned);
+        let provider_changed = self.config.provider != old.provider;
+        let config_file_changed = self.config.config_file != old.config_file;
+        let behavior_changed = provider_changed
+            || self.config.effective_model() != old.effective_model()
+            || self.config.effective_base_url() != old.effective_base_url()
+            || self.config.template != old.template
+            || self.config.context_size != old.context_size
+            || config_file_changed
+            || self.config.embedding_model != old.embedding_model
+            || self.config.embedding_base_url != old.embedding_base_url;
+        if behavior_changed {
+            self.cancel_in_flight();
+            self.clear_ghost(true);
+            self.pending_trigger = None;
+            self.cache.clear();
+            self.context.bump_epoch();
+            self.context.clear_lsp_defs();
+        }
+        if provider_changed || self.api_key_setting != old_key_setting {
             self.api_key = None;
             self.api_key_loaded = false;
             self.api_key_provider = None;
             self.api_key_recheck_at = None;
             self.missing_key_poll = None;
             self.last_error = None;
-            self.cancel_in_flight();
-            self.clear_ghost(true);
-            self.pending_trigger = None;
             self.stats = SessionStats::default();
-            self.cache.clear();
-            self.context.bump_epoch();
-            self.context.clear_lsp_defs();
             self.request_api_key(false, None);
+        }
+        if behavior_changed || provider_changed || self.api_key_setting != old_key_setting {
             self.update_status();
+        }
+        if config_file_changed {
+            self.watch_config_file();
         }
         self.refresh_embeddings_index();
     }

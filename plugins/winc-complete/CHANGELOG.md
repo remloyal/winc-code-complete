@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### All non-secret settings moved into categorized panel settings
+- **Single settings home**: the chat panel's settings view now contains every non-secret plugin setting again, organized into cards/sections: **Model & service** (provider, chatModel + Pick, Base URL, completion model, configFile, Test connection, API key status), **Inline completion (FIM)** (template, context size, multiline, debounce, candidates, disabled languages, terminal/clipboard context), **Embeddings & semantic search**, **Agent & context** (Agent backend/ACP fields, approval policy, always-allow tools, autoContext, context window override), and **Project rules**.
+- **Winc plugin settings page minimized to API keys**: `contributes.settings` now declares only the four `secret` fields (`deepseekApiKey`, `codestralApiKey`, `customApiKey`, `anthropicApiKey`). Winc's protocol only allows reading secrets declared in the manifest and provides no API to write secrets from a plugin, so API keys stay in the Winc credential store; everything else is saved in `%APPDATA%\winc-complete\panel-settings.json`. Existing panel-settings files keep working unchanged.
+- **Config loading order**: effective config now applies Winc settings → saved panel settings → config-file role, so setting `configFile` from the panel takes effect immediately; changing FIM/embedding settings from the panel cancels in-flight completions, clears cache/ghost and refreshes embeddings/status, and config-file changes start the file watcher.
+- No version number change for this commit (version stays 0.0.20; versions will only change on actual releases).
+- Tests: 182 unit + 50 e2e = 232 passing.
+
 ## 0.0.20
 
 ### Clearer mode tooltip and focused in-page settings
