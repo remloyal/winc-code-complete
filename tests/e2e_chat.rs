@@ -771,6 +771,20 @@ async fn e2e_chat_mentions_usage_edit_and_history() {
     })
     .await;
 
+    // Attach all open editor files via the composer button.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "attach_open" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("rmctx:0")
+            && msg.to_string().contains("src/main.rs")
+    })
+    .await;
+
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/submit",
