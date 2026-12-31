@@ -20,6 +20,7 @@ struct HostClient {
     methods_seen: Vec<String>,
     set_inputs: Vec<String>,
     settings_path: std::path::PathBuf,
+    secret_value: Option<String>,
 }
 
 impl HostClient {
@@ -54,6 +55,7 @@ impl HostClient {
             methods_seen: Vec::new(),
             set_inputs: Vec::new(),
             settings_path,
+            secret_value: None,
         }
     }
 
@@ -132,7 +134,7 @@ impl HostClient {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         self.requests.push(msg.clone());
                         let result = match method {
-                            "winc/getSecret" => json!({ "value": null }),
+                            "winc/getSecret" => json!({ "value": self.secret_value.clone() }),
                             "winc/lspServers" => json!({ "servers": [] }),
                             "winc/applyEdit" => json!({ "applied": true }),
                             "winc/showInput" => json!("Renamed chat"),
@@ -1447,4 +1449,215 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
         .expect("plugin exit timed out")
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
+}
+
+#[tokio::test]
+async fn e2e_chat_settings_test_connection_success_and_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen_srv = seen.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            seen_srv.lock().await.push((headers.clone(), body));
+            let (status, payload) = if headers.starts_with("POST /bad/") {
+                (
+                    "401 Unauthorized",
+                    json!({ "error": { "message": "Invalid API key" } }),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "id": "chatcmpl-test",
+                        "model": "mock-chat",
+                        "choices": [{ "message": { "role": "assistant", "content": "pong" } }]
+                    }),
+                )
+            };
+            let body = payload.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("conntest").await;
+    host.secret_value = Some("test-key".into());
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\conntest" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+
+    // Success: minimal POST /chat/completions with the stored API key and draft values.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "test_connection" }
+    }))
+    .await;
+    let ok = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Connection OK:")
+                && msg.to_string().contains("HTTP 200")
+        })
+        .await;
+    assert!(ok.to_string().contains("\"tone\":\"success\""), "{ok}");
+    {
+        let seen = seen.lock().await;
+        assert_eq!(
+            seen.len(),
+            1,
+            "expected one test request, got {}",
+            seen.len()
+        );
+        let (headers, body) = &seen[0];
+        assert!(
+            headers.starts_with("POST /v1/chat/completions "),
+            "headers: {headers}"
+        );
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-key"),
+            "headers: {headers}"
+        );
+        assert_eq!(body["model"], "mock-chat");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["max_tokens"], 1);
+    }
+
+    // Server error: 401 with provider message is surfaced in the settings view.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": {
+            "page": "chat", "tab": 42, "id": "set_base_url",
+            "value": format!("http://{addr}/bad")
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "test_connection" }
+    }))
+    .await;
+    let failed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Connection failed: HTTP 401")
+                && msg.to_string().contains("Invalid API key")
+        })
+        .await;
+    assert!(
+        failed.to_string().contains("\"tone\":\"error\""),
+        "{failed}"
+    );
+
+    // Missing key: reported without sending a request (DeepSeek requires a key).
+    host.secret_value = None;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "set_provider",
+            "property": "value", "value": 0
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "test_connection" }
+    }))
+    .await;
+    let missing = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("Connection failed: missing API key")
+        })
+        .await;
+    assert!(
+        missing.to_string().contains("\"tone\":\"error\""),
+        "{missing}"
+    );
+    assert_eq!(
+        seen.lock().await.len(),
+        2,
+        "missing key must not call server"
+    );
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
 }

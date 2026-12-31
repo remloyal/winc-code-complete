@@ -166,6 +166,20 @@ impl SettingsDraft {
         }
     }
 
+    /// Applies every draft field onto `config` (used for connection tests before saving).
+    pub fn apply_to(&self, config: &mut PluginConfig) {
+        config.provider = Provider::parse(&self.provider);
+        config.model_override = self.model.trim().to_owned();
+        config.chat_model = self.chat_model.trim().to_owned();
+        config.base_url = self.base_url.trim().trim_end_matches('/').to_owned();
+        config.rules_file = self.rules_file.trim().to_owned();
+        config.approval_policy = ApprovalPolicy::parse(&self.approval_policy);
+        config.auto_context = self.auto_context;
+        config.agent_backend = AgentBackend::parse(&self.agent_backend);
+        config.acp_agent = self.acp_agent.trim().to_ascii_lowercase();
+        config.acp_command = self.acp_command.trim().to_owned();
+    }
+
     /// Returns overrides for fields that differ from the Winc settings `base`.
     pub fn to_overrides(&self, base: &PluginConfig) -> SavedPanelSettings {
         let diff_str = |value: &str, base: &str| {

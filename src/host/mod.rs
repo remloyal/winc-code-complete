@@ -121,6 +121,11 @@ enum PendingRpcRequest {
         messages: Vec<crate::chat::session::ChatMessage>,
         tools: Option<Value>,
     },
+    /// Secret lookup for the in-page connection test (uses the settings draft config).
+    ChatTestGetSecret {
+        seq: u64,
+        cfg: crate::chat::llm::ChatModelConfig,
+    },
     ChatGetEditor {
         purpose: crate::chat::ChatEditorPurpose,
     },
@@ -391,6 +396,9 @@ impl Engine {
             WorkerEvent::ChatDone { seq, result } => {
                 let mapped = result.map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
                 self.chat_worker_event(seq, None, Some(mapped));
+            }
+            WorkerEvent::ChatTest { seq, result } => {
+                self.chat_connection_test_event(seq, result);
             }
             WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
@@ -1123,6 +1131,7 @@ impl Engine {
         if matches!(
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
+                | PendingRpcRequest::ChatTestGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
@@ -1192,6 +1201,7 @@ impl Engine {
             }
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
+            | PendingRpcRequest::ChatTestGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage

@@ -10,7 +10,7 @@ use crate::chat::panel_settings::{
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
-use crate::chat::EditedFile;
+use crate::chat::{ConnectionTest, EditedFile};
 use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
@@ -35,6 +35,8 @@ pub struct ChatViewOptions<'a> {
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
     pub approval_policy: Option<&'a str>,
+    /// In-page connection test state shown in the settings view.
+    pub connection_test: Option<&'a ConnectionTest>,
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {
@@ -606,6 +608,67 @@ fn build_settings(opts: &ChatViewOptions) -> Value {
         text_input("set_base_url", &draft.base_url, "http://localhost:11434"),
         None,
     ));
+
+    let test_label = match locale {
+        UiLocale::En => "Test connection",
+        UiLocale::Zh => "测试连接",
+    };
+    let testing = matches!(opts.connection_test, Some(ConnectionTest::Pending));
+    let mut test_button = button(
+        "test_connection",
+        test_label,
+        false,
+        false,
+        false,
+        match locale {
+            UiLocale::En => {
+                "Send a minimal chat request using the values above (including unsaved edits)"
+            }
+            UiLocale::Zh => "使用上方当前填写的配置（含未保存修改）发送一次最小请求测试连通性",
+        },
+    );
+    test_button["disabled"] = json!(testing);
+    let mut test_children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [test_button]
+    })];
+    match opts.connection_test {
+        Some(ConnectionTest::Pending) => test_children.push(muted_text(match locale {
+            UiLocale::En => "Testing connection…",
+            UiLocale::Zh => "正在测试连接…",
+        })),
+        Some(ConnectionTest::Success(detail)) => {
+            let text = match locale {
+                UiLocale::En => format!("Connection OK: {detail}"),
+                UiLocale::Zh => format!("连接成功：{detail}"),
+            };
+            test_children.push(json!({
+                "type": "text",
+                "tone": "success",
+                "text": truncate_label(&text, 400)
+            }));
+        }
+        Some(ConnectionTest::Error(err)) => {
+            let text = match locale {
+                UiLocale::En => format!("Connection failed: {err}"),
+                UiLocale::Zh => format!("连接失败：{err}"),
+            };
+            test_children.push(json!({
+                "type": "text",
+                "tone": "error",
+                "text": truncate_label(&text, 600)
+            }));
+        }
+        None => {}
+    }
+    children.push(json!({
+        "type": "box",
+        "style": "surface",
+        "gap": 4,
+        "children": test_children
+    }));
 
     let key_status = match (opts.api_key_present, locale) {
         (true, UiLocale::En) => "API key for the current provider: configured",
@@ -1315,6 +1378,7 @@ mod tests {
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
+            connection_test: None,
         }
     }
 
@@ -1376,20 +1440,36 @@ mod tests {
         assert!(text.contains("save_settings"));
         assert!(text.contains("reset_settings"));
         assert!(text.contains("api_key_help"));
+        assert!(text.contains("\"id\":\"test_connection\""));
         assert!(!text.contains("\"id\":\"input\""));
         assert!(!text.contains("set_acp_command"));
 
         draft.agent_backend = "acp".into();
+        let error = ConnectionTest::Error("HTTP 401: bad key".into());
         let text = {
             let mut opts = base_opts("m", UiLocale::Zh);
             opts.settings_mode = true;
             opts.settings_draft = Some(&draft);
             opts.has_overrides = true;
+            opts.connection_test = Some(&error);
             serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
         };
         assert!(text.contains("set_acp_agent"));
         assert!(text.contains("set_acp_command"));
         assert!(text.contains("正在使用页面设置"));
+        assert!(text.contains("连接失败：HTTP 401: bad key"), "{text}");
+        assert!(text.contains("\"tone\":\"error\""), "{text}");
+
+        let success = ConnectionTest::Success("HTTP 200 · model m · 12 ms".into());
+        let text = {
+            let mut opts = base_opts("m", UiLocale::En);
+            opts.settings_mode = true;
+            opts.settings_draft = Some(&draft);
+            opts.connection_test = Some(&success);
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("Connection OK: HTTP 200"), "{text}");
+        assert!(text.contains("\"tone\":\"success\""), "{text}");
 
         let now = 1_000_000_000_000u64;
         assert_eq!(

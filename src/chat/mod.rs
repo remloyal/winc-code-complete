@@ -56,6 +56,14 @@ pub struct EditedFile {
     pub after: String,
 }
 
+/// Result of an in-page "Test connection" request.
+#[derive(Debug, Clone)]
+pub enum ConnectionTest {
+    Pending,
+    Success(String),
+    Error(String),
+}
+
 #[derive(Debug)]
 pub enum ChatEditorPurpose {
     Attach,
@@ -79,6 +87,8 @@ pub struct ChatRuntime {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
+    pub connection_test: Option<ConnectionTest>,
+    pub connection_test_seq: u64,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -116,6 +126,8 @@ impl Default for ChatRuntime {
             settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
                 &crate::config::PluginConfig::default(),
             ),
+            connection_test: None,
+            connection_test_seq: 0,
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,

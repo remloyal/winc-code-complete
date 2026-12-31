@@ -173,6 +173,103 @@ impl ChatClient {
         Ok(Self { http })
     }
 
+    /// Sends a minimal non-streaming chat completion to verify the endpoint, API key and model.
+    /// Returns a short success detail (`HTTP 200 · model … · N ms`) or a user-facing error.
+    pub async fn test_connection(
+        &self,
+        cfg: &ChatModelConfig,
+        api_key: &str,
+    ) -> Result<String, String> {
+        let base = cfg.base_url.trim();
+        if base.is_empty() {
+            return Err("base URL is empty".to_owned());
+        }
+        if cfg.model.trim().is_empty() {
+            return Err("model is empty (set chatModel or a chat role)".to_owned());
+        }
+        if cfg.provider == Provider::Custom && !base.contains("://") {
+            return Err("invalid base URL (include http:// or https://)".to_owned());
+        }
+        let endpoint = resolve_chat_endpoint(cfg.provider, base);
+        let is_ollama_native = endpoint.ends_with("/api/chat");
+        let body = if is_ollama_native {
+            json!({
+                "model": cfg.model,
+                "messages": [{ "role": "user", "content": "ping" }],
+                "stream": false,
+                "options": { "num_predict": 1 }
+            })
+        } else {
+            json!({
+                "model": cfg.model,
+                "messages": [{ "role": "user", "content": "ping" }],
+                "stream": false,
+                "max_tokens": 1
+            })
+        };
+        let mut builder = self
+            .http
+            .post(&endpoint)
+            .timeout(Duration::from_secs(25))
+            .json(&body);
+        if cfg.provider != Provider::Ollama && !api_key.trim().is_empty() {
+            builder = builder.bearer_auth(api_key.trim());
+        }
+        let started = std::time::Instant::now();
+        let response = builder.send().await.map_err(|e| {
+            if e.is_timeout() {
+                "request timed out after 25s".to_owned()
+            } else if e.is_connect() {
+                format!("connection failed: {e}")
+            } else {
+                e.to_string()
+            }
+        })?;
+        let elapsed = started.elapsed().as_millis();
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let text = response.text().await.unwrap_or_default();
+            let msg = extract_error_message(&text);
+            let msg = if msg.trim().is_empty() {
+                status
+                    .canonical_reason()
+                    .unwrap_or("request failed")
+                    .to_owned()
+            } else {
+                msg
+            };
+            return Err(match code {
+                401 | 403 => format!("HTTP {code}: {msg} (check API key)"),
+                404 => format!("HTTP 404: {msg} (check base URL and model)"),
+                429 => format!("HTTP 429: {msg} (rate limit or quota)"),
+                _ => format!("HTTP {code}: {msg}"),
+            });
+        }
+        let text = response.text().await.map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_str(&text).map_err(|_| {
+            let snippet: String = text.chars().take(120).collect();
+            format!(
+                "HTTP {} but response is not JSON: {snippet}",
+                status.as_u16()
+            )
+        })?;
+        if value.get("error").is_some()
+            && value.get("choices").is_none()
+            && value.get("message").is_none()
+        {
+            return Err(format!("provider error: {}", extract_error_message(&text)));
+        }
+        let model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(cfg.model.as_str());
+        Ok(format!(
+            "HTTP {} · model {model} · {elapsed} ms",
+            status.as_u16()
+        ))
+    }
+
     pub async fn chat_stream<F>(
         &self,
         cfg: &ChatModelConfig,

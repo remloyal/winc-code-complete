@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.5
+
+### Connection test in page settings
+- Added a **Test connection** button to the in-page settings view. It sends a minimal non-streaming chat request (`max_tokens: 1`, `"ping"`) using the values currently in the form, including unsaved edits (provider, `chatModel`, Base URL, model, API key from the Winc credential store).
+- Success shows a green status line with HTTP status, resolved model and latency (e.g. `Connection OK: HTTP 200 · model mock-chat · 120 ms`).
+- Failures show a red status line with details: missing API key (for providers that require one), empty base URL/model, invalid URL, connection/timeout errors, and HTTP errors with provider message plus hints for 401/403 (API key), 404 (base URL/model) and 429 (rate limit/quota). Non-JSON 200 responses are also reported.
+- Results clear when settings fields are edited, settings are closed/saved/reset, or a new test starts; the button is disabled while a test is in flight. Works for DeepSeek, Codestral, Ollama native `/api/chat`, and custom OpenAI-compatible endpoints.
+- Tests: new e2e covering success request shape/auth header, 401 error display, and missing-key error without network call.
+
 ## 0.0.4
 
 ### Redesigned panel UI and in-page settings

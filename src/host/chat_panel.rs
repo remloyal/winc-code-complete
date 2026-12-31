@@ -21,7 +21,9 @@ use crate::chat::session::{
     extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
 };
 use crate::chat::tools;
-use crate::chat::{commands, ChatEditorPurpose, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL};
+use crate::chat::{
+    commands, ChatEditorPurpose, ConnectionTest, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL,
+};
 use crate::config::{apply_autocomplete_role, PluginConfig};
 use crate::i18n::UiLocale;
 use crate::rpc::Position;
@@ -298,6 +300,32 @@ impl Engine {
                     }
                 }
             }
+            PendingRpcRequest::ChatTestGetSecret { seq, cfg } => {
+                if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+                    return;
+                }
+                let key = msg
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                    let err = match self.locale {
+                        UiLocale::En => {
+                            "missing API key — set it in Settings → Plugins → Winc Complete"
+                                .to_owned()
+                        }
+                        UiLocale::Zh => {
+                            "缺少 API Key，请在 设置 → 插件 → Winc Complete 中填写".to_owned()
+                        }
+                    };
+                    self.chat.connection_test = Some(ConnectionTest::Error(err));
+                    self.render_chat_full();
+                } else {
+                    self.spawn_connection_test(seq, cfg, key);
+                }
+            }
             PendingRpcRequest::ChatGetEditor { purpose } => {
                 self.handle_chat_editor_result(purpose, msg);
             }
@@ -462,7 +490,7 @@ impl Engine {
         // clicks stay valid; other actions are deduped because Winc may emit click+activate pairs.
         let dedupe = !matches!(
             id,
-            "send" | "stop" | "tool_allow" | "tool_allow_all" | "tool_deny"
+            "send" | "stop" | "tool_allow" | "tool_allow_all" | "tool_deny" | "test_connection"
         );
         if dedupe && self.chat_action_recent(id) {
             return;
@@ -519,11 +547,14 @@ impl Engine {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
                     self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                    self.chat.connection_test = None;
+                    self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                     self.chat.session.notice = None;
                     self.chat.session.last_error = None;
                 }
                 self.render_chat_full();
             }
+            "test_connection" => self.start_connection_test(),
             "settings_back" => {
                 self.chat.settings_mode = false;
                 self.render_chat_full();
@@ -699,8 +730,9 @@ impl Engine {
             "set_base_url" => self.chat.settings_draft.base_url = value.to_owned(),
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
-            _ => {}
+            _ => return,
         }
+        self.chat.connection_test = None;
     }
 
     /// Handles `winc/change` values from select/checkbox controls.
@@ -744,6 +776,7 @@ impl Engine {
             }
             _ => return,
         }
+        self.chat.connection_test = None;
         self.render_chat_full();
     }
 
@@ -813,6 +846,8 @@ impl Engine {
                 self.rebuild_config_with_overrides();
                 self.chat_reset_acp();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                self.chat.connection_test = None;
+                self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                 self.chat.session.last_error = None;
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => "Reset to Winc plugin settings.".to_owned(),
@@ -825,6 +860,69 @@ impl Engine {
                 self.render_chat_full();
             }
         }
+    }
+
+    /// Tests the chat connection using the current settings draft (including unsaved edits).
+    fn start_connection_test(&mut self) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
+        let seq = self.chat.connection_test_seq;
+        let mut effective = self.config.clone();
+        self.chat.settings_draft.apply_to(&mut effective);
+        let cfg = ChatModelConfig::resolve(&effective);
+        if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+            let err = match self.locale {
+                UiLocale::En => "base URL or model is empty".to_owned(),
+                UiLocale::Zh => "Base URL 或模型为空".to_owned(),
+            };
+            self.chat.connection_test = Some(ConnectionTest::Error(err));
+            self.render_chat_full();
+            return;
+        }
+        self.chat.connection_test = Some(ConnectionTest::Pending);
+        self.render_chat_full();
+        match cfg.api_key_secret.clone() {
+            Some(key_name) => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::ChatTestGetSecret { seq, cfg },
+                    },
+                );
+                self.rpc.get_secret(id, &key_name);
+            }
+            None => self.spawn_connection_test(seq, cfg, String::new()),
+        }
+    }
+
+    fn spawn_connection_test(&mut self, seq: u64, cfg: ChatModelConfig, key: String) {
+        let Some(client) = self.chat_client.clone() else {
+            self.chat.connection_test = Some(ConnectionTest::Error(
+                "chat HTTP client unavailable".to_owned(),
+            ));
+            self.render_chat_full();
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = client.test_connection(&cfg, &key).await;
+            let _ = tx.send(WorkerEvent::ChatTest { seq, result });
+        });
+    }
+
+    pub(super) fn chat_connection_test_event(&mut self, seq: u64, result: Result<String, String>) {
+        if seq != self.chat.connection_test_seq || !self.chat.settings_mode {
+            return;
+        }
+        self.chat.connection_test = Some(match result {
+            Ok(detail) => ConnectionTest::Success(detail),
+            Err(err) => ConnectionTest::Error(err),
+        });
+        self.render_chat_full();
     }
 
     fn chat_action_recent(&mut self, id: &str) -> bool {
@@ -870,6 +968,10 @@ impl Engine {
         } else {
             None
         };
+        if !self.chat.settings_mode {
+            self.chat.connection_test = None;
+        }
+        let connection_test = self.chat.connection_test.as_ref();
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -885,6 +987,7 @@ impl Engine {
                 .is_some_and(|saved| !saved.is_empty()),
             api_key_present: self.api_key.is_some(),
             approval_policy,
+            connection_test,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.rpc.notify(

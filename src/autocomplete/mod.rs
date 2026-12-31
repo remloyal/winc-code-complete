@@ -43,6 +43,10 @@ pub enum WorkerEvent {
         seq: u64,
         result: Result<crate::chat::llm::ChatTurnResult, FimError>,
     },
+    ChatTest {
+        seq: u64,
+        result: Result<String, String>,
+    },
     Acp {
         event: crate::acp::AcpEvent,
     },
