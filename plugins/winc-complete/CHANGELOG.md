@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.7
+
+### Custom gateway FIM fallback to chat completions
+- Custom OpenAI-compatible endpoints that only serve `/v1/chat/completions` (for example Magpie-style gateways returning 404 for `/v1/completions`) now work for inline completion: when the legacy `/completions` request fails with 404/405/501 or returns an HTML page, the plugin automatically retries against `{base}/chat/completions`.
+- The chat fallback asks the model to continue the code at the cursor (system + user message with file path, bounded cross-file context, code before/after cursor, and `stop`), streams `choices[0].delta.content` (ignoring `reasoning_content`) and parses non-streaming `choices[0].message.content` too; existing post-processing/FIM limits still apply.
+- A custom Base URL that already ends in `/chat/completions` uses the chat path directly; `.../v1/completions` maps to `.../v1/chat/completions`.
+- Tests: unit tests for chat endpoint mapping and chat SSE/JSON extraction; new e2e where `/v1/completions` returns 404 and the ghost suggestion is produced from the `/v1/chat/completions` SSE fallback.
+
 ## 0.0.6
 
 ### Agent web fetch and task list

@@ -573,3 +573,186 @@ async fn e2e_missing_deepseek_key_shows_no_key_status() {
     let _ = timeout(Duration::from_secs(5), plugin.child.wait()).await;
     plugin.shutdown().await;
 }
+
+async fn read_http_with_path(socket: &mut TcpStream) -> Option<(String, Value)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let path = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_owned();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    serde_json::from_slice(&body)
+        .ok()
+        .map(|value| (path, value))
+}
+
+#[tokio::test]
+async fn e2e_custom_chat_only_gateway_falls_back_to_chat_completions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let legacy_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let chat_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let legacy_srv = legacy_paths.clone();
+    let chat_srv = chat_bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((path, body)) = read_http_with_path(&mut socket).await else {
+                continue;
+            };
+            let response = if path == "/v1/completions" {
+                legacy_srv.lock().await.push(path);
+                let payload = r#"{"error":{"message":"magpie serves /v1/chat/completions, /v1/responses","type":"not_found_error"}}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else if path == "/v1/chat/completions" {
+                chat_srv.lock().await.push(body);
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"return a\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                    .to_owned()
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut plugin = spawn_plugin().await;
+    let mut requests = Vec::new();
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/initialize",
+            "params": initialize_params(json!({
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "model": "group/deepseek-flash",
+                "template": "auto",
+                "contextSize": "compact",
+                "multiline": "auto",
+                "debounceMs": 50,
+                "disabledLanguages": "markdown,plaintext",
+                "customApiKey": ""
+            }))
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/documentOpened",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "name": "main.py",
+                "path": "C:\\tmp\\proj\\main.py",
+                "language": "python",
+                "readOnly": false,
+                "modified": false,
+                "text": "def fib(a):\n    "
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/selectionChanged",
+            "params": {
+                "document": 1,
+                "revision": 1,
+                "selections": [
+                    { "start": { "line": 2, "column": 5 }, "end": { "line": 2, "column": 5 }, "reversed": false }
+                ],
+                "visibleLines": { "start": 1, "end": 2 }
+            }
+        }))
+        .await;
+    plugin
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "winc/action",
+            "params": { "action": "trigger" }
+        }))
+        .await;
+
+    let ghost = plugin
+        .wait_notification(
+            |msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/setGhostText")
+                    && msg["params"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("return a"))
+            },
+            &mut requests,
+        )
+        .await;
+    assert_eq!(ghost["params"]["text"], "return a");
+    assert_eq!(legacy_paths.lock().await.as_slice(), ["/v1/completions"]);
+    {
+        let bodies = chat_bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one chat fallback request");
+        let body = &bodies[0];
+        assert_eq!(body["model"], "group/deepseek-flash");
+        assert_eq!(body["stream"], true);
+        assert!(body["stop"].is_array());
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        let user = messages[1]["content"].as_str().unwrap();
+        assert!(user.contains("def fib(a):"), "{user}");
+        assert!(user.contains("Code before cursor:"), "{user}");
+        assert!(user.contains("main.py"), "{user}");
+    }
+
+    plugin
+        .send(&json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), plugin.child.wait()).await;
+    plugin.shutdown().await;
+    server.abort();
+}

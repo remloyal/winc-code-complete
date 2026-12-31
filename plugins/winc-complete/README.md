@@ -4,13 +4,14 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.6): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, and agent web fetch + task list.
+> Development preview (`remloyal.winc-complete`, v0.0.7): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, agent web fetch + task list, and chat-completions fallback for custom FIM gateways.
 
 ## Features
 
 - Inline ghost-text suggestions via Winc's native `winc/setGhostText` (Tab accepts, Esc dismisses). Pressing `Ctrl+Space` also exposes the active ghost suggestion in Winc's completion list (`winc/completion`; automatic triggers return no items so the list never competes with ghost text).
 - Providers: **DeepSeek** FIM (`api.deepseek.com/beta`, default `deepseek-flash`), **Codestral** (`api.mistral.ai/v1/fim/completions`, default `codestral-latest`), **Ollama** local (`/api/generate`, default `qwen2.5-coder:7b`), and **Custom** OpenAI-compatible `/completions` endpoints.
 - FIM prompt templates adapted from Continue for custom endpoints: `qwen-coder`, `deepseek`, `codestral`, `starcoder`, `codellama`, `codegemma`, `granite4`, `seed-coder`, `hole-filler` (auto-selected from the model name), with multi-file context injection (Qwen `<|file_sep|>`, Codestral `+++++ path`, StarCoder `<file_sep>`).
+- Chat-only custom gateways (no legacy `/completions`, e.g. Magpie): if `{base}/completions` returns 404/405/501 or HTML, the plugin automatically falls back to `{base}/chat/completions` with a code-continuation prompt (file path, context, code before/after cursor) and streams `delta.content` (reasoning content is ignored). A Base URL already ending in `/chat/completions` uses this path directly.
 - **Cross-file context**: recently edited ranges, open tabs, workspace-bounded imports (Python / Rust / JS-TS / quoted includes), BM25-ranked snippets, **LSP definitions / hover**, and nearby **LSP diagnostics** from Winc's attached language servers, assembled into a KV-cache-friendly pinned header (per 16-line bucket / 45s TTL). Three context budgets (`compact` / `balanced` / `large`).
 - **Continue-style model config**: point `configFile` at a JSON file with `models` and `roles`; the `autocomplete` role overrides provider, model, base URL, template and a declared secret key name (`deepseekApiKey` / `codestralApiKey` / `customApiKey`). The file is watched and reloaded on change.
 - Completion cache (LRU) for repeated contexts, shown as `local` hits in the status bar tooltip.

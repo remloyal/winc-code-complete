@@ -4,13 +4,14 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.6）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试，以及 Agent 网页抓取与任务清单。
+> 开发预览（`remloyal.winc-complete`，v0.0.7）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单，以及自定义 FIM 网关的 chat/completions 回退。
 
 ## 功能
 
 - 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。按 `Ctrl+Space` 还会把当前幽灵建议作为补全列表候选项（`winc/completion`）显示；自动触发返回空列表，避免与幽灵文本竞争。
 - 提供方：**DeepSeek** FIM（`api.deepseek.com/beta`，默认 `deepseek-flash`）、**Codestral**（`api.mistral.ai/v1/fim/completions`，默认 `codestral-latest`）、**Ollama** 本地（`/api/generate`，默认 `qwen2.5-coder:7b`）、**自定义** OpenAI 兼容 `/completions` 端点。
 - 自定义端点支持参考 Continue 的 FIM 模板：`qwen-coder`、`deepseek`、`codestral`、`starcoder`、`codellama`、`codegemma`、`granite4`、`seed-coder`、`hole-filler`（`auto` 按模型名自动匹配），并支持多文件上下文注入（Qwen `<|file_sep|>`、Codestral `+++++ path`、StarCoder `<file_sep>`）。
+- 仅提供 chat 接口的自定义网关（无旧版 `/completions`，如 Magpie）：当 `{base}/completions` 返回 404/405/501 或 HTML 页面时，自动回退到 `{base}/chat/completions`，以“续写光标处代码”的提示词（文件路径、跨文件上下文、光标前后代码）请求并流式读取 `delta.content`（忽略推理内容）；Base URL 直接填 `/chat/completions` 也会走该路径。
 - **跨文件上下文**：最近编辑区间、打开标签、工作区内的 imports 解析（Python / Rust / JS-TS / 引号 include）、BM25 检索片段，以及来自 Winc 已挂载语言服务器的 **LSP 定义 / hover** 与光标附近的 **LSP 诊断**；组装为 KV cache 友好的固定头部（16 行分桶 / 45 秒 TTL）。三档上下文预算（`compact` / `balanced` / `large`）。
 - **Continue 风格模型配置**：`configFile` 指向带 `models` 与 `roles` 的 JSON 文件；`autocomplete` 角色可覆盖提供方、模型、Base URL、模板以及声明的密钥名（`deepseekApiKey` / `codestralApiKey` / `customApiKey`）。文件被监听并在变更时重载。
 - 补全缓存（LRU），状态栏 tooltip 中以 `local` 显示本地命中次数。

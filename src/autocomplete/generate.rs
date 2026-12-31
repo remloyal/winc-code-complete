@@ -100,12 +100,27 @@ pub fn resolve_fim_endpoint(provider: Provider, base_url: &str) -> String {
             }
         }
         Provider::Custom => {
-            if trimmed.ends_with("/completions") || trimmed.ends_with("/api/generate") {
+            if trimmed.ends_with("/chat/completions")
+                || trimmed.ends_with("/completions")
+                || trimmed.ends_with("/api/generate")
+            {
                 trimmed.to_owned()
             } else {
                 format!("{trimmed}/completions")
             }
         }
+    }
+}
+
+/// Chat-completions endpoint derived from a custom base URL (e.g. `.../v1` -> `.../v1/chat/completions`).
+pub fn chat_endpoint_from_base(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/api/chat") {
+        trimmed.to_owned()
+    } else if let Some(prefix) = trimmed.strip_suffix("/completions") {
+        format!("{prefix}/chat/completions")
+    } else {
+        format!("{trimmed}/chat/completions")
     }
 }
 
@@ -134,6 +149,11 @@ impl FimClient {
     {
         let started = Instant::now();
         let endpoint = resolve_fim_endpoint(req.provider, &req.base_url);
+        if req.provider == Provider::Custom && endpoint.ends_with("/chat/completions") {
+            return self
+                .complete_chat_streaming(req, started, &mut on_partial)
+                .await;
+        }
         let is_ollama_native = endpoint.ends_with("/api/generate");
 
         let (prompt, suffix, mut stop) = match (req.provider, is_ollama_native) {
@@ -173,8 +193,7 @@ impl FimClient {
             req.max_tokens
         };
 
-        let mut builder = self.http.post(&endpoint);
-        if is_ollama_native {
+        let body = if is_ollama_native {
             let mut body = json!({
                 "model": req.model,
                 "prompt": prompt,
@@ -188,7 +207,7 @@ impl FimClient {
             if let Some(s) = suffix.as_deref().filter(|s| !s.is_empty()) {
                 body["suffix"] = json!(s);
             }
-            builder = builder.json(&body);
+            body
         } else {
             let mut body = json!({
                 "model": req.model,
@@ -201,9 +220,109 @@ impl FimClient {
             if let Some(s) = suffix.as_deref().filter(|s| !s.is_empty()) {
                 body["suffix"] = json!(s);
             }
-            builder = builder.header("Accept", "text/event-stream").json(&body);
-        }
+            body
+        };
 
+        match self
+            .post_and_parse(
+                req,
+                &endpoint,
+                is_ollama_native,
+                &body,
+                started,
+                &mut on_partial,
+            )
+            .await
+        {
+            Err(FimError::HttpStatus(code, message))
+                if req.provider == Provider::Custom
+                    && (matches!(code, 404 | 405 | 501)
+                        || message.contains("endpoint returned HTML")) =>
+            {
+                crate::log_debug!(
+                    "FIM endpoint {} unavailable (HTTP {}: {}); falling back to chat/completions",
+                    endpoint,
+                    code,
+                    message
+                );
+                self.complete_chat_streaming(req, started, &mut on_partial)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// Fallback for chat-only OpenAI-compatible gateways: asks the chat model to continue the
+    /// code at the cursor, returning only the text to insert.
+    async fn complete_chat_streaming<F>(
+        &self,
+        req: &FimRequest,
+        started: Instant,
+        on_partial: &mut F,
+    ) -> Result<FimResponse, FimError>
+    where
+        F: FnMut(&str),
+    {
+        let endpoint = chat_endpoint_from_base(&req.base_url);
+        let stop = vec![if req.single_line {
+            "\n".to_owned()
+        } else {
+            "\n\n\n".to_owned()
+        }];
+        let max_tokens = if req.single_line {
+            req.max_tokens.min(48)
+        } else {
+            req.max_tokens
+        };
+        let system = "You are a code completion engine embedded in an editor. Complete the code at the cursor position. Return ONLY the code that should be inserted at the cursor: no markdown fences, no explanations, and do not repeat code that is already present. Match the surrounding indentation style.";
+        let mut user = String::new();
+        if !req.context.trim().is_empty() {
+            user.push_str("Relevant context from other files:\n");
+            user.push_str(req.context.trim());
+            user.push_str("\n\n");
+        }
+        let file = if req.file_path.trim().is_empty() {
+            "current file"
+        } else {
+            req.file_path.trim()
+        };
+        user.push_str(&format!(
+            "File: {file}\n\nCode before cursor:\n{}\n\nCode after cursor:\n{}\n\nWrite only the code to insert at the cursor (between prefix and suffix).",
+            req.prefix, req.suffix
+        ));
+        let body = json!({
+            "model": req.model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": true,
+            "stop": stop,
+        });
+        self.post_and_parse(req, &endpoint, false, &body, started, on_partial)
+            .await
+    }
+
+    async fn post_and_parse<F>(
+        &self,
+        req: &FimRequest,
+        endpoint: &str,
+        is_ollama_native: bool,
+        body: &Value,
+        started: Instant,
+        on_partial: &mut F,
+    ) -> Result<FimResponse, FimError>
+    where
+        F: FnMut(&str),
+    {
+        let mut builder = self.http.post(endpoint);
+        if is_ollama_native {
+            builder = builder.json(body);
+        } else {
+            builder = builder.header("Accept", "text/event-stream").json(body);
+        }
         if req.provider != Provider::Ollama && !req.api_key.trim().is_empty() {
             builder = builder.bearer_auth(req.api_key.trim());
         }
@@ -231,6 +350,12 @@ impl FimClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if content_type.contains("text/html") {
+            return Err(FimError::HttpStatus(
+                415,
+                "endpoint returned HTML instead of an API response".to_owned(),
+            ));
+        }
         if content_type.contains("application/json") {
             let text = response
                 .text()
@@ -312,7 +437,7 @@ impl FimClient {
                             usage: chunk_usage,
                             done,
                         } => {
-                            let now_stopped = push(delta, chunk_usage, &mut on_partial);
+                            let now_stopped = push(delta, chunk_usage, on_partial);
                             if now_stopped {
                                 stopped_by_limit = true;
                             }
@@ -341,7 +466,7 @@ impl FimClient {
                 ..
             } = parse_stream_line(&line, is_ollama_native)
             {
-                let _ = push(delta, chunk_usage, &mut on_partial);
+                let _ = push(delta, chunk_usage, on_partial);
             }
         }
 
@@ -406,12 +531,16 @@ fn extract_text_and_usage(val: &Value) -> (Option<String>, Option<TokenUsage>) {
     let delta = val
         .pointer("/choices/0/text")
         .and_then(Value::as_str)
-        .map(str::to_owned)
         .or_else(|| {
-            val.get("response")
+            val.pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+        })
+        .or_else(|| {
+            val.pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| val.get("response").and_then(Value::as_str))
+        .map(str::to_owned);
     let usage = parse_openai_usage(val.get("usage")).or_else(|| parse_ollama_usage(val));
     (delta, usage)
 }
@@ -504,6 +633,22 @@ mod tests {
             resolve_fim_endpoint(Provider::Custom, "http://localhost:8000/v1/completions"),
             "http://localhost:8000/v1/completions"
         );
+        assert_eq!(
+            resolve_fim_endpoint(Provider::Custom, "http://host:3430/v1/chat/completions"),
+            "http://host:3430/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint_from_base("http://host:3430/v1"),
+            "http://host:3430/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint_from_base("http://host:3430/v1/completions"),
+            "http://host:3430/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint_from_base("http://host:3430/v1/chat/completions"),
+            "http://host:3430/v1/chat/completions"
+        );
     }
 
     #[test]
@@ -512,6 +657,17 @@ mod tests {
             StreamEvent::Chunk { delta, .. } => assert_eq!(delta.as_deref(), Some("hello")),
             _ => panic!("expected chunk"),
         }
+        match parse_stream_line(
+            r#"data: {"choices":[{"delta":{"content":"world","reasoning_content":"skip"}}]}"#,
+            false,
+        ) {
+            StreamEvent::Chunk { delta, .. } => assert_eq!(delta.as_deref(), Some("world")),
+            _ => panic!("expected chat chunk"),
+        }
+        let (content, _) = extract_text_and_usage(&json!({
+            "choices": [{ "message": { "role": "assistant", "content": "answer" } }]
+        }));
+        assert_eq!(content.as_deref(), Some("answer"));
         assert!(matches!(
             parse_stream_line("data: [DONE]", false),
             StreamEvent::Done
