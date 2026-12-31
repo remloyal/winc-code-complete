@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.3）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则与历史搜索。
+> 开发预览（`remloyal.winc-complete`，v0.0.4）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索，以及重做后的面板界面与页面内设置。
 
 ## 功能
 
@@ -38,6 +38,13 @@
 - **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`、`.winc-complete/rules.md` 以及 `.winc-complete/rules/*.md`。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。规则文件可用 frontmatter `globs` 限定仅对匹配的当前文件生效（见下文）。
 - **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
 - 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`（或 Continue 的 `apiBase`）/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
+
+### 面板布局与页面内设置
+
+- 顶部图标按钮：**＋**（新对话）、**历史**（会话列表）、**齿轮**（页面内设置）、**删除**（清空当前对话）；第二行显示 `模式：Chat/Agent` 切换与当前模型名。
+- 输入区由提示条、已附加的上下文标签、多行输入框和底部工具栏组成：**＋**（附加选区/文件）、**文件**（附加打开文件）、模式切换、审批策略下拉（`每次询问` / `自动编辑` / `全部允许`，ACP Agent 模式隐藏）、**重新生成**、**发送/停止**。
+- **历史** 视图改为会话卡片：标题、最后一条消息摘要、相对时间（`刚刚`、`8 个月前` 等）、重命名/删除按钮、实时搜索以及“更多（N）”分页（首屏 8 条，每次再加载 20 条）。
+- 点击 **齿轮** 打开页面内设置：服务提供方、`chatModel`、补全模型覆盖、Base URL、API Key 状态与指引、审批策略、`autoContext` 复选框、Agent 后端（内置/ACP）、ACP 预设与命令、规则文件。**保存** 只把与 Winc 插件设置不同的值写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复 Winc 设置** 删除覆盖文件并回到 Winc 设置；**取消** 丢弃草稿。API Key 不会写入该文件，仍只保存在 Winc 系统凭据库。
 
 ### 自定义斜杠命令与作用域规则
 

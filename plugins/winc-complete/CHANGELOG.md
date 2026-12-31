@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.4
+
+### Redesigned panel UI and in-page settings
+- Chat panel header redesigned with compact icon buttons (`new`, `history`, `settings`, `clear`) and a bold view title; mode toggle + model label shown in a second row.
+- Composer redesigned with a tip banner, attached-context chips, multiline input, and a bottom toolbar: attach (`+`) / open-files icons, `Mode: Chat/Agent` toggle, approval-policy dropdown (`bar_policy`), Regenerate, and Send/Stop. Approval dropdown is hidden when Agent mode uses an external ACP backend.
+- History view redesigned into session cards showing title, last-message preview, relative timestamp (`刚刚` / `8 个月前` etc.), rename/delete actions, live search, and "More (N)" pagination (8 per page, +20 on demand).
+- New in-page settings view (gear button): provider, `chatModel`, model override, Base URL, API key status + help, approval policy, `autoContext` checkbox, Agent backend + ACP agent preset/command, and rules file. Save/Reset/Cancel actions at the top; ACP fields appear only when the backend is ACP.
+- Page settings persist as JSON overrides in `%APPDATA%\winc-complete\panel-settings.json` (or `WINC_COMPLETE_PANEL_SETTINGS`); only values that differ from Winc plugin settings are stored. Overrides are applied over Winc settings on load/change and can be cleared with **Reset to Winc**. API keys remain exclusively in the Winc credential store.
+- Tests: unit tests for override diffing/persistence/apply and page rendering (settings view, relative time); new e2e covering settings open/change/save/reset, override file contents, and toolbar approval-policy persistence; e2e hosts isolate `WINC_COMPLETE_PANEL_SETTINGS`.
+
 ## 0.0.3
 
 ### Chat context, custom commands, scoped rules and history search

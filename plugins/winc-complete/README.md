@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.3): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules and history search.
+> Development preview (`remloyal.winc-complete`, v0.0.4): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, and a redesigned panel with in-page settings.
 
 ## Features
 
@@ -38,6 +38,13 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md`, `.winc-complete/rules.md`, and `.winc-complete/rules/*.md` from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars). Rule files can use frontmatter `globs` to apply only when the active editor file matches (see below).
 - **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
 - Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`/`apiBase`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
+
+### Panel layout & in-page settings
+
+- The header has compact icon buttons: **＋** (new chat), **history** (conversations), **gear** (in-page settings), and **trash** (clear current conversation). The second row shows the `Mode: Chat/Agent` toggle and the active model label.
+- The composer shows a tip banner, attached-context chips, the multiline input, and a bottom toolbar: **＋** (attach selection/file), **file** (attach open files), mode toggle, approval-policy dropdown (`Ask every time` / `Auto edits` / `Auto all`; hidden for ACP Agent mode), **Regenerate**, and **Send/Stop**.
+- **History** shows session cards with title, last-message preview, relative time (`just now`, `8mo ago` / `刚刚`, `8 个月前`), rename/delete buttons, live search, and **More (N)** pagination (8 visible, +20 per click).
+- Click the **gear** button to open the in-page settings view: provider, `chatModel`, completion model override, Base URL, API key status + help, approval policy, `autoContext` checkbox, Agent backend (built-in/ACP), ACP preset/command, and rules file. **Save** persists only values that differ from the Winc plugin settings to `%APPDATA%\winc-complete\panel-settings.json` (override with `WINC_COMPLETE_PANEL_SETTINGS`); **Reset to Winc** deletes the overrides file and returns to Winc settings; **Cancel** discards the draft. API keys are never stored there and remain in Winc's credential store.
 
 ### Custom slash commands & scoped rules
 

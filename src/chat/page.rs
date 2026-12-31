@@ -1,8 +1,13 @@
 //! Builds the Winc page node tree for the Chat/Agent panel and computes incremental
 //! node updates while streaming. Pure functions — no I/O or RPC here.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde_json::{json, Value};
 
+use crate::chat::panel_settings::{
+    value_index, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
+};
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
 use crate::chat::EditedFile;
@@ -15,6 +20,22 @@ pub const HISTORY_LIST_ID: &str = "history_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
+
+/// View state supplied by the host when rendering the panel.
+pub struct ChatViewOptions<'a> {
+    pub model_label: &'a str,
+    pub locale: UiLocale,
+    pub history_mode: bool,
+    pub settings_mode: bool,
+    pub agent_mode: bool,
+    pub pending_approval: Option<(&'a str, &'a str)>,
+    pub edited_paths: &'a [EditedFile],
+    pub settings_draft: Option<&'a SettingsDraft>,
+    pub has_overrides: bool,
+    pub api_key_present: bool,
+    /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
+    pub approval_policy: Option<&'a str>,
+}
 
 fn clip(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -55,8 +76,45 @@ fn button(
     })
 }
 
+fn icon_button(
+    id: &str,
+    icon: &str,
+    label: &str,
+    primary: bool,
+    subtle: bool,
+    compact: bool,
+    tooltip: &str,
+) -> Value {
+    let mut value = button(id, label, primary, subtle, compact, tooltip);
+    value["icon"] = json!(icon);
+    value
+}
+
+fn select_control(
+    id: &str,
+    options: Vec<String>,
+    selected: usize,
+    opens_up: bool,
+    tooltip: &str,
+) -> Value {
+    json!({
+        "type": "select",
+        "id": id,
+        "kind": "dropdown",
+        "options": options,
+        "value": selected,
+        "compact": true,
+        "opens": if opens_up { "up" } else { "down" },
+        "tooltip": tooltip
+    })
+}
+
 fn muted_text(text: &str) -> Value {
     json!({ "type": "text", "muted": true, "text": text })
+}
+
+fn bold_text(text: &str) -> Value {
+    json!({ "type": "text", "spans": [{ "text": text, "bold": true }] })
 }
 
 fn markdown(id: &str, source: &str) -> Value {
@@ -71,98 +129,159 @@ pub fn stream_markdown_node(source: &str) -> Value {
     markdown(STREAM_NODE_ID, source)
 }
 
-pub fn build_nodes(
-    session: &ChatSession,
-    model_label: &str,
-    locale: UiLocale,
-    history_mode: bool,
-    agent_mode: bool,
-    pending_approval: Option<(&str, &str)>,
-    edited_paths: &[EditedFile],
-) -> Vec<Value> {
-    let head = build_header(session, model_label, locale, history_mode, agent_mode);
-    let body = if history_mode {
-        build_history(session, locale)
+pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> {
+    let head = build_header(session, opts);
+    let body = if opts.settings_mode {
+        build_settings(opts)
+    } else if opts.history_mode {
+        build_history(session, opts.locale)
     } else {
-        build_chat(session, locale, agent_mode, pending_approval, edited_paths)
+        build_chat(
+            session,
+            opts.locale,
+            opts.agent_mode,
+            opts.pending_approval,
+            opts.edited_paths,
+        )
     };
-    let bottom = build_bottom(session, locale);
-
+    let mut children = vec![head, body];
+    if !opts.settings_mode {
+        children.push(build_bottom(session, opts));
+    }
     vec![json!({
         "type": "box",
         "id": "view",
         "grow": true,
         "gap": 8,
-        "children": [head, body, bottom]
+        "children": children
     })]
 }
 
-fn build_header(
-    session: &ChatSession,
-    model_label: &str,
-    locale: UiLocale,
-    history_mode: bool,
-    agent_mode: bool,
-) -> Value {
-    let new_label = match locale {
-        UiLocale::En => "New",
+fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
+    let locale = opts.locale;
+    let title = match (opts.settings_mode, opts.history_mode, locale) {
+        (true, _, UiLocale::En) => "Settings",
+        (true, _, UiLocale::Zh) => "设置",
+        (false, true, UiLocale::En) => "Conversations",
+        (false, true, UiLocale::Zh) => "会话",
+        (false, false, UiLocale::En) => "Chat",
+        (false, false, UiLocale::Zh) => "聊天",
+    };
+    let new_tip = match locale {
+        UiLocale::En => "New chat",
         UiLocale::Zh => "新对话",
     };
-    let hist_label = match locale {
-        UiLocale::En => {
-            if history_mode {
-                "Back"
-            } else {
-                "History"
-            }
-        }
-        UiLocale::Zh => {
-            if history_mode {
-                "返回"
-            } else {
-                "历史"
-            }
-        }
+    let history_tip = match (opts.history_mode, locale) {
+        (true, UiLocale::En) => "Back to chat",
+        (true, UiLocale::Zh) => "返回对话",
+        (false, UiLocale::En) => "Conversation history",
+        (false, UiLocale::Zh) => "会话历史",
     };
-    let clear_label = match locale {
-        UiLocale::En => "Clear",
-        UiLocale::Zh => "清空",
+    let settings_tip = match (opts.settings_mode, locale) {
+        (true, UiLocale::En) => "Back to chat",
+        (true, UiLocale::Zh) => "返回对话",
+        (false, UiLocale::En) => "Panel settings",
+        (false, UiLocale::Zh) => "面板设置",
     };
-    let mode_label = match (agent_mode, locale) {
-        (true, UiLocale::En) => "Mode: Agent",
-        (false, UiLocale::En) => "Mode: Chat",
-        (true, UiLocale::Zh) => "模式：Agent",
-        (false, UiLocale::Zh) => "模式：Chat",
+    let clear_tip = match locale {
+        UiLocale::En => "Clear current conversation",
+        UiLocale::Zh => "清空当前对话",
     };
-    let mode_tip = match locale {
-        UiLocale::En => "Switch between Chat and Agent (tool calling)",
-        UiLocale::Zh => "在 Chat 与 Agent（工具调用）之间切换",
-    };
-    let mut row_children = vec![
-        button("new", new_label, false, true, true, new_label),
-        button("history", hist_label, false, true, true, hist_label),
-        button("clear", clear_label, false, true, true, clear_label),
-        button("mode", mode_label, agent_mode, !agent_mode, true, mode_tip),
-        muted_text(model_label),
-    ];
     let disabled = session.streaming;
-    for child in &mut row_children[..4] {
-        child["disabled"] = json!(disabled);
+    let mut top_children = vec![bold_text(title)];
+    top_children.push(json!({ "type": "box", "grow": true, "children": [] }));
+    for (id, icon, tip) in [
+        ("new", "winc:add", new_tip),
+        ("history", "winc:history", history_tip),
+        ("settings", "winc:settings", settings_tip),
+        ("clear", "winc:delete", clear_tip),
+    ] {
+        let mut control = icon_button(id, icon, "", false, true, true, tip);
+        control["disabled"] = json!(disabled);
+        top_children.push(control);
     }
-    json!({
+
+    let mut children = vec![json!({
         "type": "box",
-        "gap": 6,
-        "children": [
-            { "type": "box", "direction": "row", "gap": 4, "children": row_children },
-            { "type": "separator", "bleed": true }
-        ]
-    })
+        "direction": "row",
+        "gap": 4,
+        "children": top_children
+    })];
+    if !opts.history_mode && !opts.settings_mode {
+        let mode_label = match (opts.agent_mode, locale) {
+            (true, UiLocale::En) => "Mode: Agent",
+            (false, UiLocale::En) => "Mode: Chat",
+            (true, UiLocale::Zh) => "模式：Agent",
+            (false, UiLocale::Zh) => "模式：Chat",
+        };
+        let mode_tip = match locale {
+            UiLocale::En => "Switch between Chat and Agent (tool calling)",
+            UiLocale::Zh => "在 Chat 与 Agent（工具调用）之间切换",
+        };
+        let mut mode_button = button(
+            "mode",
+            mode_label,
+            opts.agent_mode,
+            !opts.agent_mode,
+            true,
+            mode_tip,
+        );
+        mode_button["disabled"] = json!(disabled);
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [mode_button, muted_text(opts.model_label)]
+        }));
+    }
+    children.push(json!({ "type": "separator", "bleed": true }));
+    json!({ "type": "box", "gap": 6, "children": children })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn format_relative_time(updated_at_ms: u64, now_ms: u64, locale: UiLocale) -> String {
+    let diff = now_ms.saturating_sub(updated_at_ms) / 1000;
+    if updated_at_ms == 0 || diff < 60 {
+        return match locale {
+            UiLocale::En => "just now".to_owned(),
+            UiLocale::Zh => "刚刚".to_owned(),
+        };
+    }
+    let (value, unit) = if diff < 3600 {
+        (diff / 60, 0)
+    } else if diff < 86_400 {
+        (diff / 3600, 1)
+    } else if diff < 30 * 86_400 {
+        (diff / 86_400, 2)
+    } else if diff < 365 * 86_400 {
+        ((diff / 86_400 / 30).max(1), 3)
+    } else {
+        ((diff / (365 * 86_400)).max(1), 4)
+    };
+    match (locale, unit) {
+        (UiLocale::En, 0) => format!("{value}m ago"),
+        (UiLocale::En, 1) => format!("{value}h ago"),
+        (UiLocale::En, 2) => format!("{value}d ago"),
+        (UiLocale::En, 3) => format!("{value}mo ago"),
+        (UiLocale::En, _) => format!("{value}y ago"),
+        (UiLocale::Zh, 0) => format!("{value} 分钟前"),
+        (UiLocale::Zh, 1) => format!("{value} 小时前"),
+        (UiLocale::Zh, 2) => format!("{value} 天前"),
+        (UiLocale::Zh, 3) => format!("{value} 个月前"),
+        (UiLocale::Zh, _) => format!("{value} 年前"),
+    }
 }
 
 fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
     let search_placeholder = match locale {
         UiLocale::En => "Search conversations…",
-        UiLocale::Zh => "搜索历史会话…",
+        UiLocale::Zh => "搜索会话…",
     };
     let search = json!({
         "type": "input",
@@ -172,9 +291,31 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
     });
     json!({
         "type": "box",
-        "gap": 4,
+        "gap": 6,
         "children": [search, history_list_node(session, locale)]
     })
+}
+
+fn conversation_preview(conv: &crate::chat::session::Conversation, locale: UiLocale) -> String {
+    let content = conv
+        .messages
+        .iter()
+        .rev()
+        .find(|message| !message.content.trim().is_empty())
+        .map(|message| {
+            message
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+    match content {
+        Some(text) => clip_chars(&text, 60),
+        None => match locale {
+            UiLocale::En => "No messages yet".to_owned(),
+            UiLocale::Zh => "暂无消息".to_owned(),
+        },
+    }
 }
 
 pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
@@ -209,22 +350,18 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Confirm delete",
         UiLocale::Zh => "确认删除",
     };
-    for conv in filtered {
-        let marker = if conv.id == session.current().id {
-            "● "
-        } else {
-            ""
-        };
-        let mut row = vec![button(
-            &format!("conv:{}", conv.id),
-            &format!("{marker}{}", conv.title),
-            conv.id == session.current().id,
-            conv.id != session.current().id,
-            false,
-            &conv.title,
-        )];
+    let now = now_ms();
+    let total = filtered.len();
+    let limit = session.history_limit.max(1);
+    for conv in filtered.into_iter().take(limit) {
+        let current = conv.id == session.current().id;
+        let marker = if current { "● " } else { "" };
+        let title = conv.title.clone();
+        let preview = conversation_preview(conv, locale);
+        let time = format_relative_time(conv.updated_at, now, locale);
+        let mut actions = Vec::new();
         if session.pending_delete == Some(conv.id) {
-            row.push(button(
+            actions.push(button(
                 &format!("confirmdelconv:{}", conv.id),
                 confirm_label,
                 true,
@@ -233,7 +370,7 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
                 confirm_label,
             ));
         } else {
-            row.push(button(
+            actions.push(button(
                 &format!("rename:{}", conv.id),
                 rename_label,
                 false,
@@ -241,7 +378,7 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
                 true,
                 rename_label,
             ));
-            row.push(button(
+            actions.push(button(
                 &format!("delconv:{}", conv.id),
                 delete_label,
                 false,
@@ -252,16 +389,355 @@ pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
         }
         children.push(json!({
             "type": "box",
+            "style": "surface",
+            "gap": 3,
+            "children": [
+                {
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        button(
+                            &format!("conv:{}", conv.id),
+                            &format!("{marker}{title}"),
+                            current,
+                            !current,
+                            true,
+                            &title,
+                        ),
+                        { "type": "box", "grow": true, "children": [] },
+                        muted_text(&time)
+                    ]
+                },
+                muted_text(&preview),
+                { "type": "box", "direction": "row", "gap": 4, "children": actions }
+            ]
+        }));
+    }
+    if total > limit {
+        let remaining = total - limit;
+        let more_label = match locale {
+            UiLocale::En => format!("More ({remaining})"),
+            UiLocale::Zh => format!("更多（{remaining}）"),
+        };
+        children.push(json!({
+            "type": "box",
             "direction": "row",
             "gap": 4,
-            "children": row
+            "children": [
+                button("history_more", &more_label, false, true, true, &more_label),
+                muted_text(&format!("{limit} / {total}"))
+            ]
         }));
     }
     json!({
         "type": "box",
         "id": HISTORY_LIST_ID,
         "grow": true,
+        "gap": 6,
+        "children": children
+    })
+}
+
+fn provider_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &[
+            "DeepSeek",
+            "Codestral",
+            "Ollama (local)",
+            "Custom (OpenAI-compatible)",
+        ],
+        UiLocale::Zh => &[
+            "DeepSeek",
+            "Codestral",
+            "Ollama（本地）",
+            "自定义（OpenAI 兼容）",
+        ],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn approval_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Ask every time", "Auto edits", "Auto all"],
+        UiLocale::Zh => &["每次询问", "自动编辑", "全部允许"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn backend_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Built-in Agent", "External ACP agent"],
+        UiLocale::Zh => &["内置 Agent", "外部 ACP agent"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Claude", "Codex", "Gemini", "Cline", "Qwen", "Custom"],
+        UiLocale::Zh => &["Claude", "Codex", "Gemini", "Cline", "Qwen", "自定义"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn field_group(label: &str, control: Value, hint: Option<&str>) -> Value {
+    let mut children = vec![muted_text(label), control];
+    if let Some(hint) = hint {
+        children.push(muted_text(hint));
+    }
+    json!({ "type": "box", "gap": 2, "children": children })
+}
+
+fn text_input(id: &str, value: &str, placeholder: &str) -> Value {
+    json!({
+        "type": "input",
+        "id": id,
+        "value": value,
+        "placeholder": placeholder
+    })
+}
+
+fn build_settings(opts: &ChatViewOptions) -> Value {
+    let locale = opts.locale;
+    let Some(draft) = opts.settings_draft else {
+        return json!({
+            "type": "box",
+            "gap": 6,
+            "children": [muted_text("Settings unavailable")]
+        });
+    };
+    let mut children = Vec::new();
+
+    let status_on = match locale {
+        UiLocale::En => "Using page overrides (saved locally, overrides Winc settings).",
+        UiLocale::Zh => "正在使用页面设置（保存在本机，覆盖 Winc 插件设置）。",
+    };
+    let status_off = match locale {
+        UiLocale::En => "Using Winc plugin settings.",
+        UiLocale::Zh => "正在使用 Winc 插件设置。",
+    };
+    let save_label = match locale {
+        UiLocale::En => "Save",
+        UiLocale::Zh => "保存",
+    };
+    let reset_label = match locale {
+        UiLocale::En => "Reset to Winc",
+        UiLocale::Zh => "恢复 Winc 设置",
+    };
+    let cancel_label = match locale {
+        UiLocale::En => "Cancel",
+        UiLocale::Zh => "取消",
+    };
+    let mut reset = button(
+        "reset_settings",
+        reset_label,
+        false,
+        true,
+        false,
+        reset_label,
+    );
+    reset["disabled"] = json!(!opts.has_overrides);
+    children.push(json!({
+        "type": "box",
+        "style": "surface",
         "gap": 4,
+        "children": [
+            muted_text(if opts.has_overrides { status_on } else { status_off }),
+            {
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    button("save_settings", save_label, true, false, false, save_label),
+                    reset,
+                    button("settings_back", cancel_label, false, true, false, cancel_label)
+                ]
+            }
+        ]
+    }));
+
+    let section_model = match locale {
+        UiLocale::En => "Model & service",
+        UiLocale::Zh => "模型与服务",
+    };
+    children.push(bold_text(section_model));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Provider",
+            UiLocale::Zh => "服务提供方",
+        },
+        select_control(
+            "set_provider",
+            provider_labels(locale),
+            value_index(PROVIDER_VALUES, &draft.provider),
+            false,
+            match locale {
+                UiLocale::En => "Completion provider",
+                UiLocale::Zh => "补全服务提供方",
+            },
+        ),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Chat model (chatModel)",
+            UiLocale::Zh => "对话模型（chatModel）",
+        },
+        text_input("set_chat_model", &draft.chat_model, "deepseek-flash"),
+        Some(match locale {
+            UiLocale::En => "Empty uses the provider default.",
+            UiLocale::Zh => "留空使用提供方默认模型。",
+        }),
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Completion model override (model)",
+            UiLocale::Zh => "补全模型覆盖（model）",
+        },
+        text_input("set_model", &draft.model, "default"),
+        None,
+    ));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Base URL (Ollama / Custom)",
+            UiLocale::Zh => "Base URL（Ollama / 自定义）",
+        },
+        text_input("set_base_url", &draft.base_url, "http://localhost:11434"),
+        None,
+    ));
+
+    let key_status = match (opts.api_key_present, locale) {
+        (true, UiLocale::En) => "API key for the current provider: configured",
+        (false, UiLocale::En) => "API key for the current provider: missing",
+        (true, UiLocale::Zh) => "当前提供方 API Key：已配置",
+        (false, UiLocale::Zh) => "当前提供方 API Key：未配置",
+    };
+    let key_label = match locale {
+        UiLocale::En => "How to set API keys",
+        UiLocale::Zh => "如何设置 API Key",
+    };
+    children.push(json!({
+        "type": "box",
+        "style": "surface",
+        "gap": 4,
+        "children": [
+            muted_text(key_status),
+            button("api_key_help", key_label, false, true, true, key_label)
+        ]
+    }));
+
+    children.push(bold_text(match locale {
+        UiLocale::En => "Agent & context",
+        UiLocale::Zh => "Agent 与上下文",
+    }));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Approval policy",
+            UiLocale::Zh => "审批策略",
+        },
+        select_control(
+            "set_approval",
+            approval_labels(locale),
+            value_index(APPROVAL_VALUES, &draft.approval_policy),
+            false,
+            match locale {
+                UiLocale::En => "Which agent tools run without approval",
+                UiLocale::Zh => "哪些 Agent 工具无需审批即可执行",
+            },
+        ),
+        None,
+    ));
+    children.push(json!({
+        "type": "checkbox",
+        "id": "set_auto_context",
+        "label": match locale {
+            UiLocale::En => "Auto context (attach selection or current file on send)",
+            UiLocale::Zh => "自动上下文（发送时附带选区或当前文件）",
+        },
+        "value": draft.auto_context,
+        "tooltip": match locale {
+            UiLocale::En => "Automatically attach the active editor selection or file when sending with no explicit context",
+            UiLocale::Zh => "发送消息且未手动附加上下文时，自动附带当前编辑器选区或文件",
+        }
+    }));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Agent backend",
+            UiLocale::Zh => "Agent 后端",
+        },
+        select_control(
+            "set_backend",
+            backend_labels(locale),
+            value_index(BACKEND_VALUES, &draft.agent_backend),
+            false,
+            match locale {
+                UiLocale::En => "Built-in tool loop or external ACP agent",
+                UiLocale::Zh => "内置工具循环或外部 ACP Agent",
+            },
+        ),
+        None,
+    ));
+    if draft.agent_backend == "acp" {
+        children.push(field_group(
+            match locale {
+                UiLocale::En => "ACP agent",
+                UiLocale::Zh => "ACP Agent",
+            },
+            select_control(
+                "set_acp_agent",
+                acp_agent_labels(locale),
+                value_index(ACP_AGENT_VALUES, &draft.acp_agent),
+                false,
+                match locale {
+                    UiLocale::En => "Preset ACP agent launched with npx",
+                    UiLocale::Zh => "通过 npx 启动的 ACP 预设",
+                },
+            ),
+            None,
+        ));
+        children.push(field_group(
+            match locale {
+                UiLocale::En => "ACP command (used when Custom)",
+                UiLocale::Zh => "ACP 命令（选择自定义时使用）",
+            },
+            text_input(
+                "set_acp_command",
+                &draft.acp_command,
+                "npx -y @agentclientprotocol/claude-agent-acp",
+            ),
+            Some(match locale {
+                UiLocale::En => "Required for Custom; presets ignore it.",
+                UiLocale::Zh => "自定义时必填；预设会忽略此项。",
+            }),
+        ));
+    }
+
+    children.push(bold_text(match locale {
+        UiLocale::En => "Rules",
+        UiLocale::Zh => "项目规则",
+    }));
+    children.push(field_group(
+        match locale {
+            UiLocale::En => "Rules file (rulesFile)",
+            UiLocale::Zh => "规则文件（rulesFile）",
+        },
+        text_input("set_rules_file", &draft.rules_file, "AGENTS.md"),
+        Some(match locale {
+            UiLocale::En => "Empty auto-loads AGENTS.md and .winc-complete/rules/*.md (frontmatter globs supported).",
+            UiLocale::Zh => "留空自动读取 AGENTS.md 与 .winc-complete/rules/*.md（支持 frontmatter globs）。",
+        }),
+    ));
+    children.push(muted_text(match locale {
+        UiLocale::En => "Only values that differ from Winc settings are stored. API keys stay in the Winc credential store.",
+        UiLocale::Zh => "仅保存与 Winc 设置不同的值；API Key 仍只保存在 Winc 系统凭据库。",
+    }));
+
+    json!({
+        "type": "box",
+        "id": "settings_form",
+        "grow": true,
+        "gap": 8,
         "children": children
     })
 }
@@ -581,7 +1057,8 @@ fn build_chat(
     })
 }
 
-fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
+fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
+    let locale = opts.locale;
     let mut children = Vec::new();
 
     if !session.attached.is_empty() {
@@ -603,6 +1080,16 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
         children.push(json!({ "type": "box", "gap": 2, "children": chips }));
     }
 
+    children.push(json!({
+        "type": "box",
+        "style": "surface",
+        "gap": 2,
+        "children": [muted_text(match locale {
+            UiLocale::En => "Tip: /explain /fix …, @file:path references code, /clear resets.",
+            UiLocale::Zh => "提示：/explain、/fix 等命令，@file:路径 引用代码，/clear 清空。",
+        })]
+    }));
+
     let mut command_list = "/explain /fix /test /doc /refactor /clear".to_owned();
     if !session.custom_commands.is_empty() {
         let extra = session
@@ -619,8 +1106,12 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
         }
     }
     let placeholder = match locale {
-        UiLocale::En => format!("Message… (Enter to send, Shift+Enter newline; {command_list})"),
-        UiLocale::Zh => format!("输入消息…（Enter 发送，Shift+Enter 换行；{command_list}）"),
+        UiLocale::En => {
+            format!("Describe what to build… (Enter to send, Shift+Enter newline; {command_list})")
+        }
+        UiLocale::Zh => {
+            format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
+        }
     };
     children.push(json!({
         "type": "input",
@@ -632,34 +1123,66 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
         "value": session.draft
     }));
 
-    let mut actions = vec![button(
-        "attach",
-        match locale {
-            UiLocale::En => "Attach selection",
-            UiLocale::Zh => "附加选区",
-        },
-        false,
+    let mut actions = vec![
+        icon_button(
+            "attach",
+            "winc:add",
+            "",
+            false,
+            true,
+            true,
+            match locale {
+                UiLocale::En => "Attach current editor selection (or file) as context",
+                UiLocale::Zh => "将当前编辑器选区（无选区时为文件内容）作为上下文",
+            },
+        ),
+        icon_button(
+            "attach_open",
+            "winc:file-code",
+            "",
+            false,
+            true,
+            true,
+            match locale {
+                UiLocale::En => "Attach all currently open editor files as context",
+                UiLocale::Zh => "将当前打开的所有编辑器文件作为上下文",
+            },
+        ),
+    ];
+    let mode_label = match (opts.agent_mode, locale) {
+        (true, UiLocale::En) => "Mode: Agent",
+        (false, UiLocale::En) => "Mode: Chat",
+        (true, UiLocale::Zh) => "模式：Agent",
+        (false, UiLocale::Zh) => "模式：Chat",
+    };
+    let mode_tip = match locale {
+        UiLocale::En => "Switch between Chat and Agent (tool calling)",
+        UiLocale::Zh => "在 Chat 与 Agent（工具调用）之间切换",
+    };
+    let mut mode_button = button(
+        "mode",
+        mode_label,
+        opts.agent_mode,
+        !opts.agent_mode,
         true,
-        true,
-        match locale {
-            UiLocale::En => "Attach current editor selection (or file) as context",
-            UiLocale::Zh => "将当前编辑器选区（无选区时为文件内容）作为上下文",
-        },
-    )];
-    actions.push(button(
-        "attach_open",
-        match locale {
-            UiLocale::En => "Attach files",
-            UiLocale::Zh => "附加打开文件",
-        },
-        false,
-        true,
-        true,
-        match locale {
-            UiLocale::En => "Attach all currently open editor files as context",
-            UiLocale::Zh => "将当前打开的所有编辑器文件作为上下文",
-        },
-    ));
+        mode_tip,
+    );
+    mode_button["disabled"] = json!(session.streaming);
+    actions.push(mode_button);
+    if let Some(policy) = opts.approval_policy {
+        let mut policy_select = select_control(
+            "bar_policy",
+            approval_labels(locale),
+            value_index(APPROVAL_VALUES, policy),
+            true,
+            match locale {
+                UiLocale::En => "Approval policy",
+                UiLocale::Zh => "审批策略",
+            },
+        );
+        policy_select["disabled"] = json!(session.streaming);
+        actions.push(policy_select);
+    }
     let can_retry = !session.streaming
         && session.last_error.is_none()
         && session
@@ -683,6 +1206,7 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
             },
         ));
     }
+    actions.push(json!({ "type": "box", "grow": true, "children": [] }));
     if session.streaming {
         actions.push(button(
             "stop",
@@ -778,6 +1302,22 @@ mod tests {
         s
     }
 
+    fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
+        ChatViewOptions {
+            model_label: model,
+            locale,
+            history_mode: false,
+            settings_mode: false,
+            agent_mode: false,
+            pending_approval: None,
+            edited_paths: &[],
+            settings_draft: None,
+            has_overrides: false,
+            api_key_present: false,
+            approval_policy: Some("ask"),
+        }
+    }
+
     #[test]
     fn builds_tree_with_messages_attachments_and_buttons() {
         let mut s = sample_session();
@@ -787,15 +1327,8 @@ mod tests {
             target: None,
         });
         s.draft = "next".into();
-        let nodes = build_nodes(
-            &s,
-            "deepseek/deepseek-flash",
-            UiLocale::En,
-            false,
-            false,
-            None,
-            &[],
-        );
+        let opts = base_opts("deepseek/deepseek-flash", UiLocale::En);
+        let nodes = build_nodes(&s, &opts);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("\"markdown\""));
         assert!(text.contains("apply:1"));
@@ -805,18 +1338,76 @@ mod tests {
         assert!(text.contains("\"minLines\":5"));
         assert!(text.contains("\"value\":\"next\""));
         assert!(text.contains("\"id\":\"mode\""));
+        assert!(text.contains("\"id\":\"bar_policy\""));
         assert!(text.contains("\"id\":\"retry\""));
         assert!(!text.contains("\"id\":\"stop\""));
 
         s.streaming = true;
-        let nodes = build_nodes(&s, "m", UiLocale::Zh, false, false, None, &[]);
+        let opts = base_opts("m", UiLocale::Zh);
+        let nodes = build_nodes(&s, &opts);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("\"id\":\"stop\""));
         assert!(!text.contains("\"id\":\"retry\""));
 
-        let hist = build_nodes(&s, "m", UiLocale::En, true, false, None, &[]);
+        let mut opts = base_opts("m", UiLocale::En);
+        opts.history_mode = true;
+        let hist = build_nodes(&s, &opts);
         let hist_text = serde_json::to_string(&hist).unwrap();
         assert!(hist_text.contains("conv:"));
+        assert!(hist_text.contains("history_search"));
+    }
+
+    #[test]
+    fn builds_settings_view_and_relative_time() {
+        let s = sample_session();
+        let mut draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+        let text = {
+            let mut opts = base_opts("m", UiLocale::En);
+            opts.settings_mode = true;
+            opts.settings_draft = Some(&draft);
+            opts.has_overrides = true;
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("settings_form"));
+        assert!(text.contains("set_provider"));
+        assert!(text.contains("set_chat_model"));
+        assert!(text.contains("set_auto_context"));
+        assert!(text.contains("set_backend"));
+        assert!(text.contains("save_settings"));
+        assert!(text.contains("reset_settings"));
+        assert!(text.contains("api_key_help"));
+        assert!(!text.contains("\"id\":\"input\""));
+        assert!(!text.contains("set_acp_command"));
+
+        draft.agent_backend = "acp".into();
+        let text = {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.settings_mode = true;
+            opts.settings_draft = Some(&draft);
+            opts.has_overrides = true;
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("set_acp_agent"));
+        assert!(text.contains("set_acp_command"));
+        assert!(text.contains("正在使用页面设置"));
+
+        let now = 1_000_000_000_000u64;
+        assert_eq!(
+            format_relative_time(now - 10, now, UiLocale::En),
+            "just now"
+        );
+        assert_eq!(
+            format_relative_time(now - 2 * 3600 * 1000, now, UiLocale::Zh),
+            "2 小时前"
+        );
+        assert_eq!(
+            format_relative_time(now - 8 * 30 * 86_400 * 1000, now, UiLocale::Zh),
+            "8 个月前"
+        );
+        assert_eq!(
+            format_relative_time(now - 2 * 86_400 * 1000, now, UiLocale::En),
+            "2d ago"
+        );
     }
 
     #[test]
@@ -841,15 +1432,12 @@ mod tests {
             before: Some("fn a() {}".into()),
             after: "fn a() { return 1; }".into(),
         }];
-        let nodes = build_nodes(
-            &s,
-            "deepseek/deepseek-chat",
-            UiLocale::En,
-            false,
-            true,
-            Some(("edit src/a.rs", "{\n  \"path\": \"src/a.rs\"\n}")),
-            &edited,
-        );
+        let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
+        opts.agent_mode = true;
+        opts.pending_approval = Some(("edit src/a.rs", "{\n  \"path\": \"src/a.rs\"\n}"));
+        opts.edited_paths = &edited;
+        opts.approval_policy = None;
+        let nodes = build_nodes(&s, &opts);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains("Mode: Agent"), "text: {text}");
         assert!(text.contains("edit_file"));

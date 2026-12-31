@@ -145,6 +145,8 @@ pub struct ChatSession {
     pub pending_delete: Option<u64>,
     /// History view search query (not persisted).
     pub history_query: String,
+    /// Number of history conversations currently shown (not persisted).
+    pub history_limit: usize,
     /// Custom slash command names loaded from the workspace (not persisted).
     pub custom_commands: Vec<String>,
     history_path: PathBuf,
@@ -171,6 +173,7 @@ impl ChatSession {
             usage: TokenUsage::default(),
             pending_delete: None,
             history_query: String::new(),
+            history_limit: 8,
             custom_commands: Vec::new(),
             history_path,
         };

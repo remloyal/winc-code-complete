@@ -5,6 +5,7 @@ pub mod commands;
 pub mod llm;
 pub mod mentions;
 pub mod page;
+pub mod panel_settings;
 pub mod rules;
 pub mod session;
 pub mod tools;
@@ -76,6 +77,8 @@ pub struct ChatRuntime {
     pub stream_seq: u64,
     pub next_seq: u64,
     pub history_mode: bool,
+    pub settings_mode: bool,
+    pub settings_draft: crate::chat::panel_settings::SettingsDraft,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -109,6 +112,10 @@ impl Default for ChatRuntime {
             stream_seq: 0,
             next_seq: 1,
             history_mode: false,
+            settings_mode: false,
+            settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
+                &crate::config::PluginConfig::default(),
+            ),
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,

@@ -19,6 +19,7 @@ struct HostClient {
     requests: Vec<Value>,
     methods_seen: Vec<String>,
     set_inputs: Vec<String>,
+    settings_path: std::path::PathBuf,
 }
 
 impl HostClient {
@@ -32,12 +33,15 @@ impl HostClient {
             "winc_complete_e2e_chat_{tag}_{}.json",
             std::process::id()
         ));
+        let settings_path = history_path.with_extension("panel.json");
         let _ = std::fs::remove_file(&history_path);
+        let _ = std::fs::remove_file(&settings_path);
         let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr_cfg)
             .env("WINC_COMPLETE_CHAT_HISTORY", &history_path)
+            .env("WINC_COMPLETE_PANEL_SETTINGS", &settings_path)
             .spawn()
             .expect("spawn plugin");
         let stdin = child.stdin.take().unwrap();
@@ -49,6 +53,7 @@ impl HostClient {
             requests: Vec::new(),
             methods_seen: Vec::new(),
             set_inputs: Vec::new(),
+            settings_path,
         }
     }
 
@@ -1237,4 +1242,209 @@ async fn e2e_chat_auto_context_custom_commands_rules_globs_and_history_search() 
     assert!(status.success(), "plugin exited with {status}");
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
+    let mut host = HostClient::spawn("settings").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\settings" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let first = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    let first_text = first.to_string();
+    assert!(first_text.contains("\"id\":\"bar_policy\""), "{first_text}");
+    assert!(first_text.contains("\"id\":\"settings\""), "{first_text}");
+
+    // Open the in-page settings view.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    let settings = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("settings_form")
+        })
+        .await;
+    let text = settings.to_string();
+    assert!(text.contains("set_provider"), "{text}");
+    assert!(text.contains("set_chat_model"), "{text}");
+    assert!(text.contains("set_auto_context"), "{text}");
+    assert!(text.contains("set_backend"), "{text}");
+    assert!(text.contains("save_settings"), "{text}");
+    assert!(text.contains("reset_settings"), "{text}");
+    assert!(text.contains("api_key_help"), "{text}");
+    assert!(!text.contains("\"id\":\"input\""), "{text}");
+    assert!(!text.contains("set_acp_command"), "{text}");
+
+    // Changing backend to ACP reveals the ACP agent fields.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "set_backend", "property": "value", "value": 1 }
+    }))
+    .await;
+    let acp_fields = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("set_acp_command")
+                && msg.to_string().contains("set_acp_agent")
+        })
+        .await;
+    assert!(acp_fields.to_string().contains("set_acp_command"));
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "set_approval", "property": "value", "value": 2 }
+    }))
+    .await;
+    host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
+        .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "set_auto_context", "property": "value", "value": false }
+    }))
+    .await;
+    host.wait_for(|msg| msg.get("method").and_then(Value::as_str) == Some("winc/render"))
+        .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "set_chat_model", "value": "page-model" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "save_settings" }
+    }))
+    .await;
+    let saved_render = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Saved page settings.")
+        })
+        .await;
+    assert!(!saved_render.to_string().contains("settings_form"));
+
+    let saved_text = std::fs::read_to_string(&host.settings_path).expect("panel settings file");
+    let saved: Value = serde_json::from_str(&saved_text).unwrap();
+    assert_eq!(saved["chat_model"], "page-model");
+    assert_eq!(saved["approval_policy"], "auto");
+    assert_eq!(saved["agent_backend"], "acp");
+    assert_eq!(saved["auto_context"], false);
+    assert!(saved.get("provider").is_none(), "{saved}");
+    assert!(saved.get("base_url").is_none(), "{saved}");
+
+    // Reopening settings shows overrides active and the saved draft values; reset clears them.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    let reopened = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("settings_form")
+        })
+        .await;
+    let text = reopened.to_string();
+    assert!(text.contains("Using page overrides"), "{text}");
+    assert!(text.contains("page-model"), "{text}");
+    assert!(text.contains("set_acp_command"), "{text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "reset_settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Using Winc plugin settings.")
+            && !msg.to_string().contains("Using page overrides")
+    })
+    .await;
+    assert!(
+        !host.settings_path.exists(),
+        "reset should remove the overrides file"
+    );
+
+    // The composer toolbar approval-policy dropdown persists a single override.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_back" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("\"id\":\"bar_policy\"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "bar_policy", "property": "value", "value": 1 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Approval policy: Auto edits")
+    })
+    .await;
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
+    assert_eq!(saved["approval_policy"], "edits");
+    assert!(saved.get("chat_model").is_none(), "{saved}");
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
 }

@@ -32,6 +32,7 @@ use crate::autocomplete::postprocess::{
     advance_position, clean_completion, clean_final_completion, normalize_lf,
 };
 use crate::autocomplete::WorkerEvent;
+use crate::chat::panel_settings::SavedPanelSettings;
 use crate::config::{apply_autocomplete_role, ConfigIssue, PluginConfig, Provider};
 use crate::i18n::UiLocale;
 use crate::privacy::SensitiveMatcher;
@@ -210,6 +211,8 @@ pub struct Engine {
 
     config: PluginConfig,
     raw_settings: Value,
+    /// In-page chat settings overrides (stored in the plugin's user data directory).
+    panel_settings: Option<SavedPanelSettings>,
     api_key_setting: Option<String>,
     api_key: Option<String>,
     api_key_loaded: bool,
@@ -261,6 +264,7 @@ impl Engine {
             cache: CompletionCache::new(64),
             config: PluginConfig::default(),
             raw_settings: Value::Null,
+            panel_settings: SavedPanelSettings::load(),
             api_key_setting: Provider::DeepSeek.api_key_secret_key().map(str::to_owned),
             api_key: None,
             api_key_loaded: false,
@@ -565,6 +569,7 @@ impl Engine {
             self.raw_settings = settings.clone();
             self.config = PluginConfig::from_settings(settings);
             self.api_key_setting = apply_autocomplete_role(&mut self.config);
+            self.apply_panel_overrides();
         }
         self.workspace_root = extract_workspace_root(params);
         self.sensitive
@@ -670,6 +675,7 @@ impl Engine {
             let config_file_changed = new_cfg.config_file != self.config.config_file;
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
+            self.apply_panel_overrides();
             if config_file_changed {
                 self.watch_config_file();
             }
@@ -692,6 +698,7 @@ impl Engine {
         if !behavior_changed {
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
+            self.apply_panel_overrides();
             return;
         }
         self.cancel_in_flight();
@@ -710,8 +717,50 @@ impl Engine {
         }
         self.api_key_setting = new_key_setting;
         self.config = new_cfg;
+        self.apply_panel_overrides();
         self.request_api_key(false, None);
         self.update_status();
+    }
+
+    /// Applies saved in-page panel overrides on top of the current Winc-derived config.
+    pub(super) fn apply_panel_overrides(&mut self) {
+        let Some(saved) = &self.panel_settings else {
+            return;
+        };
+        let before = self.config.provider;
+        saved.apply_to(&mut self.config);
+        if self.config.provider != before {
+            self.api_key_setting = self.config.provider.api_key_secret_key().map(str::to_owned);
+        }
+    }
+
+    /// Rebuilds the effective config from Winc settings + autocomplete role + panel overrides.
+    pub(super) fn rebuild_config_with_overrides(&mut self) {
+        let old_provider = self.config.provider;
+        let mut cfg = PluginConfig::from_settings(&self.raw_settings);
+        self.api_key_setting = apply_autocomplete_role(&mut cfg);
+        if let Some(saved) = &self.panel_settings {
+            saved.apply_to(&mut cfg);
+        }
+        self.config = cfg;
+        if self.config.provider != old_provider {
+            self.api_key_setting = self.config.provider.api_key_secret_key().map(str::to_owned);
+            self.api_key = None;
+            self.api_key_loaded = false;
+            self.api_key_provider = None;
+            self.api_key_recheck_at = None;
+            self.missing_key_poll = None;
+            self.last_error = None;
+            self.cancel_in_flight();
+            self.clear_ghost(true);
+            self.pending_trigger = None;
+            self.stats = SessionStats::default();
+            self.cache.clear();
+            self.context.bump_epoch();
+            self.context.clear_lsp_defs();
+            self.request_api_key(false, None);
+            self.update_status();
+        }
     }
 
     fn on_workspace_changed(&mut self, params: &Value) {

@@ -12,12 +12,17 @@ use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatModelConfig, ChatTurnResult};
 use crate::chat::mentions::{self, Mention};
 use crate::chat::page;
+use crate::chat::panel_settings::{
+    self, approval_policy_name, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES,
+    PROVIDER_VALUES,
+};
 use crate::chat::rules;
 use crate::chat::session::{
     extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
 };
 use crate::chat::tools;
 use crate::chat::{commands, ChatEditorPurpose, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL};
+use crate::config::{apply_autocomplete_role, PluginConfig};
 use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
@@ -175,6 +180,7 @@ impl Engine {
                         self.chat.session.draft = value;
                     } else if id == Some(page::HISTORY_SEARCH_ID) {
                         self.chat.session.history_query = value;
+                        self.chat.session.history_limit = 8;
                         if self.chat.history_mode {
                             self.rpc.notify(
                                 "winc/update",
@@ -185,6 +191,8 @@ impl Engine {
                                 }),
                             );
                         }
+                    } else if let Some(id) = id {
+                        self.apply_settings_input(id, &value);
                     }
                 }
                 // Do not re-render input on each keystroke (would fight IME/caret).
@@ -200,6 +208,18 @@ impl Engine {
                     self.start_chat_turn();
                 }
                 true
+            }
+            "winc/change" => {
+                if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID) {
+                    if let Some(id) = params.get("id").and_then(Value::as_str) {
+                        let id = id.to_owned();
+                        let value = params.get("value").cloned().unwrap_or(Value::Null);
+                        self.handle_chat_change(&id, &value);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             "winc/click" | "winc/activate" => {
                 if params.get("page").and_then(Value::as_str) != Some(page::PAGE_ID) {
@@ -459,6 +479,7 @@ impl Engine {
                 self.chat.session.new_conversation();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
+                self.chat.settings_mode = false;
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
@@ -471,6 +492,7 @@ impl Engine {
                 self.chat.session.clear_current();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
+                self.chat.settings_mode = false;
                 self.set_chat_input("");
                 self.render_chat_full();
             }
@@ -478,11 +500,52 @@ impl Engine {
                 if busy {
                     return;
                 }
+                self.chat.settings_mode = false;
                 self.chat.history_mode = !self.chat.history_mode;
-                if !self.chat.history_mode {
+                if self.chat.history_mode {
+                    self.chat.session.history_limit = 8;
+                } else {
                     self.chat.session.history_query.clear();
                 }
                 self.render_chat_full();
+            }
+            "settings" => {
+                if busy {
+                    return;
+                }
+                if self.chat.settings_mode {
+                    self.chat.settings_mode = false;
+                } else {
+                    self.chat.settings_mode = true;
+                    self.chat.history_mode = false;
+                    self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                    self.chat.session.notice = None;
+                    self.chat.session.last_error = None;
+                }
+                self.render_chat_full();
+            }
+            "settings_back" => {
+                self.chat.settings_mode = false;
+                self.render_chat_full();
+            }
+            "save_settings" => self.save_panel_settings(),
+            "reset_settings" => self.reset_panel_settings(),
+            "api_key_help" => {
+                self.rpc.show_notice(match self.locale {
+                    UiLocale::En => {
+                        "Set API keys in Settings → Plugins → Winc Complete. Keys are stored in the system credential store, not on the panel."
+                    }
+                    UiLocale::Zh => {
+                        "请在 设置 → 插件 → Winc Complete 中填写 API Key；密钥仅保存在系统凭据库，不会写入页面设置。"
+                    }
+                });
+            }
+            "history_more" => {
+                if !busy {
+                    self.chat.session.history_limit =
+                        self.chat.session.history_limit.saturating_add(20);
+                    self.render_chat_full();
+                }
             }
             "mode" => {
                 if busy {
@@ -588,6 +651,7 @@ impl Engine {
                         self.chat.session.switch_conversation(conv_id);
                         self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
+                        self.chat.settings_mode = false;
                         self.render_chat_full();
                     }
                 } else if let Some(conv_str) = id.strip_prefix("delconv:") {
@@ -614,6 +678,151 @@ impl Engine {
                         self.show_rename_input(conv_id);
                     }
                 }
+            }
+        }
+    }
+
+    fn base_winc_config(&self) -> PluginConfig {
+        let mut cfg = PluginConfig::from_settings(&self.raw_settings);
+        let _ = apply_autocomplete_role(&mut cfg);
+        cfg
+    }
+
+    /// Updates text fields of the in-page settings draft without re-rendering the input.
+    fn apply_settings_input(&mut self, id: &str, value: &str) {
+        if !self.chat.settings_mode {
+            return;
+        }
+        match id {
+            "set_chat_model" => self.chat.settings_draft.chat_model = value.to_owned(),
+            "set_model" => self.chat.settings_draft.model = value.to_owned(),
+            "set_base_url" => self.chat.settings_draft.base_url = value.to_owned(),
+            "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
+            "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
+            _ => {}
+        }
+    }
+
+    /// Handles `winc/change` values from select/checkbox controls.
+    fn handle_chat_change(&mut self, id: &str, value: &Value) {
+        let index = value
+            .as_u64()
+            .map(|n| n as usize)
+            .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as usize));
+        if id == "bar_policy" {
+            if let Some(policy) = index.and_then(|i| APPROVAL_VALUES.get(i).copied()) {
+                self.apply_approval_policy_override(policy);
+            }
+            return;
+        }
+        if !self.chat.settings_mode {
+            return;
+        }
+        match id {
+            "set_provider" => {
+                if let Some(v) = index.and_then(|i| PROVIDER_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.provider = v.to_owned();
+                }
+            }
+            "set_approval" => {
+                if let Some(v) = index.and_then(|i| APPROVAL_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.approval_policy = v.to_owned();
+                }
+            }
+            "set_backend" => {
+                if let Some(v) = index.and_then(|i| BACKEND_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.agent_backend = v.to_owned();
+                }
+            }
+            "set_acp_agent" => {
+                if let Some(v) = index.and_then(|i| ACP_AGENT_VALUES.get(i).copied()) {
+                    self.chat.settings_draft.acp_agent = v.to_owned();
+                }
+            }
+            "set_auto_context" => {
+                self.chat.settings_draft.auto_context = value.as_bool().unwrap_or(false);
+            }
+            _ => return,
+        }
+        self.render_chat_full();
+    }
+
+    fn apply_approval_policy_override(&mut self, policy: &str) {
+        let base = self.base_winc_config();
+        let mut overrides = self.panel_settings.clone().unwrap_or_default();
+        overrides.approval_policy =
+            (policy != approval_policy_name(base.approval_policy)).then(|| policy.to_owned());
+        let result = if overrides.is_empty() {
+            panel_settings::remove_stored().map(|_| None)
+        } else {
+            overrides.clone().save().map(|_| Some(overrides))
+        };
+        match result {
+            Ok(saved) => {
+                self.panel_settings = saved;
+                self.rebuild_config_with_overrides();
+                self.chat.session.last_error = None;
+                let label = approval_policy_label(self.locale, policy);
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!("Approval policy: {label}"),
+                    UiLocale::Zh => format!("审批策略：{label}"),
+                });
+                self.render_chat_full();
+            }
+            Err(err) => {
+                self.chat.session.last_error = Some(format!("settings save failed: {err}"));
+                self.render_chat_full();
+            }
+        }
+    }
+
+    fn save_panel_settings(&mut self) {
+        let base = self.base_winc_config();
+        let overrides = self.chat.settings_draft.to_overrides(&base);
+        let result = if overrides.is_empty() {
+            panel_settings::remove_stored().map(|_| None)
+        } else {
+            overrides.clone().save().map(|_| Some(overrides))
+        };
+        match result {
+            Ok(saved) => {
+                self.panel_settings = saved;
+                self.rebuild_config_with_overrides();
+                self.chat_reset_acp();
+                self.chat.settings_mode = false;
+                self.chat.history_mode = false;
+                self.chat.session.last_error = None;
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Saved page settings.".to_owned(),
+                    UiLocale::Zh => "已保存页面设置。".to_owned(),
+                });
+                self.render_chat_full();
+            }
+            Err(err) => {
+                self.chat.settings_mode = false;
+                self.chat.session.last_error = Some(format!("settings save failed: {err}"));
+                self.render_chat_full();
+            }
+        }
+    }
+
+    fn reset_panel_settings(&mut self) {
+        match panel_settings::remove_stored() {
+            Ok(()) => {
+                self.panel_settings = None;
+                self.rebuild_config_with_overrides();
+                self.chat_reset_acp();
+                self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                self.chat.session.last_error = None;
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Reset to Winc plugin settings.".to_owned(),
+                    UiLocale::Zh => "已恢复为 Winc 插件设置。".to_owned(),
+                });
+                self.render_chat_full();
+            }
+            Err(err) => {
+                self.chat.session.last_error = Some(format!("settings reset failed: {err}"));
+                self.render_chat_full();
             }
         }
     }
@@ -649,15 +858,35 @@ impl Engine {
         let pending = approval_args
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));
-        let nodes = page::build_nodes(
-            &self.chat.session,
-            &label,
-            self.locale,
-            self.chat.history_mode,
-            self.chat.agent_mode,
-            pending,
-            &self.chat.edited_paths,
-        );
+        let approval_policy = if self.chat.agent_mode
+            && self.config.agent_backend == crate::config::AgentBackend::Acp
+        {
+            None
+        } else {
+            Some(approval_policy_name(self.config.approval_policy))
+        };
+        let settings_draft = if self.chat.settings_mode {
+            Some(&self.chat.settings_draft)
+        } else {
+            None
+        };
+        let opts = page::ChatViewOptions {
+            model_label: &label,
+            locale: self.locale,
+            history_mode: self.chat.history_mode,
+            settings_mode: self.chat.settings_mode,
+            agent_mode: self.chat.agent_mode,
+            pending_approval: pending,
+            edited_paths: &self.chat.edited_paths,
+            settings_draft,
+            has_overrides: self
+                .panel_settings
+                .as_ref()
+                .is_some_and(|saved| !saved.is_empty()),
+            api_key_present: self.api_key.is_some(),
+            approval_policy,
+        };
+        let nodes = page::build_nodes(&self.chat.session, &opts);
         self.rpc.notify(
             "winc/render",
             json!({ "page": page::PAGE_ID, "nodes": nodes }),
@@ -2081,4 +2310,15 @@ fn position_to_char(rope: &ropey::Rope, pos: Position) -> Option<usize> {
         return None;
     }
     Some((line_start + off).min(rope.len_chars()))
+}
+
+fn approval_policy_label(locale: UiLocale, policy: &str) -> &'static str {
+    match (locale, policy) {
+        (UiLocale::En, "ask") => "Ask every time",
+        (UiLocale::En, "edits") => "Auto edits",
+        (UiLocale::En, _) => "Auto all",
+        (UiLocale::Zh, "ask") => "每次询问",
+        (UiLocale::Zh, "edits") => "自动编辑",
+        (UiLocale::Zh, _) => "全部允许",
+    }
 }

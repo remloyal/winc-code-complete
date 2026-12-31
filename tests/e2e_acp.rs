@@ -21,11 +21,14 @@ struct HostClient {
 
 impl HostClient {
     async fn spawn(history_path: &PathBuf, mock_log: &PathBuf) -> Self {
+        let settings_path = history_path.with_extension("panel.json");
+        let _ = std::fs::remove_file(&settings_path);
         let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env("WINC_COMPLETE_CHAT_HISTORY", history_path)
+            .env("WINC_COMPLETE_PANEL_SETTINGS", &settings_path)
             .env("WINC_ACP_MOCK_LOG", mock_log)
             .spawn()
             .expect("spawn plugin");
