@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.5): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, and connection testing.
+> Development preview (`remloyal.winc-complete`, v0.0.6): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, and agent web fetch + task list.
 
 ## Features
 
@@ -78,11 +78,15 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 | `get_diagnostics` | auto | Read language-server diagnostics (errors/warnings) for an open file or active editor |
 | `get_symbols` | auto | List symbols with line numbers for an open file or active editor |
 | `find_references` | auto | Find language-server references at a 1-based line/column in an open file |
+| `fetch_url` | **yes** | GET an `http(s)` URL (20s timeout, ≤512 KB, HTML converted to text, ≤20k chars); cloud metadata hosts are blocked |
+| `update_todo` | auto | Replace the visible task list (`pending` / `in_progress` / `completed`) shown in the panel's Todo card |
 
 - Write/command tools pause with an approval card showing a readable preview (old/new lines for edits, content for new files, command + timeout for shell calls); choose **Allow once**, **Always allow** (auto-approve that tool for the rest of the conversation; reset by New/Clear/mode switch), or **Deny**. Denied calls are reported back to the model.
 - **Approval policy** (`approvalPolicy` setting): `ask` asks for every write/command (default); `edits` auto-approves `edit_file` and `create_file` while `run_command` still asks; `auto` auto-approves everything including shell commands. Policy-allowed calls run without an approval card; **Always allow** and **Deny** remain available on cards for calls that still ask.
 - File writes go through `winc/writeFile` and are staged by Winc; modified files appear in a **Modified files (pending review)** card with a **Diff** button per file (`winc/showDiff`, before/after staged text), plus **Keep changes** / **Undo changes** buttons (`winc/keepChanges` / `winc/rejectChanges`).
 - Paths are restricted to the workspace; built-in sensitive files and `.winc-completeignore` entries are blocked for reads and writes.
+- The panel shows a **Todo** card at the top of the chat when the agent uses `update_todo` (or an ACP agent sends a `plan` update), with progress (`1/3`), `✓` / `◐` / `○` status marks and a **Clear** button; the list resets on new/clear/conversation or mode switch.
+- `fetch_url` asks for approval with a `GET <url>` preview; after approval the page/API text is returned to the model (never put secrets in URLs). HTML scripts/styles are stripped and the output is truncated.
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
 - This adds broad `process` permission so approved `run_command` calls can run; commands only execute after your approval.
 
@@ -159,6 +163,7 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 - Add a `.winc-completeignore` file (gitignore syntax) to the workspace root to keep additional paths out of completions and cross-file context; it is reloaded automatically when saved.
 - When using a remote provider, the code prefix/suffix around the cursor, cross-file snippets, and LSP-resolved definitions are sent to that provider's API. Ollama stays on your machine.
 - With `agentBackend=acp`, the external agent is a separate local process. It receives your prompts, attached context and workspace file content it requests; its own model sign-in and network calls are outside the plugin's control. Plugin-side file reads/writes still enforce workspace bounds, sensitive-file rules and `.winc-completeignore`.
+- With the built-in Agent, `fetch_url` makes an HTTP(S) GET request from this machine to a URL chosen by the model, only after you approve the call; the response text is sent back to the model provider. The URL itself is shown in the approval card.
 
 ## Debugging
 

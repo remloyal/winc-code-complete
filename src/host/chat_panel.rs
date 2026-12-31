@@ -578,6 +578,10 @@ impl Engine {
                     self.render_chat_full();
                 }
             }
+            "todo_clear" => {
+                self.chat.todo_items.clear();
+                self.render_chat_full();
+            }
             "mode" => {
                 if busy {
                     return;
@@ -988,6 +992,7 @@ impl Engine {
             api_key_present: self.api_key.is_some(),
             approval_policy,
             connection_test,
+            todo_items: &self.chat.todo_items,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.rpc.notify(
@@ -1609,11 +1614,61 @@ impl Engine {
                 self.execute_lsp_tool(call, args)
             }
             "run_command" => self.execute_run_tool(call, args),
+            "fetch_url" => self.execute_fetch_tool(call, args),
+            "update_todo" => self.execute_todo_tool(call, args),
             other => {
                 self.append_agent_tool_result(&call.id, &format!("Unknown tool: {other}"));
                 self.process_next_tool_call();
             }
         }
+    }
+
+    fn execute_fetch_tool(&mut self, call: ToolCall, args: Value) {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if url.is_empty() {
+            self.append_agent_tool_result(&call.id, "Error: url is required.");
+            self.process_next_tool_call();
+            return;
+        }
+        let tx = self.worker_tx.clone();
+        let call_id = call.id.clone();
+        tokio::spawn(async move {
+            let result = crate::chat::fetch::fetch_url(&url).await;
+            let _ = tx.send(WorkerEvent::AgentFetch { call_id, result });
+        });
+    }
+
+    fn execute_todo_tool(&mut self, call: ToolCall, args: Value) {
+        match tools::parse_todo_items(&args) {
+            Ok(items) => {
+                let summary = tools::todo_summary(&items);
+                self.chat.todo_items = items;
+                self.append_agent_tool_result(&call.id, &summary);
+            }
+            Err(err) => self.append_agent_tool_result(&call.id, &format!("Error: {err}")),
+        }
+        self.process_next_tool_call();
+    }
+
+    pub(super) fn chat_agent_fetch_event(
+        &mut self,
+        call_id: String,
+        result: Result<String, String>,
+    ) {
+        if !self.chat.agent_turn_active {
+            return;
+        }
+        let text = match result {
+            Ok(text) => text,
+            Err(err) => format!("Error: {err}"),
+        };
+        self.append_agent_tool_result(&call_id, &text);
+        self.process_next_tool_call();
     }
 
     fn execute_write_tool(&mut self, call: ToolCall, args: Value) {

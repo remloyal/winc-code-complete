@@ -179,6 +179,44 @@ pub fn tool_schemas() -> Value {
                     "required": ["line", "column"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "Fetch a web page or HTTP API URL and return its readable text (HTML is converted to text, truncated). Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Absolute http:// or https:// URL." }
+                    },
+                    "required": ["url"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_todo",
+                "description": "Replace the visible task list for the current task. Use for multi-step work and update statuses as you progress. Does not modify files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string", "description": "Short task description." },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                                },
+                                "required": ["text", "status"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                }
+            }
         }
     ])
 }
@@ -186,7 +224,7 @@ pub fn tool_schemas() -> Value {
 pub fn needs_approval(name: &str) -> bool {
     matches!(
         name,
-        "edit_file" | "create_file" | "run_command" | "apply_patch"
+        "edit_file" | "create_file" | "run_command" | "apply_patch" | "fetch_url"
     )
 }
 
@@ -204,6 +242,8 @@ pub fn is_known_tool(name: &str) -> bool {
             | "get_diagnostics"
             | "get_symbols"
             | "find_references"
+            | "fetch_url"
+            | "update_todo"
     )
 }
 
@@ -220,6 +260,8 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
          - Use edit_file with a unique old_string, apply_patch for multi-hunk patches, or create_file for new files.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
+         - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
+         - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\
          - Some tools require user approval; if a call is denied, do not retry it.\n\
          - After changes, summarize what changed and why. Keep answers concise; use fenced code blocks when helpful."
     )
@@ -248,6 +290,15 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
             args.get("line").and_then(Value::as_u64).unwrap_or(0),
             args.get("column").and_then(Value::as_u64).unwrap_or(0)
         ),
+        "fetch_url" => format!("fetch {}", clip_preview(&str_arg(args, "url"), 120)),
+        "update_todo" => {
+            let count = args
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            format!("todo {count} items")
+        }
         other => other.to_owned(),
     }
 }
@@ -282,8 +333,64 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             format!("$ {}\ntimeout: {timeout}s", str_arg(args, "command"))
         }
         "apply_patch" => preview_block(&str_arg(args, "patch"), 80, 1600),
+        "fetch_url" => format!(
+            "GET {}\nThe fetched page content will be returned to the model.",
+            str_arg(args, "url")
+        ),
         _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
     }
+}
+
+/// Parses `update_todo` arguments into panel task items. Empty `items` clears the list.
+pub fn parse_todo_items(args: &Value) -> Result<Vec<crate::chat::TodoItem>, String> {
+    let items = args
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "items must be an array".to_owned())?;
+    let mut out = Vec::new();
+    for (index, item) in items.iter().take(30).enumerate() {
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("item {}: text is required", index + 1))?;
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "completed" | "complete" | "done" => crate::chat::TodoStatus::Completed,
+            "in_progress" | "in-progress" | "active" | "doing" => {
+                crate::chat::TodoStatus::InProgress
+            }
+            _ => crate::chat::TodoStatus::Pending,
+        };
+        let text = if text.chars().count() > 160 {
+            let mut clipped: String = text.chars().take(159).collect();
+            clipped.push('…');
+            clipped
+        } else {
+            text.to_owned()
+        };
+        out.push(crate::chat::TodoItem { text, status });
+    }
+    Ok(out)
+}
+
+/// Short tool result text for an `update_todo` call.
+pub fn todo_summary(items: &[crate::chat::TodoItem]) -> String {
+    if items.is_empty() {
+        return "Todo list cleared.".to_owned();
+    }
+    let done = items
+        .iter()
+        .filter(|item| item.status == crate::chat::TodoStatus::Completed)
+        .count();
+    format!("Todo list updated: {done}/{} completed.", items.len())
 }
 
 /// Extracts the target path from a `*** Begin Patch` block, for approval summaries.
@@ -1000,10 +1107,47 @@ mod tests {
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"edit_file"));
         assert!(names.contains(&"run_command"));
+        assert!(names.contains(&"fetch_url"));
+        assert!(names.contains(&"update_todo"));
         assert!(!needs_approval("read_file"));
         assert!(needs_approval("edit_file"));
         assert!(needs_approval("create_file"));
         assert!(needs_approval("run_command"));
+        assert!(needs_approval("fetch_url"));
+        assert!(!needs_approval("update_todo"));
+        assert!(is_known_tool("fetch_url"));
+        assert!(is_known_tool("update_todo"));
+        assert_eq!(
+            summarize_args("fetch_url", &json!({ "url": "https://example.com/docs" })),
+            "fetch https://example.com/docs"
+        );
+        assert!(
+            approval_details("fetch_url", &json!({ "url": "https://example.com" }))
+                .contains("GET https://example.com")
+        );
+    }
+
+    #[test]
+    fn parses_todo_items_and_statuses() {
+        let items = parse_todo_items(&json!({
+            "items": [
+                { "text": "Read docs", "status": "completed" },
+                { "text": "Implement feature", "status": "in_progress" },
+                { "text": "Run tests", "status": "pending" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].status, crate::chat::TodoStatus::Completed);
+        assert_eq!(items[1].status, crate::chat::TodoStatus::InProgress);
+        assert_eq!(items[2].status, crate::chat::TodoStatus::Pending);
+        assert_eq!(todo_summary(&items), "Todo list updated: 1/3 completed.");
+        assert!(parse_todo_items(&json!({ "items": [] }))
+            .unwrap()
+            .is_empty());
+        assert_eq!(todo_summary(&[]), "Todo list cleared.");
+        assert!(parse_todo_items(&json!({ "items": [{ "status": "pending" }] })).is_err());
+        assert!(parse_todo_items(&json!({})).is_err());
     }
 
     #[test]

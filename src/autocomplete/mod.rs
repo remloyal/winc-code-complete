@@ -47,6 +47,10 @@ pub enum WorkerEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    AgentFetch {
+        call_id: String,
+        result: Result<String, String>,
+    },
     Acp {
         event: crate::acp::AcpEvent,
     },

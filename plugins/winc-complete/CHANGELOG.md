@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.6
+
+### Agent web fetch and task list
+- New `fetch_url` agent tool: fetches an absolute `http://` or `https://` URL (GET, 20s timeout, max 512 KB download, max 20k output chars), strips HTML scripts/styles/tags into readable text with `<title>`, and returns `URL / Status / Content-Type` plus the content. Requires user approval (approval card shows `GET <url>`); blocked hosts include cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`).
+- New `update_todo` agent tool (auto-approved): sets/replaces the visible task list (`pending` / `in_progress` / `completed`, up to 30 items). The chat panel renders a **Todo** card with progress (`1/3`), status symbols (`✓` / `◐` / `○`), and a **Clear** button; lists reset on new/clear/conversation switch/mode switch/settings or workspace change.
+- ACP `plan` updates now populate the same Todo card instead of being ignored.
+- Agent system prompt documents both new tools; tool schemas, argument summaries and approval previews include them.
+- Tests: unit tests for URL validation, HTML-to-text conversion, local fetch success/HTTP errors, todo parsing/summaries and tool flags; new e2e covering `update_todo` -> `fetch_url` approval -> fetched text fed back to the model -> todo card clear.
+
 ## 0.0.5
 
 ### Connection test in page settings

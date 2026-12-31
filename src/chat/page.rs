@@ -10,7 +10,7 @@ use crate::chat::panel_settings::{
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
-use crate::chat::{ConnectionTest, EditedFile};
+use crate::chat::{ConnectionTest, EditedFile, TodoItem, TodoStatus};
 use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
@@ -37,6 +37,8 @@ pub struct ChatViewOptions<'a> {
     pub approval_policy: Option<&'a str>,
     /// In-page connection test state shown in the settings view.
     pub connection_test: Option<&'a ConnectionTest>,
+    /// Task list shown at the top of the chat view.
+    pub todo_items: &'a [TodoItem],
 }
 
 fn clip(text: &str, max_bytes: usize) -> String {
@@ -144,6 +146,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.agent_mode,
             opts.pending_approval,
             opts.edited_paths,
+            opts.todo_items,
         )
     };
     let mut children = vec![head, body];
@@ -871,14 +874,75 @@ fn tool_name_for(messages: &[ChatMessage], tool_call_id: &str) -> String {
     "tool".to_owned()
 }
 
+fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
+    if items.is_empty() {
+        return None;
+    }
+    let done = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let title = match locale {
+        UiLocale::En => "Todo",
+        UiLocale::Zh => "待办",
+    };
+    let clear_label = match locale {
+        UiLocale::En => "Clear",
+        UiLocale::Zh => "清除",
+    };
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            bold_text(&format!("{title} {done}/{}", items.len())),
+            { "type": "box", "grow": true, "children": [] },
+            button("todo_clear", clear_label, false, true, true, clear_label)
+        ]
+    })];
+    for item in items {
+        let symbol = match item.status {
+            TodoStatus::Completed => "✓",
+            TodoStatus::InProgress => "◐",
+            TodoStatus::Pending => "○",
+        };
+        children.push(json!({
+            "type": "text",
+            "spans": [
+                {
+                    "text": symbol,
+                    "bold": item.status == TodoStatus::InProgress,
+                    "dim": item.status == TodoStatus::Completed
+                },
+                {
+                    "text": format!(" {}", item.text),
+                    "bold": item.status == TodoStatus::InProgress,
+                    "dim": item.status == TodoStatus::Completed
+                }
+            ]
+        }));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "todo_card",
+        "style": "surface",
+        "gap": 3,
+        "children": children
+    }))
+}
+
 fn build_chat(
     session: &ChatSession,
     locale: UiLocale,
     agent_mode: bool,
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
+    todo_items: &[TodoItem],
 ) -> Value {
     let mut children = Vec::new();
+    if let Some(card) = todo_card(todo_items, locale) {
+        children.push(card);
+    }
     let current = session.current();
     if current.messages.is_empty() && !session.streaming {
         children.push(muted_text(match (agent_mode, locale) {
@@ -1379,6 +1443,7 @@ mod tests {
             api_key_present: false,
             approval_policy: Some("ask"),
             connection_test: None,
+            todo_items: &[],
         }
     }
 
@@ -1470,6 +1535,32 @@ mod tests {
         };
         assert!(text.contains("Connection OK: HTTP 200"), "{text}");
         assert!(text.contains("\"tone\":\"success\""), "{text}");
+
+        let todos = vec![
+            TodoItem {
+                text: "Read docs".into(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                text: "Implement feature".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                text: "Run tests".into(),
+                status: TodoStatus::Pending,
+            },
+        ];
+        let text = {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.todo_items = &todos;
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("\"id\":\"todo_card\""), "{text}");
+        assert!(text.contains("待办 1/3"), "{text}");
+        assert!(text.contains("todo_clear"), "{text}");
+        assert!(text.contains("✓"), "{text}");
+        assert!(text.contains("◐"), "{text}");
+        assert!(text.contains("○"), "{text}");
 
         let now = 1_000_000_000_000u64;
         assert_eq!(

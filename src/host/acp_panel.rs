@@ -35,6 +35,7 @@ impl Engine {
     /// reset/switched, the mode changes, settings change, the workspace changes, or on exit.
     pub fn chat_reset_acp(&mut self) {
         self.chat.acp_permission = None;
+        self.chat.todo_items.clear();
         if let Some(rt) = self.chat.acp.take() {
             rt.conn.stop(rt.session_id);
         }
@@ -295,7 +296,22 @@ impl Engine {
                 }
             }
             Update::Tool(report) => self.acp_record_tool(&report),
-            Update::Thought(_) | Update::Plan(_) | Update::Commands(_) | Update::Ignored => {}
+            Update::Plan(entries) => {
+                self.chat.todo_items = entries
+                    .iter()
+                    .filter(|(content, _)| !content.trim().is_empty())
+                    .map(|(content, status)| crate::chat::TodoItem {
+                        text: content.trim().chars().take(160).collect(),
+                        status: match status.as_str() {
+                            "completed" => crate::chat::TodoStatus::Completed,
+                            "in_progress" | "in-progress" => crate::chat::TodoStatus::InProgress,
+                            _ => crate::chat::TodoStatus::Pending,
+                        },
+                    })
+                    .collect();
+                self.render_chat_full();
+            }
+            Update::Thought(_) | Update::Commands(_) | Update::Ignored => {}
         }
     }
 

@@ -400,6 +400,9 @@ impl Engine {
             WorkerEvent::ChatTest { seq, result } => {
                 self.chat_connection_test_event(seq, result);
             }
+            WorkerEvent::AgentFetch { call_id, result } => {
+                self.chat_agent_fetch_event(call_id, result);
+            }
             WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
                 seq,

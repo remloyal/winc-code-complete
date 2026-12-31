@@ -429,7 +429,7 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
             "expected 4 model calls, got {}",
             bodies.len()
         );
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 13);
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(
             second.contains("fn main"),
@@ -1087,5 +1087,245 @@ async fn e2e_agent_patch_lsp_tools_and_diff_review() {
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
     server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn read_raw_http_request(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[tokio::test]
+async fn e2e_agent_fetch_url_and_todo_list() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_agent_fetch_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let history_path = root.join("chat-history.json");
+
+    // Mock web page server for fetch_url.
+    let fetch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fetch_addr = fetch_listener.local_addr().unwrap();
+    let fetch_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fetch_requests_srv = fetch_requests.clone();
+    let fetch_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = fetch_listener.accept().await else {
+                break;
+            };
+            if let Some(request) = read_raw_http_request(&mut socket).await {
+                fetch_requests_srv.lock().await.push(request);
+            }
+            let body = "<html><head><title>Local Doc</title></head><body><h1>Hello</h1><script>bad()</script><p>World &amp; friends</p></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    // Scripted model: update_todo -> fetch_url -> final text.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let sse = match call_index {
+                0 => sse_tool_call(
+                    "call_todo",
+                    "update_todo",
+                    r#"{"items":[{"text":"Read docs","status":"in_progress"},{"text":"Summarize","status":"pending"}]}"#,
+                ),
+                1 => sse_tool_call(
+                    "call_fetch",
+                    "fetch_url",
+                    &format!(r#"{{"url":"http://{fetch_addr}/docs"}}"#),
+                ),
+                _ => sse_text("Fetched and summarized."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn(&history_path).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Read the docs and make a plan"
+        }
+    }))
+    .await;
+
+    // update_todo runs automatically; the todo card appears and the next call asks approval
+    // for fetch_url.
+    let approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("todo_card")
+                && msg.to_string().contains("todo_clear")
+                && msg.to_string().contains("Read docs")
+                && msg.to_string().contains("Summarize")
+                && msg.to_string().contains("tool_allow")
+                && msg.to_string().contains("fetch http://127.0.0.1")
+        })
+        .await;
+    let approval_text = approval.to_string();
+    assert!(approval_text.contains("fetch_url"), "{approval_text}");
+    assert!(
+        approval_text.contains("GET http://127.0.0.1"),
+        "approval detail missing URL: {approval_text}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "tool_allow" }
+    }))
+    .await;
+
+    let done = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Fetched and summarized.")
+        })
+        .await;
+    assert!(done.to_string().contains("todo_card"), "{done}");
+    assert!(
+        done.to_string().contains("Todo 0/2"),
+        "todo progress header missing: {done}"
+    );
+
+    // Fetch server saw a GET for /docs.
+    {
+        let requests = fetch_requests.lock().await;
+        assert_eq!(requests.len(), 1, "fetch requests: {requests:?}");
+        assert!(
+            requests[0].starts_with("GET /docs "),
+            "fetch request: {}",
+            requests[0]
+        );
+    }
+    // Tool results were fed back to the model; HTML scripts were stripped.
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "expected 3 model calls");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(
+            second.contains("Todo list updated: 0/2 completed."),
+            "{second}"
+        );
+        let third = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(third.contains("Status: 200"), "{third}");
+        assert!(third.contains("Title: Local Doc"), "{third}");
+        assert!(third.contains("Hello"), "{third}");
+        assert!(third.contains("World & friends"), "{third}");
+        assert!(!third.contains("bad()"), "{third}");
+        let tools = bodies[0]["tools"].to_string();
+        assert!(tools.contains("fetch_url"), "{tools}");
+        assert!(tools.contains("update_todo"), "{tools}");
+    }
+
+    // Clear the todo list from the panel.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "todo_clear" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !msg.to_string().contains("todo_card")
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    fetch_server.abort();
     let _ = fs::remove_dir_all(&root);
 }

@@ -2,6 +2,7 @@
 //! slash commands, tool calling with approvals, code apply and session history.
 
 pub mod commands;
+pub mod fetch;
 pub mod llm;
 pub mod mentions;
 pub mod page;
@@ -64,6 +65,20 @@ pub enum ConnectionTest {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// A task-list entry shown in the panel (built-in agent `update_todo` or ACP `plan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
 #[derive(Debug)]
 pub enum ChatEditorPurpose {
     Attach,
@@ -105,6 +120,8 @@ pub struct ChatRuntime {
     pub edited_paths: Vec<EditedFile>,
     pub turn_context: Vec<ContextItem>,
     pub turn_expanded: String,
+    /// Task list for the current conversation (from `update_todo` or ACP `plan`).
+    pub todo_items: Vec<TodoItem>,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -141,6 +158,7 @@ impl Default for ChatRuntime {
             edited_paths: Vec::new(),
             turn_context: Vec::new(),
             turn_expanded: String::new(),
+            todo_items: Vec::new(),
             acp: None,
             acp_permission: None,
         }
