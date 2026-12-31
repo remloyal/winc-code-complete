@@ -1,6 +1,7 @@
 //! Continue-style Chat panel and built-in Agent: model streaming, context attach,
 //! slash commands, tool calling with approvals, code apply and session history.
 
+pub mod commands;
 pub mod llm;
 pub mod mentions;
 pub mod page;

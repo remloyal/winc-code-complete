@@ -17,7 +17,7 @@ use crate::chat::session::{
     extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
 };
 use crate::chat::tools;
-use crate::chat::{ChatEditorPurpose, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL};
+use crate::chat::{commands, ChatEditorPurpose, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL};
 use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
@@ -128,9 +128,17 @@ impl Engine {
     }
 
     pub fn chat_on_settings_changed(&mut self) {
+        self.refresh_chat_commands();
         if self.chat.open {
             self.render_chat_full();
         }
+    }
+
+    fn refresh_chat_commands(&mut self) {
+        self.chat.session.custom_commands = commands::load_commands(self.workspace_root.as_deref())
+            .into_iter()
+            .map(|command| command.name)
+            .collect();
     }
 
     /// Handles chat-related Winc notifications; returns `true` if the message was consumed.
@@ -141,6 +149,8 @@ impl Engine {
             {
                 self.chat.open = true;
                 self.chat.history_mode = false;
+                self.chat.session.history_query.clear();
+                self.refresh_chat_commands();
                 self.render_chat_full();
                 true
             }
@@ -154,14 +164,28 @@ impl Engine {
                 true
             }
             "winc/input" => {
-                if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID)
-                    && params.get("id").and_then(Value::as_str) == Some(page::INPUT_ID)
-                {
-                    self.chat.session.draft = params
+                if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID) {
+                    let id = params.get("id").and_then(Value::as_str);
+                    let value = params
                         .get("value")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    if id == Some(page::INPUT_ID) {
+                        self.chat.session.draft = value;
+                    } else if id == Some(page::HISTORY_SEARCH_ID) {
+                        self.chat.session.history_query = value;
+                        if self.chat.history_mode {
+                            self.rpc.notify(
+                                "winc/update",
+                                json!({
+                                    "page": page::PAGE_ID,
+                                    "id": page::HISTORY_LIST_ID,
+                                    "node": page::history_list_node(&self.chat.session, self.locale)
+                                }),
+                            );
+                        }
+                    }
                 }
                 // Do not re-render input on each keystroke (would fight IME/caret).
                 true
@@ -455,6 +479,9 @@ impl Engine {
                     return;
                 }
                 self.chat.history_mode = !self.chat.history_mode;
+                if !self.chat.history_mode {
+                    self.chat.session.history_query.clear();
+                }
                 self.render_chat_full();
             }
             "mode" => {
@@ -729,8 +756,16 @@ impl Engine {
         }
 
         self.resolve_mentions(&input);
+        self.auto_attach_context();
+        let custom_commands = commands::load_commands(self.workspace_root.as_deref());
+        self.chat.session.custom_commands =
+            custom_commands.iter().map(|c| c.name.clone()).collect();
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
-        let Some((expanded, context)) = self.chat.session.prepare_user_turn(&input) else {
+        let Some((expanded, context)) = self
+            .chat
+            .session
+            .prepare_user_turn_with_commands(&input, &custom_commands)
+        else {
             return;
         };
         let acp_blocks = if self.chat.agent_mode
@@ -854,6 +889,77 @@ impl Engine {
         }
     }
 
+    /// Attaches the active editor selection (or whole file) when the user sent no explicit
+    /// context. Controlled by the `autoContext` setting; never attaches sensitive/ignored files.
+    fn auto_attach_context(&mut self) {
+        if !self.config.auto_context || !self.chat.session.attached.is_empty() {
+            return;
+        }
+        let Some(cursor) = self.cursor.clone() else {
+            return;
+        };
+        let Some(doc) = self.docs.get(cursor.document) else {
+            return;
+        };
+        let name = doc.name.clone();
+        let path = doc.path.clone();
+        if self.sensitive.is_sensitive(path.as_deref(), &name) {
+            return;
+        }
+        let (code, label, target) = if cursor.has_selection && !cursor.multi_cursor {
+            let start = cursor.selection_start;
+            let end = cursor.selection_end;
+            let (Some(start_char), Some(end_char)) =
+                (doc.position_to_char(start), doc.position_to_char(end))
+            else {
+                return;
+            };
+            if end_char <= start_char {
+                return;
+            }
+            let code = doc.rope.slice(start_char..end_char).to_string();
+            if code.trim().is_empty() {
+                return;
+            }
+            let label = if start.line == end.line {
+                format!("{name}:{}", start.line)
+            } else {
+                format!("{name}:{}-{}", start.line, end.line)
+            };
+            (
+                code,
+                label,
+                Some(ApplyTarget {
+                    document: cursor.document,
+                    start,
+                    end,
+                }),
+            )
+        } else {
+            let code = doc.rope.to_string();
+            if code.trim().is_empty() {
+                return;
+            }
+            (code, format!("{name} (current file)"), None)
+        };
+        self.chat.session.attach_context(ContextItem {
+            label,
+            code: tools::truncate_output(&code, 12_000),
+            target,
+        });
+    }
+
+    fn active_workspace_rel(&self) -> Option<String> {
+        let document = self.cursor.as_ref()?.document;
+        let doc = self.docs.get(document)?;
+        let path = doc.path.as_deref()?;
+        let root = self.workspace_root.as_deref()?;
+        if let Ok(rel) = path.strip_prefix(root) {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        Some(tools::display_rel(root, path))
+    }
+
     fn attach_open_files(&mut self) {
         let docs: Vec<(String, String)> = self
             .docs
@@ -970,8 +1076,12 @@ impl Engine {
         } else {
             CHAT_SYSTEM_PROMPT.to_owned()
         };
-        let loaded_rules =
-            rules::load_rules(self.workspace_root.as_deref(), &self.config.rules_file);
+        let active_rel = self.active_workspace_rel();
+        let loaded_rules = rules::load_rules(
+            self.workspace_root.as_deref(),
+            &self.config.rules_file,
+            active_rel.as_deref(),
+        );
         let system = rules::append_rules(base_system, loaded_rules.as_ref());
         let (max_messages, tools) = if self.chat.agent_mode {
             (60usize, Some(tools::tool_schemas()))

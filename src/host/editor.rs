@@ -9,6 +9,9 @@ pub struct CursorState {
     pub document: u64,
     pub revision: u64,
     pub position: Position,
+    /// Normalized primary selection bounds (`selection_start <= selection_end`).
+    pub selection_start: Position,
+    pub selection_end: Position,
     pub has_selection: bool,
     pub multi_cursor: bool,
 }
@@ -32,10 +35,17 @@ pub fn parse_selection_changed(params: &Value) -> Option<Option<CursorState>> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let head = if reversed { start } else { end };
+    let (selection_start, selection_end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
     Some(Some(CursorState {
         document: doc_id,
         revision,
         position: head,
+        selection_start,
+        selection_end,
         has_selection: start != end,
         multi_cursor: selections.len() > 1,
     }))
@@ -59,6 +69,8 @@ mod tests {
         let cursor = parse_selection_changed(&params).unwrap().unwrap();
         assert_eq!(cursor.document, 7);
         assert_eq!(cursor.position, Position { line: 2, column: 4 });
+        assert_eq!(cursor.selection_start, Position { line: 2, column: 4 });
+        assert_eq!(cursor.selection_end, Position { line: 2, column: 9 });
         assert!(cursor.has_selection);
         assert!(!cursor.multi_cursor);
         assert!(parse_selection_changed(&json!({ "document": null }))

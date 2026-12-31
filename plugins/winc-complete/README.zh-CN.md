@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.2）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端。
+> 开发预览（`remloyal.winc-complete`，v0.0.3）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则与历史搜索。
 
 ## 功能
 
@@ -28,16 +28,30 @@
 - 通过 **`Ctrl+Alt+C`**、标签栏的 **`Winc Complete 对话`** 按钮，或右键选中代码 → **添加到 Winc Complete 对话** 打开。
 - 选区快捷操作：右键选中代码 → **Winc Complete：解释所选代码** 或 **Winc Complete：修复所选代码**，会打开面板、附加选区并立即发送 `/explain` 或 `/fix`。在不支持 `winc/showPage` 的 Winc 版本（0.4.0，协议 revision 47）上，仍会附加选区并生成回复，并通过通知提示你用标签栏的对话按钮打开面板。
 - `Enter` 发送（`Shift+Enter` 换行），点击 **停止** 中止正在生成的回复（保留已生成部分）。
-- 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。
-- **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。
+- 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。也支持 `.winc-complete/commands/*.md` 中的工作区自定义命令（见下文）。
+- **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。`autoContext` 开启（默认）时，未手动附加上下文直接发送消息会自动附带当前选区（或当前文件）；敏感文件与 `.winc-completeignore` 命中的文件会跳过。
 - **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文，`@symbol:名称` 会搜索工作区并把匹配行作为上下文。
 - 每条用户消息有 **编辑** 按钮（把文本载回输入框，并从该消息起截断历史以便重发）；每条普通助手回复有 **重试** 按钮，可从该回复重新生成。
-- **历史** 视图支持 **重命名**（经 Winc 输入框）和两步 **删除**（删除 → 确认删除）。输入区底部显示累计 Token（`Token：输入 N / 输出 M`）。
+- **历史** 视图支持搜索（按标题或消息内容实时过滤）、**重命名**（经 Winc 输入框）和两步 **删除**（删除 → 确认删除）。输入区底部显示累计 Token（`Token：输入 N / 输出 M`）。
 - 包含代码块的回复下方会出现 **应用代码** 按钮，把首个代码块替换到附加时的选区（或当前编辑器选区/光标处），作为一个撤销单元（`Ctrl+Z` 可撤销）。
 - 普通助手回复之后会出现 **重新生成** 按钮：移除这条回复，并用相同历史（附加的上下文若仍在则一并复用）重新请求模型；Chat 与 Agent 模式均可用。
-- **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`（其次 `.winc-complete/rules.md`）。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。
+- **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`、`.winc-complete/rules.md` 以及 `.winc-complete/rules/*.md`。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。规则文件可用 frontmatter `globs` 限定仅对匹配的当前文件生效（见下文）。
 - **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
 - 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`（或 Continue 的 `apiBase`）/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
+
+### 自定义斜杠命令与作用域规则
+
+- 在 `.winc-complete/commands/<名称>.md` 放置 Markdown 文件即可定义 `/名称`。可选 frontmatter 写 `description:`，正文可使用 `$ARGUMENTS`（替换为命令后的参数）；没有占位符时参数会追加在末尾。内置命令优先级更高；自定义命令名会显示在空对话提示和输入框占位符中。
+- `.winc-complete/rules/*.md`（或显式 `rulesFile`）可用 frontmatter 限定作用域：
+
+```markdown
+---
+globs: ["src/**/*.rs", "tests/**"]
+---
+每个新函数都补充对应测试。
+```
+
+`globs` 支持 JSON 数组、逗号分隔或 YAML `- pattern` 列表；`always: true` 则忽略 glob 限制。只有当前编辑器文件的工作区相对路径匹配时才会注入该规则，匹配的多个文件会合并成一个规则块。
 
 ## Agent 模式（P3）
 
@@ -102,7 +116,8 @@
 | `disabledLanguages` | `markdown,plaintext` | 不自动触发补全的语言 id（逗号分隔） |
 | `configFile` | `""` | 可选的 Continue 风格 JSON 配置（`models` + `roles`）；`autocomplete` 角色覆盖提供方/模型/Base URL/模板 |
 | `chatModel` | `""` | 对话面板使用的模型（覆盖默认模型；`configFile` 中 `chat` 角色优先级更高） |
-| `rulesFile` | `""` | 可选的 Markdown 规则文件，注入 Chat / Agent 系统提示词；留空自动读取 `AGENTS.md`，其次 `.winc-complete/rules.md` |
+| `rulesFile` | `""` | 可选的 Markdown 规则文件，注入 Chat / Agent 系统提示词；留空自动读取 `AGENTS.md`、`.winc-complete/rules.md` 与 `.winc-complete/rules/*.md`。frontmatter `globs` 可按当前文件限定作用域（`always: true` 忽略 glob） |
+| `autoContext` | `true` | 发送消息且未手动附加上下文时，自动附带当前编辑器选区（或当前文件） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
 | `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
 | `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`cline`、`qwen`、`custom` |

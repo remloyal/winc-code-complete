@@ -206,8 +206,10 @@ pub struct PluginConfig {
     pub config_file: String,
     /// Optional chat model override (used by the chat panel when no `chat` role is configured).
     pub chat_model: String,
-    /// Optional rules file; empty auto-detects AGENTS.md / .winc-complete/rules.md.
+    /// Optional rules file; empty auto-detects AGENTS.md / .winc-complete/rules.md / rules dir.
     pub rules_file: String,
+    /// Automatically attach the active editor selection/file when sending without context.
+    pub auto_context: bool,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
     /// Agent mode backend: built-in tool loop or external ACP agent.
@@ -232,6 +234,7 @@ impl Default for PluginConfig {
             config_file: String::new(),
             chat_model: String::new(),
             rules_file: String::new(),
+            auto_context: true,
             approval_policy: ApprovalPolicy::Ask,
             agent_backend: AgentBackend::Builtin,
             acp_agent: "claude".to_owned(),
@@ -287,6 +290,9 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("rulesFile").and_then(Value::as_str) {
             cfg.rules_file = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("autoContext").and_then(Value::as_bool) {
+            cfg.auto_context = v;
         }
         if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
             cfg.approval_policy = ApprovalPolicy::parse(v);
@@ -646,5 +652,7 @@ mod tests {
             PluginConfig::from_settings(&json!({ "acpAgent": "custom" })).acp_command_line(),
             None
         );
+        assert!(PluginConfig::default().auto_context);
+        assert!(!PluginConfig::from_settings(&json!({ "autoContext": false })).auto_context);
     }
 }

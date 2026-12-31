@@ -6,7 +6,7 @@
   "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -189,6 +189,13 @@
         "description": "%setting.rulesFile.description%",
         "type": "file",
         "default": ""
+      },
+      {
+        "key": "autoContext",
+        "title": "%setting.autoContext.title%",
+        "description": "%setting.autoContext.description%",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "approvalPolicy",

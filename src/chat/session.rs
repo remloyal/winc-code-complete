@@ -143,6 +143,10 @@ pub struct ChatSession {
     pub usage: TokenUsage,
     /// Conversation awaiting a second click to delete (history view).
     pub pending_delete: Option<u64>,
+    /// History view search query (not persisted).
+    pub history_query: String,
+    /// Custom slash command names loaded from the workspace (not persisted).
+    pub custom_commands: Vec<String>,
     history_path: PathBuf,
 }
 
@@ -166,6 +170,8 @@ impl ChatSession {
             notice: None,
             usage: TokenUsage::default(),
             pending_delete: None,
+            history_query: String::new(),
+            custom_commands: Vec::new(),
             history_path,
         };
         if let Some(file) = session.read_stored() {
@@ -319,14 +325,24 @@ impl ChatSession {
         }
     }
 
-    /// Appends the user turn (expanding a slash command), clears the draft and returns
-    /// `(expanded_text, attached_context)` so the caller can assemble model messages.
+    /// Appends the user turn (expanding a built-in slash command), clears the draft and
+    /// returns `(expanded_text, attached_context)` so the caller can assemble model messages.
+    #[cfg(test)]
     pub fn prepare_user_turn(&mut self, input: &str) -> Option<(String, Vec<ContextItem>)> {
+        self.prepare_user_turn_with_commands(input, &[])
+    }
+
+    /// Same as [`Self::prepare_user_turn`], also expanding workspace custom slash commands.
+    pub fn prepare_user_turn_with_commands(
+        &mut self,
+        input: &str,
+        custom: &[crate::chat::commands::CustomCommand],
+    ) -> Option<(String, Vec<ContextItem>)> {
         let raw = input.trim();
         if raw.is_empty() || self.streaming {
             return None;
         }
-        let expanded = expand_slash_command(raw);
+        let expanded = crate::chat::commands::expand_slash_command(raw, custom);
         let context = std::mem::take(&mut self.attached);
         self.current_mut()
             .messages
@@ -620,24 +636,22 @@ fn short_title(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn expand_slash_command(input: &str) -> String {
-    let (cmd, rest) = match input.split_once(char::is_whitespace) {
-        Some((c, r)) => (c, r.trim()),
-        None => (input, ""),
-    };
-    let instruction = match cmd.to_ascii_lowercase().as_str() {
-        "/explain" => "Explain this code clearly and concisely. Point out key behavior and edge cases.",
-        "/fix" => "Find and fix bugs in this code. Reply with the corrected code in a fenced code block and a one-line summary.",
-        "/test" => "Write focused unit tests for this code. Put the tests in fenced code blocks and keep explanations brief.",
-        "/doc" | "/docs" => "Add concise doc comments to this code. Return the updated code in a fenced code block.",
-        "/refactor" => "Refactor this code for clarity without changing behavior. Return the code in a fenced code block.",
-        _ => return input.to_owned(),
-    };
-    if rest.is_empty() {
-        instruction.to_owned()
-    } else {
-        format!("{instruction}\n\n{rest}")
+    crate::chat::commands::expand_slash_command(input, &[])
+}
+
+/// Case-insensitive match of a conversation title or any message content against `query`.
+pub fn conversation_matches_query(conv: &Conversation, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
     }
+    conv.title.to_lowercase().contains(&query)
+        || conv
+            .messages
+            .iter()
+            .any(|message| message.content.to_lowercase().contains(&query))
 }
 
 fn build_user_content(instruction: &str, context: &[ContextItem]) -> String {
@@ -892,5 +906,18 @@ mod tests {
         );
         assert_eq!(extract_first_code_block("no code"), None);
         assert_eq!(extract_first_code_block("```\n\n```"), None);
+    }
+
+    #[test]
+    fn conversation_search_matches_title_and_messages() {
+        let (path, mut session) = temp_session("search");
+        session.prepare_user_turn("Deploy pipeline").unwrap();
+        session.finish_stream(Ok("Use the cargo cache".into()));
+        let conv = session.current().clone();
+        assert!(conversation_matches_query(&conv, ""));
+        assert!(conversation_matches_query(&conv, "deploy"));
+        assert!(conversation_matches_query(&conv, "CARGO"));
+        assert!(!conversation_matches_query(&conv, "missing"));
+        let _ = fs::remove_file(path);
     }
 }

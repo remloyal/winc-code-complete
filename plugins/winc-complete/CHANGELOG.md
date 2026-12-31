@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.3
+
+### Chat context, custom commands, scoped rules and history search
+- New `autoContext` setting (boolean, default `true`): when sending a Chat/Agent message with no attached context, automatically attach the active editor selection (with its range as the apply target) or the whole active file. Sensitive files and `.winc-completeignore` matches are skipped.
+- Custom slash commands: `.winc-complete/commands/<name>.md` defines `/name` with optional frontmatter `description:` and `$ARGUMENTS` placeholder (arguments are appended when the placeholder is absent). Built-in commands take precedence; invalid or empty command files are ignored; custom commands appear in the empty-chat hint and composer placeholder.
+- Rule globs: rule files support frontmatter `globs` (JSON array, comma-separated, or YAML list) and `always: true`; auto-load combines `AGENTS.md`, `.winc-complete/rules.md`, and sorted `.winc-complete/rules/*.md`, filtering glob-scoped rules by the active editor file's workspace-relative path. Explicit `rulesFile` also respects globs; combined rules are capped at 6000 chars.
+- History view search: a search input above the conversation list filters conversations by title or message content case-insensitively and updates the list in place (`winc/update`), with a "No matching conversations" empty state. The query clears when leaving history.
+- Tests: unit tests for command loading/expansion, glob-scoped rules, conversation search and `autoContext` parsing; new e2e covering auto selection/file context, custom command expansion, rust/web rule glob filtering and history search.
+
 ## 0.0.2
 
 ### External ACP agent backend

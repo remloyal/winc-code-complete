@@ -916,3 +916,325 @@ async fn e2e_chat_mentions_usage_edit_and_history() {
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_chat_auto_context_custom_commands_rules_globs_and_history_search() {
+    let root = std::env::temp_dir().join(format!("winc_complete_v003_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::create_dir_all(root.join(".winc-complete/commands")).unwrap();
+    std::fs::create_dir_all(root.join(".winc-complete/rules")).unwrap();
+    let source = "fn foo() {\n    println!(\"hi\");\n}\n";
+    let web_source = "export const x = 1;\n";
+    std::fs::write(root.join("src/main.rs"), source).unwrap();
+    std::fs::write(root.join("web/app.ts"), web_source).unwrap();
+    std::fs::write(
+        root.join(".winc-complete/commands/review.md"),
+        "---\ndescription: Review code\n---\nReview this code for $ARGUMENTS and list risks.",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".winc-complete/rules/rust.md"),
+        "---\nglobs: [\"src/**/*.rs\"]\n---\nRULE-RUST-MARKER",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".winc-complete/rules/web.md"),
+        "---\nglobs: \"*.ts\"\n---\nRULE-WEB-MARKER",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".winc-complete/rules/global.md"),
+        "RULE-GLOBAL-MARKER",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let text = if index == 0 { "Reply one" } else { "Reply two" };
+            let chunk = json!({ "choices": [{ "delta": { "content": text } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("v003").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": source
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/selectionChanged",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "selections": [
+                {
+                    "start": { "line": 1, "column": 1 },
+                    "end": { "line": 2, "column": 15 },
+                    "reversed": false
+                }
+            ],
+            "visibleLines": { "start": 1, "end": 10 }
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let initial = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    assert!(
+        initial.to_string().contains("Custom commands: /review"),
+        "custom command hint missing: {initial}"
+    );
+
+    // Auto context: selection is attached automatically; /review expands with $ARGUMENTS;
+    // matching rust/global rules are injected, web-scoped rule is not.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "/review focus on api"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Reply one")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let messages = bodies[0]["messages"].as_array().unwrap();
+        let system = messages.iter().find(|m| m["role"] == "system").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(system.contains("RULE-RUST-MARKER"), "{system}");
+        assert!(system.contains("RULE-GLOBAL-MARKER"), "{system}");
+        assert!(!system.contains("RULE-WEB-MARKER"), "{system}");
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(user.contains("<code label=\"main.rs:1-2\">"), "{user}");
+        assert!(user.contains("fn foo()"), "{user}");
+        assert!(
+            user.contains("Review this code for focus on api and list risks."),
+            "{user}"
+        );
+    }
+
+    // Second conversation on a TypeScript file: auto context attaches the whole file and
+    // the web-scoped rule replaces the rust-scoped one.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "new" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 6,
+            "revision": 1,
+            "name": "app.ts",
+            "path": root.join("web/app.ts").to_string_lossy(),
+            "language": "typescript",
+            "readOnly": false,
+            "modified": false,
+            "text": web_source
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/selectionChanged",
+        "params": {
+            "document": 6,
+            "revision": 1,
+            "selections": [
+                {
+                    "start": { "line": 1, "column": 1 },
+                    "end": { "line": 1, "column": 1 },
+                    "reversed": false
+                }
+            ],
+            "visibleLines": { "start": 1, "end": 10 }
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "Beta topic about web"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Reply two")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let system = messages.iter().find(|m| m["role"] == "system").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(system.contains("RULE-WEB-MARKER"), "{system}");
+        assert!(system.contains("RULE-GLOBAL-MARKER"), "{system}");
+        assert!(!system.contains("RULE-RUST-MARKER"), "{system}");
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            user.contains("<code label=\"app.ts (current file)\">"),
+            "{user}"
+        );
+        assert!(user.contains("export const x = 1;"), "{user}");
+    }
+
+    // History search filters conversations by title/message content via winc/update.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "history" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("history_search")
+            && msg.to_string().contains("conv:1")
+            && msg.to_string().contains("conv:2")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "history_search", "value": "focus" }
+    }))
+    .await;
+    let filtered_first = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "history_list"
+        })
+        .await;
+    let text = filtered_first.to_string();
+    assert!(text.contains("conv:1"), "{text}");
+    assert!(!text.contains("conv:2"), "{text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "history_search", "value": "beta" }
+    }))
+    .await;
+    let filtered_second = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "history_list"
+        })
+        .await;
+    let text = filtered_second.to_string();
+    assert!(text.contains("conv:2"), "{text}");
+    assert!(!text.contains("conv:1"), "{text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "history_search", "value": "zzzz" }
+    }))
+    .await;
+    let filtered_none = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "history_list"
+        })
+        .await;
+    assert!(filtered_none
+        .to_string()
+        .contains("No matching conversations"));
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

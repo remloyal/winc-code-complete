@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.2): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend.
+> Development preview (`remloyal.winc-complete`, v0.0.3): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules and history search.
 
 ## Features
 
@@ -28,16 +28,30 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - Open with **`Ctrl+Alt+C`**, the **`Winc Complete Chat` button on the tab bar**, or right-click selected code → **Add Selection to Winc Complete Chat**.
 - Selection quick actions: right-click selected code → **Winc Complete: Explain Selection** or **Winc Complete: Fix Selection** opens the panel, attaches the selection, and immediately sends `/explain` or `/fix`. On Winc builds without the `winc/showPage` request (0.4.0, protocol revision 47) the selection is still attached and the reply generated; a notice asks you to open the panel with the tab-bar chat button.
 - Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
-- Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
-- **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.
+- Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model). Workspace custom commands from `.winc-complete/commands/*.md` are supported too (see below).
+- **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`. With `autoContext` enabled (default), sending a message with no explicit context automatically attaches the active selection (or the whole active file); sensitive/ignored files are skipped.
 - **Attach files** attaches all currently open editor documents (up to 6, clipped to 12k chars each). In the message text, `@file:path` (or `@path/to/file`) adds a workspace file and `@symbol:name` adds matching workspace lines as context for that turn.
 - Every user message has an **Edit** button (loads its text back into the composer and removes that turn onward for resending); every plain assistant reply has a **Retry** button to regenerate from there.
-- **History** view supports **Rename** (via Winc's input prompt) and two-step **Delete** (Delete → Confirm delete). The composer footer shows cumulative chat tokens (`Tokens: N in / M out`).
+- **History** view supports search (filters conversations by title or message content as you type), **Rename** (via Winc's input prompt) and two-step **Delete** (Delete → Confirm delete). The composer footer shows cumulative chat tokens (`Tokens: N in / M out`).
 - Replies containing fenced code blocks show an **Apply code** button that replaces the attached selection (or the current editor selection/caret) with the first code block; edits are one undo unit (`Ctrl+Z`).
 - After a plain assistant reply, **Regenerate** removes that reply and asks the model again with the same history (and the attached context of that turn when still available).
-- **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md` (then `.winc-complete/rules.md`) from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars).
+- **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md`, `.winc-complete/rules.md`, and `.winc-complete/rules/*.md` from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars). Rule files can use frontmatter `globs` to apply only when the active editor file matches (see below).
 - **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
 - Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`/`apiBase`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
+
+### Custom slash commands & scoped rules
+
+- Drop a Markdown file at `.winc-complete/commands/<name>.md` to define `/name`. Optional frontmatter sets `description:`, and the body may use `$ARGUMENTS` (replaced with the text after the command); without the placeholder, arguments are appended. Built-in commands take precedence and custom names are shown in the empty-chat hint and composer placeholder.
+- Rule files in `.winc-complete/rules/*.md` (or an explicit `rulesFile`) can scope themselves with frontmatter:
+
+```markdown
+---
+globs: ["src/**/*.rs", "tests/**"]
+---
+Write tests alongside each new function.
+```
+
+`globs` accepts a JSON array, comma-separated list, or YAML `- pattern` list; `always: true` disables glob filtering. Scoped rules apply only when the active editor file's workspace-relative path matches; matching files are combined into one rules block.
 
 ## Agent Mode (P3)
 
@@ -102,7 +116,8 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 | `disabledLanguages` | `markdown,plaintext` | Comma-separated language ids where auto-trigger is skipped |
 | `configFile` | `""` | Optional Continue-style JSON config with `models` + `roles`; the `autocomplete` role overrides provider/model/base URL/template |
 | `chatModel` | `""` | Chat model override for the chat panel (`chat` role in `configFile` takes priority) |
-| `rulesFile` | `""` | Optional Markdown rules file injected into Chat/Agent system prompts; empty auto-detects `AGENTS.md` then `.winc-complete/rules.md` |
+| `rulesFile` | `""` | Optional Markdown rules file injected into Chat/Agent system prompts; empty auto-detects `AGENTS.md`, `.winc-complete/rules.md` and `.winc-complete/rules/*.md`. Frontmatter `globs` scopes a file to matching active files (`always: true` opts out) |
+| `autoContext` | `true` | Automatically attach the active editor selection (or current file) when sending with no explicit context |
 | `approvalPolicy` | `ask` | Agent approvals: `ask` every time, `edits` auto-approve file edits, `auto` auto-approve everything including commands |
 | `agentBackend` | `builtin` | Agent backend: `builtin` tool-calling loop or `acp` external ACP agent |
 | `acpAgent` | `claude` | ACP preset when `agentBackend=acp`: `claude`, `codex`, `gemini`, `cline`, `qwen`, `custom` |

@@ -717,6 +717,7 @@ impl Engine {
     fn on_workspace_changed(&mut self, params: &Value) {
         self.chat_reset_acp();
         self.workspace_root = extract_workspace_root(params);
+        self.chat_on_settings_changed();
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());
         self.context.set_workspace_root(self.workspace_root.clone());
@@ -865,6 +866,8 @@ impl Engine {
                             document: doc_id,
                             revision,
                             position: next_pos,
+                            selection_start: next_pos,
+                            selection_end: next_pos,
                             has_selection: false,
                             multi_cursor: false,
                         });
@@ -893,6 +896,8 @@ impl Engine {
                 document: doc_id,
                 revision,
                 position: new_pos,
+                selection_start: new_pos,
+                selection_end: new_pos,
                 has_selection: false,
                 multi_cursor: false,
             });

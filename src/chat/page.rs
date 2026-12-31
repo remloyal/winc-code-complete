@@ -10,6 +10,8 @@ use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
 pub const INPUT_ID: &str = "input";
+pub const HISTORY_SEARCH_ID: &str = "history_search";
+pub const HISTORY_LIST_ID: &str = "history_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
@@ -158,11 +160,41 @@ fn build_header(
 }
 
 fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
+    let search_placeholder = match locale {
+        UiLocale::En => "Search conversations…",
+        UiLocale::Zh => "搜索历史会话…",
+    };
+    let search = json!({
+        "type": "input",
+        "id": HISTORY_SEARCH_ID,
+        "placeholder": search_placeholder,
+        "value": session.history_query
+    });
+    json!({
+        "type": "box",
+        "gap": 4,
+        "children": [search, history_list_node(session, locale)]
+    })
+}
+
+pub fn history_list_node(session: &ChatSession, locale: UiLocale) -> Value {
     let mut children = Vec::new();
+    let filtered: Vec<_> = session
+        .conversations
+        .iter()
+        .filter(|conv| {
+            crate::chat::session::conversation_matches_query(conv, &session.history_query)
+        })
+        .collect();
     if session.conversations.is_empty() {
         children.push(muted_text(match locale {
             UiLocale::En => "No conversations",
             UiLocale::Zh => "暂无历史会话",
+        }));
+    } else if filtered.is_empty() {
+        children.push(muted_text(match locale {
+            UiLocale::En => "No matching conversations",
+            UiLocale::Zh => "没有匹配的会话",
         }));
     }
     let rename_label = match locale {
@@ -177,7 +209,7 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Confirm delete",
         UiLocale::Zh => "确认删除",
     };
-    for conv in &session.conversations {
+    for conv in filtered {
         let marker = if conv.id == session.current().id {
             "● "
         } else {
@@ -227,7 +259,7 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
     }
     json!({
         "type": "box",
-        "id": "history_list",
+        "id": HISTORY_LIST_ID,
         "grow": true,
         "gap": 4,
         "children": children
@@ -324,6 +356,19 @@ fn build_chat(
                 "Agent 模式：模型可读取和修改工作区文件；写文件与运行命令需你批准。"
             }
         }));
+        if !session.custom_commands.is_empty() && !agent_mode {
+            let names = session
+                .custom_commands
+                .iter()
+                .map(|name| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = match locale {
+                UiLocale::En => format!("Custom commands: {names}"),
+                UiLocale::Zh => format!("自定义命令：{names}"),
+            };
+            children.push(muted_text(&text));
+        }
     }
 
     let edit_label = match locale {
@@ -558,13 +603,24 @@ fn build_bottom(session: &ChatSession, locale: UiLocale) -> Value {
         children.push(json!({ "type": "box", "gap": 2, "children": chips }));
     }
 
+    let mut command_list = "/explain /fix /test /doc /refactor /clear".to_owned();
+    if !session.custom_commands.is_empty() {
+        let extra = session
+            .custom_commands
+            .iter()
+            .take(4)
+            .map(|name| format!("/{name}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        command_list.push(' ');
+        command_list.push_str(&extra);
+        if session.custom_commands.len() > 4 {
+            command_list.push_str(" …");
+        }
+    }
     let placeholder = match locale {
-        UiLocale::En => {
-            "Message… (Enter to send, Shift+Enter newline; /explain /fix /test /doc /refactor /clear)"
-        }
-        UiLocale::Zh => {
-            "输入消息…（Enter 发送，Shift+Enter 换行；/explain /fix /test /doc /refactor /clear）"
-        }
+        UiLocale::En => format!("Message… (Enter to send, Shift+Enter newline; {command_list})"),
+        UiLocale::Zh => format!("输入消息…（Enter 发送，Shift+Enter 换行；{command_list}）"),
     };
     children.push(json!({
         "type": "input",
