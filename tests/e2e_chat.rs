@@ -238,6 +238,45 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+async fn read_http_raw(socket: &mut TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Some((headers, String::from_utf8_lossy(&body).to_string()))
+}
+
 async fn read_http_request(socket: &mut TcpStream) -> Option<(String, Value)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -3910,21 +3949,31 @@ async fn e2e_chat_dynamic_model_list_picker() {
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let requests_srv = requests.clone();
+    let chat_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let chat_bodies_srv = chat_bodies.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = [0u8; 2048];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
+            let Some((headers, raw_body)) = read_http_raw(&mut socket).await else {
+                continue;
+            };
+            let request_line = headers.lines().next().unwrap_or("").trim().to_owned();
+            requests_srv.lock().await.push(request_line.clone());
+            if request_line.starts_with("POST /v1/chat/completions ") {
+                if let Ok(body) = serde_json::from_str::<Value>(&raw_body) {
+                    chat_bodies_srv.lock().await.push(body);
+                }
+                let chunk = json!({ "choices": [{ "delta": { "content": "Reasoned." } }] });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
                 continue;
             }
-            let request = String::from_utf8_lossy(&buf[..n]);
-            requests_srv
-                .lock()
-                .await
-                .push(request.lines().next().unwrap_or("").trim().to_owned());
             let body = r#"{"data":[{"id":"group/model-a","display_name":"Model A","context_window":1000000,"max_output_tokens":393216,"modalities":{"input":["text","image","pdf"]},"reasoning_levels":["low","high","max"],"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}],"supported_parameters":["tools","tool_choice","reasoning"]},{"id":"group/model-b","context_length":1048576,"max_output_tokens":524288,"modalities":{"input":["text"]},"supported_reasoning_levels":[{"effort":"high"}],"supported_parameters":["tools"]}]}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4181,11 +4230,19 @@ async fn e2e_chat_dynamic_model_list_picker() {
         "params": { "page": "chat", "tab": 42, "id": "save_settings" }
     }))
     .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Saved page settings.")
-    })
-    .await;
+    let saved_render = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Saved page settings.")
+        })
+        .await;
+    let saved_text = saved_render.to_string();
+    assert!(
+        saved_text.contains("\"id\":\"reasoning_effort\""),
+        "{saved_text}"
+    );
+    assert!(saved_text.contains("Reasoning: default"), "{saved_text}");
+    assert!(saved_text.contains("Reasoning: high"), "{saved_text}");
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
     let models = saved["provider_profiles"][0]["models"].as_array().unwrap();
@@ -4232,9 +4289,53 @@ async fn e2e_chat_dynamic_model_list_picker() {
         saved["provider_profiles"][0]["chat_model"], "group/model-b",
         "{saved}"
     );
+    // Select the only configured reasoning level and send a chat message.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": {
+            "page": "chat", "tab": 42, "id": "reasoning_effort",
+            "property": "value", "value": 1
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("\"id\":\"reasoning_effort\"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello reasoner" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reasoned.")
+    })
+    .await;
+    {
+        let bodies = chat_bodies.lock().await;
+        assert_eq!(bodies.len(), 1, "expected one chat request: {bodies:?}");
+        assert_eq!(bodies[0]["model"], "group/model-b");
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        let user = bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        assert!(
+            user["content"].as_str().unwrap().contains("hello reasoner"),
+            "{user}"
+        );
+    }
     let seen = requests.lock().await;
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[0].starts_with("GET /v1/models"), "{seen:?}");
+    assert!(seen[1].starts_with("POST /v1/chat/completions"), "{seen:?}");
 
     let _ = std::fs::remove_file(&host.settings_path);
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

@@ -1345,6 +1345,18 @@ impl Engine {
             }
             return;
         }
+        if id == "reasoning_effort" {
+            if self.chat.session.streaming {
+                return;
+            }
+            let levels = self.active_reasoning_levels();
+            self.chat.reasoning_effort = match index {
+                Some(0) | None => None,
+                Some(index) => levels.get(index - 1).map(|level| level.api_value.clone()),
+            };
+            self.render_chat_full();
+            return;
+        }
         if id == "new_menu" {
             if let Some(index) = index {
                 self.handle_new_menu(index);
@@ -2725,7 +2737,7 @@ impl Engine {
         let tx = self.worker_tx.clone();
         tokio::spawn(async move {
             let result = client
-                .chat_stream(&cfg, &api_key, &messages, None, |_| {})
+                .chat_stream(&cfg, &api_key, &messages, None, None, |_| {})
                 .await
                 .map(|turn| turn.content)
                 .map_err(|err| format!("{}: {}", err.short_label(), err.detail()));
@@ -3051,6 +3063,27 @@ impl Engine {
         false
     }
 
+    fn active_reasoning_levels(&self) -> Vec<crate::chat::panel_settings::ReasoningLevel> {
+        let Some(model) =
+            panel_settings::active_model_profile(&self.config, self.panel_settings.as_ref())
+        else {
+            return Vec::new();
+        };
+        if !model.reasoning {
+            return Vec::new();
+        }
+        model.reasoning_levels
+    }
+
+    fn reasoning_effort_for_request(&self) -> Option<String> {
+        let levels = self.active_reasoning_levels();
+        self.chat
+            .reasoning_effort
+            .as_ref()
+            .filter(|effort| levels.iter().any(|level| level.api_value == **effort))
+            .cloned()
+    }
+
     pub(super) fn render_chat_full(&mut self) {
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = if self.chat.agent_mode
@@ -3093,6 +3126,12 @@ impl Engine {
                 .unwrap_or_else(|| std::path::Path::new("")),
         );
         let acp_menu = self.acp_menu_view();
+        let reasoning_levels = self.active_reasoning_levels();
+        let reasoning_effort = self.chat.reasoning_effort.as_deref().filter(|effort| {
+            reasoning_levels
+                .iter()
+                .any(|level| level.api_value == *effort)
+        });
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -3110,6 +3149,8 @@ impl Engine {
                 .is_some_and(|saved| !saved.is_empty()),
             api_key_present: self.api_key.is_some(),
             approval_policy,
+            reasoning_levels: &reasoning_levels,
+            reasoning_effort,
             connection_test,
             todo_items: &self.chat.todo_items,
             pricing_overrides: &pricing_overrides,
@@ -4315,16 +4356,24 @@ impl Engine {
             self.finish_chat_error("chat HTTP client unavailable".to_owned());
             return;
         };
+        let reasoning_effort = self.reasoning_effort_for_request();
         let tx = self.worker_tx.clone();
         let handle = tokio::spawn(async move {
             let delta_tx = tx.clone();
             let result = client
-                .chat_stream(&cfg, &key, &messages, tools.as_ref(), move |d| {
-                    let _ = delta_tx.send(WorkerEvent::ChatDelta {
-                        seq,
-                        text: d.to_owned(),
-                    });
-                })
+                .chat_stream(
+                    &cfg,
+                    &key,
+                    &messages,
+                    tools.as_ref(),
+                    reasoning_effort.as_deref(),
+                    move |d| {
+                        let _ = delta_tx.send(WorkerEvent::ChatDelta {
+                            seq,
+                            text: d.to_owned(),
+                        });
+                    },
+                )
                 .await;
             let _ = tx.send(WorkerEvent::ChatDone { seq, result });
         });

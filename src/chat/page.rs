@@ -11,7 +11,8 @@ use crate::autocomplete::generate::TokenUsage;
 use crate::chat::cost::{self, ModelPrice};
 use crate::chat::hunks::hunk_label;
 use crate::chat::panel_settings::{
-    value_index, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
+    value_index, ReasoningLevel, SettingsDraft, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES,
+    PROVIDER_VALUES,
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
@@ -319,6 +320,10 @@ pub struct ChatViewOptions<'a> {
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
     pub approval_policy: Option<&'a str>,
+    /// Reasoning levels configured on the active model; empty hides the composer selector.
+    pub reasoning_levels: &'a [ReasoningLevel],
+    /// Currently selected reasoning API value (None = send no reasoning_effort).
+    pub reasoning_effort: Option<&'a str>,
     /// In-page connection test state shown in the settings view.
     pub connection_test: Option<&'a ConnectionTest>,
     /// Task list shown at the top of the chat view.
@@ -3390,6 +3395,49 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     );
     mode_button["disabled"] = json!(session.streaming);
     actions.push(mode_button);
+    if !opts.reasoning_levels.is_empty() {
+        let default_label = match locale {
+            UiLocale::En => "Reasoning: default".to_owned(),
+            UiLocale::Zh => "推理：默认".to_owned(),
+        };
+        let mut labels = vec![default_label];
+        for level in opts.reasoning_levels {
+            let tier = level.tier.trim();
+            let tier = if tier.is_empty() {
+                level.api_value.trim()
+            } else {
+                tier
+            };
+            let tier = if tier.is_empty() { "?" } else { tier };
+            labels.push(match locale {
+                UiLocale::En => format!("Reasoning: {tier}"),
+                UiLocale::Zh => format!("推理：{tier}"),
+            });
+        }
+        let selected = opts
+            .reasoning_effort
+            .and_then(|effort| {
+                opts.reasoning_levels
+                    .iter()
+                    .position(|level| level.api_value == effort)
+            })
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let mut reasoning_select = select_control(
+            "reasoning_effort",
+            labels,
+            selected,
+            true,
+            match locale {
+                UiLocale::En => {
+                    "Reasoning effort sent to the model API (default omits reasoning_effort)"
+                }
+                UiLocale::Zh => "发送给模型 API 的推理等级（默认不传 reasoning_effort）",
+            },
+        );
+        reasoning_select["disabled"] = json!(session.streaming);
+        actions.push(reasoning_select);
+    }
     if let Some(policy) = opts.approval_policy {
         let mut policy_select = select_control(
             "bar_policy",
@@ -3625,6 +3673,8 @@ mod tests {
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
+            reasoning_levels: &[],
+            reasoning_effort: None,
             connection_test: None,
             todo_items: &[],
             pricing_overrides: &EMPTY_PRICING,
@@ -3750,6 +3800,32 @@ mod tests {
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
         assert!(text.contains("清空"), "{text}");
         assert!(text.contains("已选 3/3 个模型"), "{text}");
+    }
+
+    #[test]
+    fn renders_composer_reasoning_select_for_active_model_levels() {
+        let s = sample_session();
+        let levels = vec![
+            ReasoningLevel::from_tier("low"),
+            ReasoningLevel {
+                tier: "high".into(),
+                api_value: "high-api".into(),
+            },
+        ];
+        let mut opts = base_opts("m", UiLocale::Zh);
+        opts.reasoning_levels = &levels;
+        opts.reasoning_effort = Some("high-api");
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"reasoning_effort\""), "{text}");
+        assert!(
+            text.contains("[\"推理：默认\",\"推理：low\",\"推理：high\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\"value\":2"), "{text}");
+
+        opts.reasoning_levels = &[];
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(!text.contains("reasoning_effort"), "{text}");
     }
 
     #[test]

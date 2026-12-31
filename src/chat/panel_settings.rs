@@ -275,6 +275,30 @@ pub fn default_provider_profiles(config: &PluginConfig) -> Vec<ProviderProfile> 
     }]
 }
 
+/// Returns the active profile's model matching the effective chat model (falling back to the
+/// profile's first model). Used by the composer reasoning-level selector and request wiring.
+pub fn active_model_profile(
+    config: &PluginConfig,
+    saved: Option<&SavedPanelSettings>,
+) -> Option<ModelProfile> {
+    let profiles = match saved.and_then(|saved| saved.provider_profiles.as_ref()) {
+        Some(profiles) if !profiles.is_empty() => profiles.clone(),
+        _ => default_provider_profiles(config),
+    };
+    let profile = saved
+        .and_then(|saved| saved.active_profile.as_deref())
+        .and_then(|id| profiles.iter().find(|profile| profile.id == id))
+        .or_else(|| profiles.first())?;
+    let chat = crate::chat::llm::ChatModelConfig::resolve(config);
+    let model_id = chat.model.trim();
+    profile
+        .models
+        .iter()
+        .find(|model| !model_id.is_empty() && model.id.trim() == model_id)
+        .cloned()
+        .or_else(|| profile.models.first().cloned())
+}
+
 /// Replaces a profile's model list with the picked provider models, backfilling metadata from
 /// `/models` while keeping older values when the provider omits fields and preserving custom
 /// display names or image flags the user already set.

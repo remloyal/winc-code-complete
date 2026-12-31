@@ -705,6 +705,7 @@ impl ChatClient {
         api_key: &str,
         messages: &[ChatMessage],
         tools: Option<&Value>,
+        reasoning_effort: Option<&str>,
         mut on_delta: F,
     ) -> Result<ChatTurnResult, FimError>
     where
@@ -727,10 +728,18 @@ impl ChatClient {
         for (idx, model) in candidates.iter().enumerate() {
             let mut emitted = false;
             let attempt = self
-                .attempt(cfg, model, api_key, messages, tools, &mut |delta| {
-                    emitted = true;
-                    on_delta(delta);
-                })
+                .attempt(
+                    cfg,
+                    model,
+                    api_key,
+                    messages,
+                    tools,
+                    reasoning_effort,
+                    &mut |delta| {
+                        emitted = true;
+                        on_delta(delta);
+                    },
+                )
                 .await;
             match attempt {
                 Ok((mut turn, usage)) => {
@@ -766,6 +775,7 @@ impl ChatClient {
         Err(last_err.unwrap_or_else(|| FimError::Network("chat request failed".to_owned())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attempt<F>(
         &self,
         cfg: &ChatModelConfig,
@@ -773,6 +783,7 @@ impl ChatClient {
         api_key: &str,
         messages: &[ChatMessage],
         tools: Option<&Value>,
+        reasoning_effort: Option<&str>,
         on_delta: &mut F,
     ) -> Result<(ChatTurnResult, Option<TokenUsage>), FimError>
     where
@@ -819,6 +830,11 @@ impl ChatClient {
             });
             if let Some(tools) = tools {
                 body["tools"] = tools.clone();
+            }
+            if cfg.provider == Provider::Custom {
+                if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+                    body["reasoning_effort"] = json!(effort);
+                }
             }
             builder = builder.header("Accept", "text/event-stream").json(&body);
         }

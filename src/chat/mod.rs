@@ -279,6 +279,8 @@ pub struct ChatRuntime {
     pub model_picker: Option<ModelPickerState>,
     /// Profile id of an in-flight "fetch available models" request.
     pub pending_models_profile: Option<String>,
+    /// Reasoning API value selected in the composer for the active model (None = default).
+    pub reasoning_effort: Option<String>,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
@@ -344,6 +346,7 @@ impl Default for ChatRuntime {
             settings_tab: 0,
             model_picker: None,
             pending_models_profile: None,
+            reasoning_effort: None,
             connection_test: None,
             connection_test_seq: 0,
             export_pending: false,
