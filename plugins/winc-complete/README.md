@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.1): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
+> Development preview (`remloyal.winc-complete`, v0.0.2): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend.
 
 ## Features
 
@@ -64,6 +64,17 @@ Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Age
 - Up to 12 model steps per turn; **Stop** cancels the whole turn including pending approvals.
 - This adds broad `process` permission so approved `run_command` calls can run; commands only execute after your approval.
 
+## External ACP Agent (v0.0.2)
+
+Set `agentBackend` to `acp` to run Agent mode through an external [Agent Client Protocol](https://agentclientprotocol.com) v1 agent instead of the built-in tool loop (Chat mode and FIM completion are unchanged). The chat header then shows `ACP · <agent>`.
+
+- Pick a preset with `acpAgent`: `claude` (`npx -y @agentclientprotocol/claude-agent-acp`), `codex` (`npx -y @agentclientprotocol/codex-acp`), `gemini` (`npx -y @google/gemini-cli --acp`), `cline` (`npx -y cline --acp`), `qwen` (`npx -y @qwen-code/qwen-code --acp`), or `custom` and put your own command line in `acpCommand` (e.g. `my-agent --acp`). Presets require `npx` on `PATH`; the agent handles its own model sign-in, so no plugin API key is used.
+- The agent process starts lazily on the first Agent prompt and its session is reused across turns. It is restarted/reset on New/Clear, conversation or mode switch, settings change, workspace change, agent exit, or Stop (`session/cancel`).
+- Streaming updates render in the transcript: `agent_message_chunk` / `agent_thought_chunk`, tool calls (`tool_call`, `tool_call_update`), plans, and available commands.
+- `session/request_permission` is shown with the same approval card; **Allow once** / **Always allow** / **Deny** select the matching `allow_once` / `allow_always` / `reject_*` option (falling back to `cancelled` when no matching option exists).
+- `fs/read_text_file` prefers the open editor buffer and respects privacy rules. `fs/write_text_file` is workspace-bounded, blocked for sensitive/ignored files, and staged through Winc (`winc/writeFile`) so changes appear in the pending-review card with Diff / Keep changes / Undo changes. Terminal and other client methods are not supported and are answered with `method not found`.
+- Plugin chat history is display-only in ACP mode (the agent keeps its own session context), and switching conversations resets the ACP session.
+
 ## Shortcuts & Status Bar
 
 | Action | Shortcut | Notes |
@@ -93,6 +104,9 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 | `chatModel` | `""` | Chat model override for the chat panel (`chat` role in `configFile` takes priority) |
 | `rulesFile` | `""` | Optional Markdown rules file injected into Chat/Agent system prompts; empty auto-detects `AGENTS.md` then `.winc-complete/rules.md` |
 | `approvalPolicy` | `ask` | Agent approvals: `ask` every time, `edits` auto-approve file edits, `auto` auto-approve everything including commands |
+| `agentBackend` | `builtin` | Agent backend: `builtin` tool-calling loop or `acp` external ACP agent |
+| `acpAgent` | `claude` | ACP preset when `agentBackend=acp`: `claude`, `codex`, `gemini`, `cline`, `qwen`, `custom` |
+| `acpCommand` | `""` | Custom ACP agent command line used when `acpAgent=custom` (overrides the preset) |
 
 ### Model config file example
 
@@ -121,6 +135,7 @@ The status bar item shows the model short name, or `No Key` / `No URL` / `No Mod
 - Sensitive files (`.env*`, keys/certificates, `id_rsa*`, config/script files named like `secret*`/`credential*`/`password*`, and `.git/`, `node_modules/`, `target/`, `.venv/`, `venv/`) never trigger completions, so their content is never sent to a model provider.
 - Add a `.winc-completeignore` file (gitignore syntax) to the workspace root to keep additional paths out of completions and cross-file context; it is reloaded automatically when saved.
 - When using a remote provider, the code prefix/suffix around the cursor, cross-file snippets, and LSP-resolved definitions are sent to that provider's API. Ollama stays on your machine.
+- With `agentBackend=acp`, the external agent is a separate local process. It receives your prompts, attached context and workspace file content it requests; its own model sign-in and network calls are outside the plugin's control. Plugin-side file reads/writes still enforce workspace bounds, sensitive-file rules and `.winc-completeignore`.
 
 ## Debugging
 

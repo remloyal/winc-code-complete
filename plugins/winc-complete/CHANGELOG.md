@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.2
+
+### External ACP agent backend
+- New `agentBackend` setting: `builtin` (default tool-calling loop) or `acp` (external Agent Client Protocol v1 agent over line-delimited JSON-RPC on stdio). Chat mode and FIM completion are unchanged.
+- `acpAgent` presets launched via `npx` (`claude`, `codex`, `gemini`, `cline`, `qwen`) and `acpCommand` for a custom command line. The panel header shows `ACP · <agent>`.
+- ACP session lifecycle: lazy start on the first Agent prompt, `initialize` (advertising `fs/readTextFile`/`fs/writeTextFile`, not terminal), `session/new` (workspace cwd), reused `session/prompt` across turns, `session/cancel` on Stop, reset on New/Clear/conversation or mode switch/settings or workspace change/agent exit.
+- Streaming `session/update` rendering: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`.
+- `session/request_permission` maps onto the existing approval card (Allow once / Always allow / Deny → matching `allow_once` / `allow_always` / `reject_*` option, `cancelled` when unavailable).
+- Client file methods: `fs/read_text_file` prefers open editor buffers and respects sensitive/ignored files; `fs/write_text_file` is workspace-bounded, privacy-checked, and staged through `winc/writeFile` with Diff / Keep changes / Undo changes review. Terminal and unknown methods return `method not found`.
+- Tests: ACP payload parser/command-line unit tests, hidden `--acp-mock` agent mode, and `tests/e2e_acp.rs` covering streaming, permission approval, fs read, staged write + Keep review, and that no chat API key is requested during an ACP turn.
+
 ## 0.0.1
 
 Initial preview of Winc Complete (`remloyal.winc-complete`): FIM autocomplete, Continue-style Chat panel, and built-in tool-calling Agent.

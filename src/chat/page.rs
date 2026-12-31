@@ -237,10 +237,23 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
 fn tool_call_card(call: &ToolCall) -> Value {
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
     let summary = if args.is_object() {
-        tools::summarize_args(&call.name, &args)
+        if tools::is_known_tool(&call.name) {
+            tools::summarize_args(&call.name, &args)
+        } else {
+            // ACP tool calls carry their title in `name`; the raw input is shown in the approval
+            // card or tool result instead of duplicating the title.
+            String::new()
+        }
     } else {
         clip_chars(&call.arguments, 80)
     };
+    let mut spans = vec![
+        json!({ "text": "tool ", "dim": true }),
+        json!({ "text": clip_chars(&call.name, 120), "bold": true }),
+    ];
+    if !summary.is_empty() {
+        spans.push(json!({ "text": format!("  {summary}"), "dim": true }));
+    }
     json!({
         "type": "box",
         "style": "rail",
@@ -248,11 +261,7 @@ fn tool_call_card(call: &ToolCall) -> Value {
         "children": [
             {
                 "type": "text",
-                "spans": [
-                    { "text": "tool ", "dim": true },
-                    { "text": call.name, "bold": true },
-                    { "text": format!("  {summary}"), "dim": true }
-                ]
+                "spans": spans
             }
         ]
     })

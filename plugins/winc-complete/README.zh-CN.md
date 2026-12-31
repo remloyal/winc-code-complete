@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.1）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
+> 开发预览（`remloyal.winc-complete`，v0.0.2）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端。
 
 ## 功能
 
@@ -64,6 +64,17 @@
 - 每轮最多 12 个模型步骤；**停止** 会取消整轮（含待审批与待执行工具调用）。
 - 为允许已批准的 `run_command` 通过 `winc/run` 执行，插件新增了广泛的 `process` 权限；命令只有在您批准后才会执行。
 
+## 外部 ACP Agent（v0.0.2）
+
+将 `agentBackend` 设为 `acp` 后，Agent 模式会通过外部 [Agent Client Protocol](https://agentclientprotocol.com) v1 Agent 运行，而不是内置工具循环（Chat 模式与 FIM 补全不变）。面板顶部会显示 `ACP · <agent>`。
+
+- 用 `acpAgent` 选择预设：`claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`codex`（`npx -y @agentclientprotocol/codex-acp`）、`gemini`（`npx -y @google/gemini-cli --acp`）、`cline`（`npx -y cline --acp`）、`qwen`（`npx -y @qwen-code/qwen-code --acp`）；或选 `custom` 并在 `acpCommand` 填写自定义命令行（如 `my-agent --acp`）。预设需要 `PATH` 中有 `npx`；Agent 自行完成模型登录，不使用插件密钥。
+- Agent 进程在首次 Agent 提问时启动，同一会话跨轮复用；在新建/清空、切换对话或模式、设置变更、工作区切换、Agent 退出或点击停止（发送 `session/cancel`）时重置。
+- 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、工具调用（`tool_call`、`tool_call_update`）、计划与可用命令。
+- `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
+- `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。终端及其他客户端方法不支持，返回 `method not found`。
+- ACP 模式下插件自己的聊天历史仅用于展示（会话上下文由 Agent 维护），切换对话会重置 ACP 会话。
+
 ## 快捷键与状态栏
 
 | 操作 | 快捷键 | 说明 |
@@ -93,6 +104,9 @@
 | `chatModel` | `""` | 对话面板使用的模型（覆盖默认模型；`configFile` 中 `chat` 角色优先级更高） |
 | `rulesFile` | `""` | 可选的 Markdown 规则文件，注入 Chat / Agent 系统提示词；留空自动读取 `AGENTS.md`，其次 `.winc-complete/rules.md` |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
+| `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
+| `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`cline`、`qwen`、`custom` |
+| `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 
 ### 模型配置文件示例
 
@@ -121,6 +135,7 @@
 - 敏感文件（`.env*`、密钥/证书、`id_rsa*`、`secret*`/`credential*`/`password*` 等配置或脚本，以及 `.git/`、`node_modules/`、`target/`、`.venv/`、`venv/`）不会触发补全，内容不会发往模型服务。
 - 可在工作区根目录放置 `.winc-completeignore`（gitignore 语法），让额外路径不参与补全与跨文件上下文；保存后自动重载。
 - 使用远程提供方时，光标前后的代码前缀/后缀、跨文件片段以及 LSP 解析出的定义会发送至对应 API；Ollama 完全在本机运行。
+- `agentBackend=acp` 时，外部 Agent 是独立的本机进程，会收到您的提问、附加上下文及其请求的工作区文件内容；它的模型登录与网络请求不受插件控制。插件侧的读写仍遵守工作区边界、敏感文件规则与 `.winc-completeignore`。
 
 ## 调试
 

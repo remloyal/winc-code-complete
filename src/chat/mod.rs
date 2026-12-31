@@ -9,6 +9,7 @@ pub mod session;
 pub mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -23,6 +24,21 @@ pub struct PendingApproval {
     pub call: ToolCall,
     pub args: Value,
     pub summary: String,
+}
+
+/// A running external ACP agent process bound to the current conversation.
+pub struct AcpRuntime {
+    pub conn: Arc<crate::acp::Connection>,
+    pub session_id: Option<String>,
+}
+
+/// A pending `session/request_permission` request from the ACP agent.
+pub struct AcpPermission {
+    pub request_id: Value,
+    pub conn: Arc<crate::acp::Connection>,
+    pub summary: String,
+    pub detail: String,
+    pub options: Vec<crate::acp::PermissionOption>,
 }
 
 /// A workspace file modified by the agent in the current session (awaiting keep/reject).
@@ -75,6 +91,10 @@ pub struct ChatRuntime {
     pub edited_paths: Vec<EditedFile>,
     pub turn_context: Vec<ContextItem>,
     pub turn_expanded: String,
+
+    // ACP backend state
+    pub acp: Option<AcpRuntime>,
+    pub acp_permission: Option<AcpPermission>,
 }
 
 impl Default for ChatRuntime {
@@ -101,6 +121,8 @@ impl Default for ChatRuntime {
             edited_paths: Vec::new(),
             turn_context: Vec::new(),
             turn_expanded: String::new(),
+            acp: None,
+            acp_permission: None,
         }
     }
 }

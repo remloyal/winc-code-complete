@@ -3,6 +3,7 @@
 //! Dispatches `winc/*` notifications and response messages, tracks open documents, the
 //! caret, settings/secrets, schedules debounced FIM requests, and drives ghost text.
 
+mod acp_panel;
 pub mod chat_panel;
 pub mod documents;
 pub mod editor;
@@ -150,6 +151,15 @@ enum PendingRpcRequest {
         kind: AgentLspKind,
     },
     AgentDiff,
+    /// `fs/write_text_file` request from an ACP agent; reply after `winc/writeFile`.
+    AcpWrite {
+        request_id: Value,
+        conn: std::sync::Arc<crate::acp::Connection>,
+        abs_path: String,
+        display_path: String,
+        before: Option<String>,
+        after: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +388,7 @@ impl Engine {
                 let mapped = result.map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
                 self.chat_worker_event(seq, None, Some(mapped));
             }
+            WorkerEvent::Acp { event } => self.chat_acp_event(event),
             WorkerEvent::Partial {
                 seq,
                 document,
@@ -540,6 +551,7 @@ impl Engine {
             "winc/exit" => {
                 self.exit = true;
                 self.cancel_in_flight();
+                self.chat_reset_acp();
             }
             _ => {}
         }
@@ -665,6 +677,7 @@ impl Engine {
         self.last_error = None;
         self.request_api_key(false, None);
         self.update_status();
+        self.chat_reset_acp();
         self.chat_on_settings_changed();
     }
 
@@ -702,6 +715,7 @@ impl Engine {
     }
 
     fn on_workspace_changed(&mut self, params: &Value) {
+        self.chat_reset_acp();
         self.workspace_root = extract_workspace_root(params);
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());
@@ -1065,6 +1079,7 @@ impl Engine {
                 | PendingRpcRequest::AgentSymbols { .. }
                 | PendingRpcRequest::AgentLsp { .. }
                 | PendingRpcRequest::AgentDiff
+                | PendingRpcRequest::AcpWrite { .. }
         ) {
             self.chat_handle_response(entry.request, msg);
             return;
@@ -1132,7 +1147,8 @@ impl Engine {
             | PendingRpcRequest::AgentReview { .. }
             | PendingRpcRequest::AgentSymbols { .. }
             | PendingRpcRequest::AgentLsp { .. }
-            | PendingRpcRequest::AgentDiff => unreachable!("handled above"),
+            | PendingRpcRequest::AgentDiff
+            | PendingRpcRequest::AcpWrite { .. } => unreachable!("handled above"),
         }
     }
 

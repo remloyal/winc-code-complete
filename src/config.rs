@@ -154,6 +154,35 @@ impl ApprovalPolicy {
     }
 }
 
+/// Backend used by Agent mode: built-in tool-calling loop or an external ACP agent process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentBackend {
+    #[default]
+    Builtin,
+    Acp,
+}
+
+impl AgentBackend {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "acp" => Self::Acp,
+            _ => Self::Builtin,
+        }
+    }
+}
+
+/// Built-in ACP agent presets.
+pub fn acp_preset_command(preset: &str) -> Option<&'static str> {
+    match preset {
+        "claude" => Some("npx -y @agentclientprotocol/claude-agent-acp"),
+        "codex" => Some("npx -y @agentclientprotocol/codex-acp"),
+        "gemini" => Some("npx -y @google/gemini-cli --acp"),
+        "cline" => Some("npx -y cline --acp"),
+        "qwen" => Some("npx -y @qwen-code/qwen-code --acp"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum ConfigIssue {
@@ -181,6 +210,12 @@ pub struct PluginConfig {
     pub rules_file: String,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
+    /// Agent mode backend: built-in tool loop or external ACP agent.
+    pub agent_backend: AgentBackend,
+    /// ACP agent preset (`custom`, `claude`, `codex`, `gemini`, `cline`, `qwen`).
+    pub acp_agent: String,
+    /// Custom ACP agent command line when `acp_agent` is `custom`.
+    pub acp_command: String,
 }
 
 impl Default for PluginConfig {
@@ -198,6 +233,9 @@ impl Default for PluginConfig {
             chat_model: String::new(),
             rules_file: String::new(),
             approval_policy: ApprovalPolicy::Ask,
+            agent_backend: AgentBackend::Builtin,
+            acp_agent: "claude".to_owned(),
+            acp_command: String::new(),
         }
     }
 }
@@ -253,6 +291,18 @@ impl PluginConfig {
         if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
             cfg.approval_policy = ApprovalPolicy::parse(v);
         }
+        if let Some(v) = obj.get("agentBackend").and_then(Value::as_str) {
+            cfg.agent_backend = AgentBackend::parse(v);
+        }
+        if let Some(v) = obj.get("acpAgent").and_then(Value::as_str) {
+            let preset = v.trim().to_ascii_lowercase();
+            if !preset.is_empty() {
+                cfg.acp_agent = preset;
+            }
+        }
+        if let Some(v) = obj.get("acpCommand").and_then(Value::as_str) {
+            cfg.acp_command = v.trim().to_owned();
+        }
 
         cfg
     }
@@ -295,6 +345,36 @@ impl PluginConfig {
             Some(&self.model_override)
         } else {
             self.provider.default_model()
+        }
+    }
+
+    /// Command line used to start the external ACP agent, or `None` when not configured.
+    pub fn acp_command_line(&self) -> Option<String> {
+        if self.acp_agent == "custom" {
+            let command = self.acp_command.trim();
+            (!command.is_empty()).then(|| command.to_owned())
+        } else {
+            acp_preset_command(&self.acp_agent).map(str::to_owned)
+        }
+    }
+
+    /// Short label shown in the chat header for the ACP backend.
+    pub fn acp_label(&self) -> String {
+        if self.acp_agent == "custom" {
+            self.acp_command
+                .split_whitespace()
+                .next()
+                .map(|program| {
+                    std::path::Path::new(program)
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(program)
+                        .to_owned()
+                })
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| "custom".to_owned())
+        } else {
+            self.acp_agent.clone()
         }
     }
 
@@ -535,5 +615,36 @@ mod tests {
             .expect("chat role");
         assert_eq!(role.base_url.as_deref(), Some("http://localhost:9000/v1/"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_acp_agent_settings() {
+        let cfg = PluginConfig::from_settings(&json!({
+            "agentBackend": "acp",
+            "acpAgent": "custom",
+            "acpCommand": "npx -y @agentclientprotocol/claude-agent-acp"
+        }));
+        assert_eq!(cfg.agent_backend, AgentBackend::Acp);
+        assert_eq!(cfg.acp_agent, "custom");
+        assert_eq!(
+            cfg.acp_command_line().as_deref(),
+            Some("npx -y @agentclientprotocol/claude-agent-acp")
+        );
+        assert_eq!(cfg.acp_label(), "npx");
+
+        let codex = PluginConfig::from_settings(&json!({ "acpAgent": "codex" }));
+        assert_eq!(
+            codex.acp_command_line().as_deref(),
+            Some("npx -y @agentclientprotocol/codex-acp")
+        );
+        assert_eq!(codex.acp_label(), "codex");
+        assert_eq!(
+            PluginConfig::default().acp_command_line().as_deref(),
+            Some("npx -y @agentclientprotocol/claude-agent-acp")
+        );
+        assert_eq!(
+            PluginConfig::from_settings(&json!({ "acpAgent": "custom" })).acp_command_line(),
+            None
+        );
     }
 }

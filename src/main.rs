@@ -1,3 +1,4 @@
+mod acp;
 mod autocomplete;
 mod chat;
 mod config;
@@ -18,6 +19,11 @@ use rpc::{read_message, write_message, RpcSender};
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|arg| arg == "--acp-mock") {
+        acp::run_mock_agent();
+        return;
+    }
+
     let fim = match FimClient::new() {
         Ok(client) => client,
         Err(error) => {

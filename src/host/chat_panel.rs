@@ -394,6 +394,20 @@ impl Engine {
                 }
                 self.render_chat_full();
             }
+            PendingRpcRequest::AcpWrite {
+                request_id,
+                conn,
+                abs_path,
+                display_path,
+                before,
+                after,
+            } => self.acp_write_response(
+                &request_id,
+                &conn,
+                (&abs_path, &display_path),
+                (before, after),
+                msg,
+            ),
             _ => {}
         }
     }
@@ -417,6 +431,7 @@ impl Engine {
                 if busy {
                     return;
                 }
+                self.chat_reset_acp();
                 self.chat.session.new_conversation();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
@@ -428,6 +443,7 @@ impl Engine {
                 if busy {
                     return;
                 }
+                self.chat_reset_acp();
                 self.chat.session.clear_current();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
@@ -445,6 +461,7 @@ impl Engine {
                 if busy {
                     return;
                 }
+                self.chat_reset_acp();
                 self.chat.agent_mode = !self.chat.agent_mode;
                 self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;
@@ -465,13 +482,17 @@ impl Engine {
             "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
             "tool_allow" => {
-                if let Some(pending) = self.chat.pending_approval.take() {
+                if self.chat.acp_permission.is_some() {
+                    self.answer_acp_permission(crate::acp::PermissionDecision::AllowOnce);
+                } else if let Some(pending) = self.chat.pending_approval.take() {
                     self.render_chat_full();
                     self.execute_tool_call(pending.call, pending.args);
                 }
             }
             "tool_allow_all" => {
-                if let Some(pending) = self.chat.pending_approval.take() {
+                if self.chat.acp_permission.is_some() {
+                    self.answer_acp_permission(crate::acp::PermissionDecision::AllowAlways);
+                } else if let Some(pending) = self.chat.pending_approval.take() {
                     self.chat
                         .agent_always_allow
                         .insert(pending.call.name.clone());
@@ -491,7 +512,9 @@ impl Engine {
                 }
             }
             "tool_deny" => {
-                if let Some(pending) = self.chat.pending_approval.take() {
+                if self.chat.acp_permission.is_some() {
+                    self.answer_acp_permission(crate::acp::PermissionDecision::Deny);
+                } else if let Some(pending) = self.chat.pending_approval.take() {
                     self.append_agent_tool_result(
                         &pending.call.id,
                         "Denied by user. Do not retry this action.",
@@ -534,6 +557,7 @@ impl Engine {
                         return;
                     }
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        self.chat_reset_acp();
                         self.chat.session.switch_conversation(conv_id);
                         self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
@@ -578,13 +602,23 @@ impl Engine {
         false
     }
 
-    fn render_chat_full(&mut self) {
+    pub(super) fn render_chat_full(&mut self) {
         let cfg = ChatModelConfig::resolve(&self.config);
-        let label = format!("{}/{}", cfg.provider.as_str(), cfg.model);
-        let approval_args = self.chat.pending_approval.as_ref().map(|p| {
-            let detail = tools::approval_details(&p.call.name, &p.args);
-            (p.summary.clone(), detail)
-        });
+        let label = if self.chat.agent_mode
+            && self.config.agent_backend == crate::config::AgentBackend::Acp
+        {
+            format!("ACP · {}", self.config.acp_label())
+        } else {
+            format!("{}/{}", cfg.provider.as_str(), cfg.model)
+        };
+        let approval_args = if let Some(pending) = &self.chat.acp_permission {
+            Some((pending.summary.clone(), pending.detail.clone()))
+        } else {
+            self.chat.pending_approval.as_ref().map(|p| {
+                let detail = tools::approval_details(&p.call.name, &p.args);
+                (p.summary.clone(), detail)
+            })
+        };
         let pending = approval_args
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));
@@ -699,14 +733,43 @@ impl Engine {
         let Some((expanded, context)) = self.chat.session.prepare_user_turn(&input) else {
             return;
         };
+        let acp_blocks = if self.chat.agent_mode
+            && self.config.agent_backend == crate::config::AgentBackend::Acp
+        {
+            let mut blocks: Vec<Value> = context
+                .iter()
+                .map(|item| {
+                    json!({
+                        "type": "text",
+                        "text": format!("<code label=\"{}\">\n{}\n</code>", item.label, item.code)
+                    })
+                })
+                .collect();
+            blocks.push(json!({ "type": "text", "text": expanded.clone() }));
+            Some(blocks)
+        } else {
+            None
+        };
         self.chat.pending_apply_target = turn_target;
         self.chat.turn_expanded = expanded;
         self.chat.turn_context = context;
-        let cfg = ChatModelConfig::resolve(&self.config);
         self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
+        if let Some(blocks) = acp_blocks {
+            self.chat.agent_turn_active = false;
+            self.chat.agent_steps = 0;
+            self.chat.pending_tool_calls.clear();
+            self.chat.pending_approval = None;
+            self.chat.acp_permission = None;
+            self.set_chat_input("");
+            self.render_chat_full();
+            log_debug!("acp turn seq={}", seq);
+            self.start_acp_prompt(seq, blocks);
+            return;
+        }
+        let cfg = ChatModelConfig::resolve(&self.config);
         if self.chat.agent_mode {
             self.chat.agent_turn_active = true;
             self.chat.agent_steps = 0;
@@ -970,12 +1033,13 @@ impl Engine {
         self.chat.task = Some(handle);
     }
 
-    fn finish_chat_error(&mut self, err: String) {
+    pub(super) fn finish_chat_error(&mut self, err: String) {
         self.chat.session.finish_stream(Err(err));
         self.chat.agent_turn_active = false;
         self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
         self.chat.pending_approval = None;
+        self.chat.acp_permission = None;
         self.chat.pending_apply_target = None;
         self.render_chat_full();
     }
@@ -983,6 +1047,12 @@ impl Engine {
     fn stop_chat_stream(&mut self) {
         if let Some(task) = self.chat.task.take() {
             task.abort();
+        }
+        if self.chat.agent_mode
+            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.chat.session.streaming
+        {
+            self.stop_acp_turn();
         }
         let was_active = self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()

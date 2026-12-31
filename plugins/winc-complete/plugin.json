@@ -6,7 +6,7 @@
   "id": "remloyal.winc-complete",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "winc": ">=0.4.0",
   "platforms": ["macos", "linux", "windows"],
   "categories": ["ai"],
@@ -202,6 +202,52 @@
           "%setting.approvalPolicy.option.edits%",
           "%setting.approvalPolicy.option.auto%"
         ]
+      },
+      {
+        "key": "agentBackend",
+        "title": "%setting.agentBackend.title%",
+        "description": "%setting.agentBackend.description%",
+        "type": "choice",
+        "default": "builtin",
+        "options": ["builtin", "acp"],
+        "optionLabels": [
+          "%setting.agentBackend.option.builtin%",
+          "%setting.agentBackend.option.acp%"
+        ]
+      },
+      {
+        "key": "acpAgent",
+        "title": "%setting.acpAgent.title%",
+        "description": "%setting.acpAgent.description%",
+        "type": "choice",
+        "default": "claude",
+        "options": ["claude", "codex", "gemini", "cline", "qwen", "custom"],
+        "optionLabels": [
+          "%setting.acpAgent.option.claude%",
+          "%setting.acpAgent.option.codex%",
+          "%setting.acpAgent.option.gemini%",
+          "%setting.acpAgent.option.cline%",
+          "%setting.acpAgent.option.qwen%",
+          "%setting.acpAgent.option.custom%"
+        ],
+        "when": {
+          "settings": {
+            "agentBackend": ["acp"]
+          }
+        }
+      },
+      {
+        "key": "acpCommand",
+        "title": "%setting.acpCommand.title%",
+        "description": "%setting.acpCommand.description%",
+        "type": "string",
+        "default": "",
+        "placeholder": "npx -y @agentclientprotocol/claude-agent-acp",
+        "when": {
+          "settings": {
+            "agentBackend": ["acp"]
+          }
+        }
       }
     ],
     "keybindings": [
