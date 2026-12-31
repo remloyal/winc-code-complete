@@ -45,6 +45,8 @@ pub struct AcpSessionBackup {
     pub commands: Vec<(String, String)>,
     pub usage: Option<crate::acp::AcpUsage>,
     pub thought: String,
+    pub messages: Vec<crate::chat::session::ChatMessage>,
+    pub summary: Option<String>,
 }
 
 /// A running external ACP agent process bound to the current conversation.

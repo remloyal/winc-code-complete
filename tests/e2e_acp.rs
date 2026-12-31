@@ -1082,6 +1082,10 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         !loaded.to_string().contains("ACP usage:"),
         "usage should reset after session/load: {loaded}"
     );
+    assert!(
+        loaded.to_string().contains("Replayed session."),
+        "session/load replay updates should be kept: {loaded}"
+    );
     let log = wait_log(&mock_log, &["session/load:"]).await;
     let load_line = log
         .lines()

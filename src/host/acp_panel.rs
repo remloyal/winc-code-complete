@@ -650,6 +650,10 @@ impl Engine {
             };
         }
         let mcp_servers = self.acp_workspace_mcp_servers();
+        let previous_messages = self.chat.session.current().messages.clone();
+        let previous_summary = self.chat.session.current().summary.clone();
+        self.acp_clear_turn_state();
+        self.chat.session.clear_current();
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
                 session_id: rt.session_id.clone(),
@@ -658,6 +662,8 @@ impl Engine {
                 commands: rt.commands.clone(),
                 usage: rt.usage.clone(),
                 thought: rt.thought.clone(),
+                messages: previous_messages,
+                summary: previous_summary,
             });
             rt.session_id = Some(session_id.clone());
             rt.modes = None;
@@ -1141,8 +1147,11 @@ impl Engine {
                     .unwrap_or(session_id);
                 let modes = crate::acp::session_modes(&value["modes"]);
                 let configs = crate::acp::config_options(&value["configOptions"]);
+                // Flush any replayed assistant message received while session/load was in flight.
+                if self.chat.session.streaming && !self.chat.session.stream_buf.trim().is_empty() {
+                    self.chat.session.finish_stream(Ok(String::new()));
+                }
                 self.acp_clear_turn_state();
-                self.chat.session.clear_current();
                 if let Some(rt) = self.chat.acp.as_mut() {
                     rt.session_id = Some(resolved);
                     if let Some(modes) = modes {
@@ -1162,6 +1171,9 @@ impl Engine {
                 }
             }
             Err(err) => {
+                let mut restored_messages = None;
+                let mut restored_summary = None;
+                self.acp_clear_turn_state();
                 if let Some(rt) = self.chat.acp.as_mut() {
                     if let Some(backup) = rt.reopen_backup.take() {
                         rt.session_id = backup.session_id;
@@ -1170,7 +1182,14 @@ impl Engine {
                         rt.commands = backup.commands;
                         rt.usage = backup.usage;
                         rt.thought = backup.thought;
+                        restored_messages = Some(backup.messages);
+                        restored_summary = Some(backup.summary);
                     }
+                }
+                if let Some(messages) = restored_messages {
+                    let conv = self.chat.session.current_mut();
+                    conv.messages = messages;
+                    conv.summary = restored_summary.flatten();
                 }
                 self.acp_control_failed(if load { "load" } else { "resume" }, &err);
             }
@@ -1263,8 +1282,16 @@ impl Engine {
         };
         match update(update_value) {
             Update::Message(text) => {
-                if !self.chat.session.streaming || text.is_empty() {
+                let replaying = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .is_some_and(|rt| rt.reopen_backup.is_some());
+                if (!self.chat.session.streaming && !replaying) || text.is_empty() {
                     return;
+                }
+                if !self.chat.session.streaming {
+                    self.chat.session.begin_stream();
                 }
                 self.chat.session.append_delta(&text);
                 if self.chat.open {

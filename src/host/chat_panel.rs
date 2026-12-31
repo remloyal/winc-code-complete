@@ -1286,7 +1286,6 @@ impl Engine {
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
                 self.chat.agent_mode = true;
-                self.chat.session.new_conversation();
                 let cwd = if cwd.trim().is_empty() {
                     self.workspace_root
                         .as_ref()
