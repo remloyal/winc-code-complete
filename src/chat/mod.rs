@@ -36,7 +36,13 @@ pub struct EditedFile {
 #[derive(Debug)]
 pub enum ChatEditorPurpose {
     Attach,
-    Apply { code: String },
+    Apply {
+        code: String,
+    },
+    /// Selection context-menu quick action: attach the selection and immediately send `prompt`.
+    QuickAction {
+        prompt: String,
+    },
 }
 
 pub struct ChatRuntime {

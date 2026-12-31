@@ -45,5 +45,7 @@
   "setting.approvalPolicy.option.auto": "自动允许全部（含运行命令）",
   "page.chat.title": "Winc Complete 对话",
   "button.chat.title": "Winc Complete 对话",
-  "menu.addSelection.title": "添加到 Winc Complete 对话"
+  "menu.addSelection.title": "添加到 Winc Complete 对话",
+  "menu.explain.title": "Winc Complete：解释所选代码",
+  "menu.fix.title": "Winc Complete：修复所选代码"
 }

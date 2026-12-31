@@ -21,14 +21,14 @@ struct HostClient {
 }
 
 impl HostClient {
-    async fn spawn() -> Self {
+    async fn spawn(tag: &str) -> Self {
         let stderr_cfg = if std::env::var_os("CHAT_E2E_TRACE").is_some() {
             Stdio::inherit()
         } else {
             Stdio::null()
         };
         let history_path = std::env::temp_dir().join(format!(
-            "winc_complete_e2e_chat_{}.json",
+            "winc_complete_e2e_chat_{tag}_{}.json",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&history_path);
@@ -233,7 +233,7 @@ async fn e2e_chat_render_stream_and_apply() {
         }
     });
 
-    let mut host = HostClient::spawn().await;
+    let mut host = HostClient::spawn("chat").await;
 
     host.send(json!({
         "jsonrpc": "2.0",
@@ -406,6 +406,144 @@ async fn e2e_chat_render_stream_and_apply() {
         apply_req["params"]["edits"][0]["start"],
         json!({ "line": 2, "column": 5 })
     );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_chat_quick_actions_explain_and_fix_selection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let text = if index == 0 { "Explained." } else { "Fixed." };
+            let chunk = json!({ "choices": [{ "delta": { "content": text } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("quick").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "dev.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": "C:\\tmp\\proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "test.py",
+            "path": "C:\\tmp\\proj\\test.py",
+            "language": "python",
+            "readOnly": false,
+            "modified": false,
+            "text": "def foo(x):\n    return x\n"
+        }
+    }))
+    .await;
+
+    // The page is not open yet: the selection context-menu action must open it, attach the
+    // selection, and send the expanded slash command immediately.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/action",
+        "params": { "action": "explain" }
+    }))
+    .await;
+    let render = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Explained.")
+        })
+        .await;
+    assert!(
+        render.to_string().contains("retry"),
+        "reply should be regenerable: {render}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/action",
+        "params": { "action": "fix" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Fixed.")
+    })
+    .await;
+
+    assert!(host.requests.iter().any(|r| {
+        r.get("method").and_then(Value::as_str) == Some("winc/showPage")
+            && r["params"]["page"] == "chat"
+    }));
+    assert_eq!(
+        host.requests
+            .iter()
+            .filter(|r| r.get("method").and_then(Value::as_str) == Some("winc/getEditor"))
+            .count(),
+        2
+    );
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected explain + fix requests");
+        let first = serde_json::to_string(&bodies[0]["messages"]).unwrap();
+        assert!(first.contains("Explain this code clearly"), "{first}");
+        assert!(first.contains("test.py:2"), "{first}");
+        assert!(first.contains("return x"), "{first}");
+        let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(second.contains("Find and fix bugs"), "{second}");
+        assert!(second.contains("return x"), "{second}");
+    }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

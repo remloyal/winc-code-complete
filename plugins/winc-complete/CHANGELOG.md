@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+### Quick actions & config compatibility
+- **Selection quick actions**: two new editor context-menu items — **Winc Complete: Explain Selection** and **Winc Complete: Fix Selection** (`main:dev.winc-complete.explain` / `.fix`). They open the chat panel, attach the current selection (or whole file), and immediately send the expanded `/explain` or `/fix` command in the current Chat/Agent mode.
+- **Continue config compatibility**: `models` role entries now also accept Continue's `apiBase` (and `api_base`) field name as an alias for `baseUrl`.
+- Tests: e2e quick-action flow (explain + fix from selection without the page open), `apiBase` role parsing.
+
 ## 0.5.0
 
 ### Project rules, approval policy, regenerate

@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`dev.winc-complete`, v0.5.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
+> Development preview (`dev.winc-complete`, v0.6.0): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent (P0–P3).
 
 ## Features
 
@@ -26,6 +26,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 ## Chat Panel (P2)
 
 - Open with **`Ctrl+Alt+C`**, the **`Winc Complete Chat` button on the tab bar**, or right-click selected code → **Add Selection to Winc Complete Chat**.
+- Selection quick actions: right-click selected code → **Winc Complete: Explain Selection** or **Winc Complete: Fix Selection** opens the panel, attaches the selection, and immediately sends `/explain` or `/fix`.
 - Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
 - Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model).
 - **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`.
@@ -33,7 +34,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - After a plain assistant reply, **Regenerate** removes that reply and asks the model again with the same history (and the attached context of that turn when still available).
 - **Project rules**: set `rulesFile` to a Markdown file, or leave it empty to auto-load `AGENTS.md` (then `.winc-complete/rules.md`) from the workspace root. Rules are appended to the Chat and Agent system prompts on every turn (max 6000 chars).
 - **New** starts a new conversation, **History** lists saved conversations (up to 20 persisted locally), **Clear** empties the current one.
-- Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
+- Chat model selection precedence: `chat` role in `configFile` (`roles: ["chat"]`, keys `provider`, `model`, `baseUrl`/`apiBase`, `apiKey`) → `chatModel` setting → provider default. DeepSeek defaults to `deepseek-flash` with automatic fallback to `deepseek-chat` on model errors.
 
 ## Agent Mode (P3)
 

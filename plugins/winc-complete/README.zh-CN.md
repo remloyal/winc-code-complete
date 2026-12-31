@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`dev.winc-complete`，v0.5.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
+> 开发预览（`dev.winc-complete`，v0.6.0）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent（P0–P3）。
 
 ## 功能
 
@@ -26,6 +26,7 @@
 ## 对话面板（P2）
 
 - 通过 **`Ctrl+Alt+C`**、标签栏的 **`Winc Complete 对话`** 按钮，或右键选中代码 → **添加到 Winc Complete 对话** 打开。
+- 选区快捷操作：右键选中代码 → **Winc Complete：解释所选代码** 或 **Winc Complete：修复所选代码**，会打开面板、附加选区并立即发送 `/explain` 或 `/fix`。
 - `Enter` 发送（`Shift+Enter` 换行），点击 **停止** 中止正在生成的回复（保留已生成部分）。
 - 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。
 - **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。
@@ -33,7 +34,7 @@
 - 普通助手回复之后会出现 **重新生成** 按钮：移除这条回复，并用相同历史（附加的上下文若仍在则一并复用）重新请求模型；Chat 与 Agent 模式均可用。
 - **项目规则**：可设置 `rulesFile` 指向 Markdown 规则文件；留空时自动加载工作区根目录的 `AGENTS.md`（其次 `.winc-complete/rules.md`）。规则会附加到每轮 Chat / Agent 的系统提示词后（上限 6000 字符）。
 - **新对话** 新建会话，**历史** 查看本地保存的会话（最多 20 条），**清空** 清空当前会话。
-- 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
+- 对话模型优先级：`configFile` 中的 `chat` 角色（`roles: ["chat"]`，支持 `provider`/`model`/`baseUrl`（或 Continue 的 `apiBase`）/`apiKey`）> `chatModel` 设置 > 提供方默认模型。DeepSeek 默认 `deepseek-flash`，遇到模型错误会自动回退 `deepseek-chat`。
 
 ## Agent 模式（P3）
 

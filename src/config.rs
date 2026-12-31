@@ -356,7 +356,7 @@ pub fn load_role(path: &str, role_name: &str) -> Result<Option<RoleModel>, Strin
         return Ok(Some(RoleModel {
             provider: field(&["provider"]),
             model: field(&["model"]),
-            base_url: field(&["baseUrl", "base_url"]),
+            base_url: field(&["baseUrl", "base_url", "apiBase", "api_base"]),
             template: field(&["template"]),
             api_key: field(&["apiKey", "api_key"]),
         }));
@@ -516,6 +516,24 @@ mod tests {
         let key = apply_autocomplete_role(&mut cfg);
         assert_eq!(cfg.provider, Provider::DeepSeek);
         assert_eq!(key.as_deref(), Some("deepseekApiKey"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn accepts_continue_style_api_base_alias() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_role_apibase_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"models":[{"roles":["chat"],"provider":"custom","apiBase":"http://localhost:9000/v1/"}]}"#,
+        )
+        .unwrap();
+        let role = load_role(&path.to_string_lossy(), "chat")
+            .unwrap()
+            .expect("chat role");
+        assert_eq!(role.base_url.as_deref(), Some("http://localhost:9000/v1/"));
         let _ = std::fs::remove_file(&path);
     }
 }

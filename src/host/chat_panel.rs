@@ -191,6 +191,18 @@ impl Engine {
                         self.show_chat_page(true);
                         true
                     }
+                    "explain" | "fix" => {
+                        let prompt = if action == "explain" {
+                            "/explain"
+                        } else {
+                            "/fix"
+                        };
+                        self.show_chat_page(true);
+                        self.request_chat_editor(ChatEditorPurpose::QuickAction {
+                            prompt: prompt.to_owned(),
+                        });
+                        true
+                    }
                     "chat" => {
                         self.show_chat_page(true);
                         true
@@ -1081,6 +1093,22 @@ impl Engine {
                 let (start, end) = primary_selection_positions(result);
                 self.send_apply_edit(document, revision, start, end, code);
             }
+            ChatEditorPurpose::QuickAction { prompt } => match extract_editor_context(result) {
+                Some(item) => {
+                    self.chat.session.attach_context(item);
+                    self.chat.session.last_error = None;
+                    self.chat.history_mode = false;
+                    self.chat.session.draft = prompt;
+                    self.start_chat_turn();
+                }
+                None => {
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => "Could not read the current document text.".to_owned(),
+                        UiLocale::Zh => "无法读取当前文档内容。".to_owned(),
+                    });
+                    self.render_chat_full();
+                }
+            },
         }
     }
 
