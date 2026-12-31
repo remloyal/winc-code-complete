@@ -135,6 +135,15 @@ enum PendingRpcRequest {
     ChatRename {
         id: u64,
     },
+    /// Export: `winc/writeFile` reply, followed by `winc/keepChanges`.
+    ChatExportWrite {
+        abs_path: String,
+        display_path: String,
+    },
+    /// Export: `winc/keepChanges` reply.
+    ChatExportKeep {
+        display_path: String,
+    },
     AgentWrite {
         call_id: String,
         abs_path: String,
@@ -1139,6 +1148,8 @@ impl Engine {
                 | PendingRpcRequest::ChatApplyEdit
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
+                | PendingRpcRequest::ChatExportWrite { .. }
+                | PendingRpcRequest::ChatExportKeep { .. }
                 | PendingRpcRequest::AgentWrite { .. }
                 | PendingRpcRequest::AgentRun { .. }
                 | PendingRpcRequest::AgentReview { .. }
@@ -1209,6 +1220,8 @@ impl Engine {
             | PendingRpcRequest::ChatApplyEdit
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
+            | PendingRpcRequest::ChatExportWrite { .. }
+            | PendingRpcRequest::ChatExportKeep { .. }
             | PendingRpcRequest::AgentWrite { .. }
             | PendingRpcRequest::AgentRun { .. }
             | PendingRpcRequest::AgentReview { .. }

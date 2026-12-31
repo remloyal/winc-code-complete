@@ -4,7 +4,7 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 
 [中文说明](./README.zh-CN.md)
 
-> Development preview (`remloyal.winc-complete`, v0.0.7): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, agent web fetch + task list, and chat-completions fallback for custom FIM gateways.
+> Development preview (`remloyal.winc-complete`, v0.0.8): FIM autocomplete + Continue-style Chat panel + built-in tool-calling Agent + optional external ACP agent backend, with auto context, custom slash commands, glob-scoped rules, history search, a redesigned panel with in-page settings, connection testing, agent web fetch + task list, chat-completions fallback for custom FIM gateways, and chat compaction + history export.
 
 ## Features
 
@@ -29,7 +29,9 @@ Model-driven Fill-in-the-Middle (FIM) inline code completion for [Winc](https://
 - Open with **`Ctrl+Alt+C`**, the **`Winc Complete Chat` button on the tab bar**, or right-click selected code → **Add Selection to Winc Complete Chat**.
 - Selection quick actions: right-click selected code → **Winc Complete: Explain Selection** or **Winc Complete: Fix Selection** opens the panel, attaches the selection, and immediately sends `/explain` or `/fix`. On Winc builds without the `winc/showPage` request (0.4.0, protocol revision 47) the selection is still attached and the reply generated; a notice asks you to open the panel with the tab-bar chat button.
 - Press `Enter` to send (`Shift+Enter` for a newline), `Esc`/`Stop` or click **Stop** to abort a reply.
-- Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), and `/clear` (clears current conversation without calling the model). Workspace custom commands from `.winc-complete/commands/*.md` are supported too (see below).
+- Slash commands: `/explain`, `/fix`, `/test`, `/doc`, `/refactor` (applied to attached code context), `/compact` (summarizes older turns locally, keeping the last 2 user turns), and `/clear` (clears current conversation without calling the model). Workspace custom commands from `.winc-complete/commands/*.md` are supported too (see below).
+- **Long conversation compaction**: `/compact` (or automatically when a conversation exceeds 40 messages or 80,000 characters, keeping the last 4 user turns) replaces older messages with a local summary of earlier requests and tools used. The summary is shown as a **Conversation summary** card, persisted with history, and injected as a system message for later Chat/Agent requests.
+- **Export**: the header export icon saves the current conversation as Markdown (`winc-complete-chat-<slug>-<timestamp>.md`) or, in History view, all conversations as Markdown; History view also offers **Export all (Markdown)** and **Export JSON** (`winc-complete-history-<timestamp>.json`). Files are written to the workspace root via Winc's staged write + keep flow.
 - **Attach selection** attaches the current editor selection (or whole file if nothing is selected) as context. Attached chips show above the input box and can be removed with `×`. With `autoContext` enabled (default), sending a message with no explicit context automatically attaches the active selection (or the whole active file); sensitive/ignored files are skipped.
 - **Attach files** attaches all currently open editor documents (up to 6, clipped to 12k chars each). In the message text, `@file:path` (or `@path/to/file`) adds a workspace file and `@symbol:name` adds matching workspace lines as context for that turn.
 - Every user message has an **Edit** button (loads its text back into the composer and removes that turn onward for resending); every plain assistant reply has a **Retry** button to regenerate from there.

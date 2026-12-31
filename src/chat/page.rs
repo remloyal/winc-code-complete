@@ -192,15 +192,25 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         UiLocale::En => "Clear current conversation",
         UiLocale::Zh => "清空当前对话",
     };
+    let export_tip = match (opts.history_mode, locale) {
+        (true, UiLocale::En) => "Export all conversations (Markdown)",
+        (true, UiLocale::Zh) => "导出全部对话（Markdown）",
+        (false, UiLocale::En) => "Export current conversation (Markdown)",
+        (false, UiLocale::Zh) => "导出当前对话（Markdown）",
+    };
     let disabled = session.streaming;
     let mut top_children = vec![bold_text(title)];
     top_children.push(json!({ "type": "box", "grow": true, "children": [] }));
-    for (id, icon, tip) in [
+    let mut icons = vec![
         ("new", "winc:add", new_tip),
         ("history", "winc:history", history_tip),
         ("settings", "winc:settings", settings_tip),
-        ("clear", "winc:delete", clear_tip),
-    ] {
+    ];
+    if !opts.settings_mode {
+        icons.push(("export", "winc:export", export_tip));
+    }
+    icons.push(("clear", "winc:delete", clear_tip));
+    for (id, icon, tip) in icons {
         let mut control = icon_button(id, icon, "", false, true, true, tip);
         control["disabled"] = json!(disabled);
         top_children.push(control);
@@ -294,10 +304,27 @@ fn build_history(session: &ChatSession, locale: UiLocale) -> Value {
         "placeholder": search_placeholder,
         "value": session.history_query
     });
+    let export_md = match locale {
+        UiLocale::En => "Export all (Markdown)",
+        UiLocale::Zh => "导出全部（Markdown）",
+    };
+    let export_json = match locale {
+        UiLocale::En => "Export JSON",
+        UiLocale::Zh => "导出 JSON",
+    };
+    let export_row = json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            button("export_all_md", export_md, false, true, true, export_md),
+            button("export_json", export_json, false, true, true, export_json)
+        ]
+    });
     json!({
         "type": "box",
         "gap": 6,
-        "children": [search, history_list_node(session, locale)]
+        "children": [search, export_row, history_list_node(session, locale)]
     })
 }
 
@@ -931,6 +958,23 @@ fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
     }))
 }
 
+fn summary_card(summary: &str, locale: UiLocale) -> Value {
+    let title = match locale {
+        UiLocale::En => "Conversation summary",
+        UiLocale::Zh => "历史摘要",
+    };
+    json!({
+        "type": "box",
+        "id": "summary_card",
+        "style": "surface",
+        "gap": 2,
+        "children": [
+            bold_text(title),
+            muted_text(&clip_chars(summary, 320))
+        ]
+    })
+}
+
 fn build_chat(
     session: &ChatSession,
     locale: UiLocale,
@@ -944,13 +988,21 @@ fn build_chat(
         children.push(card);
     }
     let current = session.current();
+    if let Some(summary) = current
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+    {
+        children.push(summary_card(summary, locale));
+    }
     if current.messages.is_empty() && !session.streaming {
         children.push(muted_text(match (agent_mode, locale) {
             (false, UiLocale::En) => {
-                "Ask about your code. Commands: /explain /fix /test /doc /refactor /clear"
+                "Ask about your code. Commands: /explain /fix /test /doc /refactor /compact /clear"
             }
             (false, UiLocale::Zh) => {
-                "向模型提问代码问题。可用命令：/explain /fix /test /doc /refactor /clear"
+                "向模型提问代码问题。可用命令：/explain /fix /test /doc /refactor /compact /clear"
             }
             (true, UiLocale::En) => {
                 "Agent mode: the model can inspect and edit workspace files. Writes and commands need your approval."
@@ -1217,7 +1269,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         })]
     }));
 
-    let mut command_list = "/explain /fix /test /doc /refactor /clear".to_owned();
+    let mut command_list = "/explain /fix /test /doc /refactor /compact /clear".to_owned();
     if !session.custom_commands.is_empty() {
         let extra = session
             .custom_commands
@@ -1469,7 +1521,15 @@ mod tests {
         assert!(text.contains("\"id\":\"mode\""));
         assert!(text.contains("\"id\":\"bar_policy\""));
         assert!(text.contains("\"id\":\"retry\""));
+        assert!(text.contains("\"id\":\"export\""));
         assert!(!text.contains("\"id\":\"stop\""));
+
+        s.current_mut().summary = Some("Earlier user requests:\n- Ship feature".into());
+        let opts = base_opts("m", UiLocale::En);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"summary_card\""), "{text}");
+        assert!(text.contains("Conversation summary"), "{text}");
+        assert!(text.contains("Ship feature"), "{text}");
 
         s.streaming = true;
         let opts = base_opts("m", UiLocale::Zh);
@@ -1484,6 +1544,8 @@ mod tests {
         let hist_text = serde_json::to_string(&hist).unwrap();
         assert!(hist_text.contains("conv:"));
         assert!(hist_text.contains("history_search"));
+        assert!(hist_text.contains("export_all_md"));
+        assert!(hist_text.contains("export_json"));
     }
 
     #[test]

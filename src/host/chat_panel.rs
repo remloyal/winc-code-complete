@@ -466,6 +466,59 @@ impl Engine {
                 }
                 self.render_chat_full();
             }
+            PendingRpcRequest::ChatExportWrite {
+                abs_path,
+                display_path,
+            } => {
+                self.chat.export_pending = false;
+                if let Some(err) = msg.get("error") {
+                    let detail = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("export failed");
+                    log_warn!("chat export writeFile failed: {}", detail);
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => format!("Export failed: {detail}"),
+                        UiLocale::Zh => format!("导出失败：{detail}"),
+                    });
+                    self.chat.session.notice = None;
+                    self.render_chat_full();
+                } else {
+                    self.chat.export_pending = true;
+                    let id = self.alloc_id();
+                    self.pending.insert(
+                        id,
+                        PendingRpcEntry {
+                            sent_at: Instant::now(),
+                            request: PendingRpcRequest::ChatExportKeep { display_path },
+                        },
+                    );
+                    self.rpc
+                        .request(id, "winc/keepChanges", json!({ "paths": [abs_path] }));
+                }
+            }
+            PendingRpcRequest::ChatExportKeep { display_path } => {
+                self.chat.export_pending = false;
+                if let Some(err) = msg.get("error") {
+                    let detail = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("export failed");
+                    log_warn!("chat export keepChanges failed: {}", detail);
+                    self.chat.session.last_error = Some(match self.locale {
+                        UiLocale::En => format!("Export failed: {detail}"),
+                        UiLocale::Zh => format!("导出失败：{detail}"),
+                    });
+                    self.chat.session.notice = None;
+                } else {
+                    self.chat.session.last_error = None;
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => format!("Exported to {display_path}"),
+                        UiLocale::Zh => format!("已导出到 {display_path}"),
+                    });
+                }
+                self.render_chat_full();
+            }
             PendingRpcRequest::AcpWrite {
                 request_id,
                 conn,
@@ -576,6 +629,11 @@ impl Engine {
                     self.chat.session.history_limit =
                         self.chat.session.history_limit.saturating_add(20);
                     self.render_chat_full();
+                }
+            }
+            "export" | "export_all_md" | "export_json" => {
+                if !busy {
+                    self.start_chat_export(id);
                 }
             }
             "todo_clear" => {
@@ -811,6 +869,71 @@ impl Engine {
                 self.render_chat_full();
             }
         }
+    }
+
+    /// Exports the current conversation (or all conversations in history view) to a workspace
+    /// file via `winc/writeFile` + `winc/keepChanges`.
+    fn start_chat_export(&mut self, action: &str) {
+        if self.chat.export_pending {
+            return;
+        }
+        let Some(root) = self.workspace_root.clone() else {
+            self.chat.session.last_error = Some(match self.locale {
+                UiLocale::En => "Open a workspace folder before exporting.".to_owned(),
+                UiLocale::Zh => "请先打开工作区文件夹再导出。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        };
+        let export_all =
+            self.chat.history_mode || action == "export_all_md" || action == "export_json";
+        let stamp = export_timestamp();
+        let (text, filename) = if action == "export_json" {
+            match crate::chat::export::history_json(&self.chat.session.conversations) {
+                Ok(text) => (text, format!("winc-complete-history-{stamp}.json")),
+                Err(err) => {
+                    self.chat.session.last_error = Some(format!("Export failed: {err}"));
+                    self.render_chat_full();
+                    return;
+                }
+            }
+        } else if export_all {
+            (
+                crate::chat::export::history_markdown(&self.chat.session.conversations),
+                format!("winc-complete-history-{stamp}.md"),
+            )
+        } else {
+            let conv = self.chat.session.current();
+            let slug = crate::chat::export::slug(&conv.title);
+            (
+                crate::chat::export::conversation_markdown(conv),
+                format!("winc-complete-chat-{slug}-{stamp}.md"),
+            )
+        };
+        let abs_path = root.join(&filename).to_string_lossy().replace('\\', "/");
+        let id = self.alloc_id();
+        self.chat.export_pending = true;
+        self.chat.session.last_error = None;
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!("Exporting to {filename}…"),
+            UiLocale::Zh => format!("正在导出到 {filename}…"),
+        });
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::ChatExportWrite {
+                    abs_path: abs_path.clone(),
+                    display_path: filename,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/writeFile",
+            json!({ "path": abs_path, "text": text }),
+        );
+        self.render_chat_full();
     }
 
     fn save_panel_settings(&mut self) {
@@ -1091,12 +1214,37 @@ impl Engine {
             self.render_chat_full();
             return;
         }
+        if input.eq_ignore_ascii_case("/compact") {
+            let result = self.chat.session.compact_current(2);
+            self.chat.history_mode = false;
+            self.set_chat_input("");
+            self.chat.session.last_error = None;
+            self.chat.session.notice = Some(match result {
+                Some((summarized, kept)) => match self.locale {
+                    UiLocale::En => {
+                        format!("Compacted {summarized} messages into a summary ({kept} kept).")
+                    }
+                    UiLocale::Zh => {
+                        format!("已将 {summarized} 条较早消息压缩为摘要（保留 {kept} 条）。")
+                    }
+                },
+                None => match self.locale {
+                    UiLocale::En => {
+                        "Not enough history to compact (needs more than 2 user turns).".to_owned()
+                    }
+                    UiLocale::Zh => "历史较短，无需压缩（需要超过 2 轮对话）。".to_owned(),
+                },
+            });
+            self.render_chat_full();
+            return;
+        }
 
         self.resolve_mentions(&input);
         self.auto_attach_context();
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
             custom_commands.iter().map(|c| c.name.clone()).collect();
+        let auto_compacted = self.chat.session.auto_compact_if_needed();
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
         let Some((expanded, context)) = self
             .chat
@@ -1105,6 +1253,16 @@ impl Engine {
         else {
             return;
         };
+        if let Some((summarized, kept)) = auto_compacted {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "Auto-compacted {summarized} older messages into a summary ({kept} kept)."
+                ),
+                UiLocale::Zh => {
+                    format!("已自动将 {summarized} 条较早消息压缩为摘要（保留 {kept} 条）。")
+                }
+            });
+        }
         let acp_blocks = if self.chat.agent_mode
             && self.config.agent_backend == crate::config::AgentBackend::Acp
         {
@@ -2468,6 +2626,13 @@ fn position_to_char(rope: &ropey::Rope, pos: Position) -> Option<usize> {
         return None;
     }
     Some((line_start + off).min(rope.len_chars()))
+}
+
+fn export_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn approval_policy_label(locale: UiLocale, policy: &str) -> &'static str {

@@ -4,7 +4,7 @@
 
 [English](./README.md)
 
-> 开发预览（`remloyal.winc-complete`，v0.0.7）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单，以及自定义 FIM 网关的 chat/completions 回退。
+> 开发预览（`remloyal.winc-complete`，v0.0.8）：FIM 补全 + Continue 风格对话面板 + 内置工具调用 Agent + 可选外部 ACP Agent 后端，支持自动上下文、自定义斜杠命令、glob 作用域规则、历史搜索、重做后的面板界面与页面内设置、连接测试、Agent 网页抓取与任务清单、自定义 FIM 网关的 chat/completions 回退，以及对话压缩与历史导出。
 
 ## 功能
 
@@ -29,7 +29,9 @@
 - 通过 **`Ctrl+Alt+C`**、标签栏的 **`Winc Complete 对话`** 按钮，或右键选中代码 → **添加到 Winc Complete 对话** 打开。
 - 选区快捷操作：右键选中代码 → **Winc Complete：解释所选代码** 或 **Winc Complete：修复所选代码**，会打开面板、附加选区并立即发送 `/explain` 或 `/fix`。在不支持 `winc/showPage` 的 Winc 版本（0.4.0，协议 revision 47）上，仍会附加选区并生成回复，并通过通知提示你用标签栏的对话按钮打开面板。
 - `Enter` 发送（`Shift+Enter` 换行），点击 **停止** 中止正在生成的回复（保留已生成部分）。
-- 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/clear`（清空当前会话，不调用模型）。也支持 `.winc-complete/commands/*.md` 中的工作区自定义命令（见下文）。
+- 斜杠命令：`/explain`、`/fix`、`/test`、`/doc`、`/refactor`（作用于附加的代码上下文）、`/compact`（本地压缩较早对话，保留最近 2 轮用户消息）、`/clear`（清空当前会话，不调用模型）。也支持 `.winc-complete/commands/*.md` 中的工作区自定义命令（见下文）。
+- **长对话压缩**：`/compact`（或当会话超过 40 条消息或 8 万字符时自动触发，保留最近 4 轮用户消息）会把较早消息替换为“较早用户请求 + 使用过的工具”的本地摘要。摘要显示为 **历史摘要** 卡片、随历史持久化，并在后续 Chat/Agent 请求中作为 system 消息注入。
+- **导出**：顶部导出图标可把当前对话保存为 Markdown（`winc-complete-chat-<slug>-<timestamp>.md`），在历史视图则导出全部会话 Markdown；历史视图还提供 **导出全部（Markdown）** 与 **导出 JSON**（`winc-complete-history-<timestamp>.json`）。文件通过 Winc 的 `winc/writeFile` + `winc/keepChanges` 写入工作区根目录。
 - **附加选区** 把当前编辑器选区（无选区时为整个文件）加入上下文；输入框上方会显示上下文标签，点 `×` 可移除。`autoContext` 开启（默认）时，未手动附加上下文直接发送消息会自动附带当前选区（或当前文件）；敏感文件与 `.winc-completeignore` 命中的文件会跳过。
 - **附加打开文件** 把当前打开的所有编辑器文件加入上下文（最多 6 个，每个截断到 1.2 万字符）。消息文本里写 `@file:路径`（或 `@路径/文件`）会把对应工作区文件加入上下文，`@symbol:名称` 会搜索工作区并把匹配行作为上下文。
 - 每条用户消息有 **编辑** 按钮（把文本载回输入框，并从该消息起截断历史以便重发）；每条普通助手回复有 **重试** 按钮，可从该回复重新生成。

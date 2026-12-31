@@ -2,6 +2,7 @@
 //! slash commands, tool calling with approvals, code apply and session history.
 
 pub mod commands;
+pub mod export;
 pub mod fetch;
 pub mod llm;
 pub mod mentions;
@@ -104,6 +105,8 @@ pub struct ChatRuntime {
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
+    /// True while an export write/keep request is in flight.
+    pub export_pending: bool,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -145,6 +148,7 @@ impl Default for ChatRuntime {
             ),
             connection_test: None,
             connection_test_seq: 0,
+            export_pending: false,
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,

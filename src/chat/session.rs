@@ -14,6 +14,9 @@ use crate::rpc::Position;
 const MAX_CONVERSATIONS: usize = 20;
 const MAX_STORED_MESSAGES: usize = 60;
 const MAX_CONTEXT_CHARS: usize = 12_000;
+const MAX_SUMMARY_CHARS: usize = 2000;
+const AUTO_COMPACT_MESSAGES: usize = 40;
+const AUTO_COMPACT_CHARS: usize = 80_000;
 pub const CHAT_SYSTEM_PROMPT: &str =
     "You are a helpful coding assistant inside the Winc editor. Answer concisely. \
      When returning code that should replace or insert code, put it in a fenced code block \
@@ -120,6 +123,9 @@ pub struct Conversation {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub updated_at: u64,
+    /// Local summary of compacted earlier messages (injected as a system message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +215,7 @@ impl ChatSession {
                 title: "New chat".to_owned(),
                 messages: Vec::new(),
                 updated_at: now,
+                summary: None,
             },
         );
         self.next_id += 1;
@@ -251,7 +258,9 @@ impl ChatSession {
         if self.streaming {
             return;
         }
-        self.current_mut().messages.clear();
+        let conv = self.current_mut();
+        conv.messages.clear();
+        conv.summary = None;
         self.attached.clear();
         self.draft.clear();
         self.last_error = None;
@@ -259,6 +268,64 @@ impl ChatSession {
         self.pending_delete = None;
         self.usage = TokenUsage::default();
         self.save();
+    }
+
+    /// Compacts older messages into a local summary, keeping the last `keep_user_turns`
+    /// user turns (and all of their replies/tool messages). Returns `(summarized, kept)`.
+    pub fn compact_current(&mut self, keep_user_turns: usize) -> Option<(usize, usize)> {
+        if self.streaming {
+            return None;
+        }
+        let user_indices: Vec<usize> = self
+            .current()
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, msg)| (msg.role == "user").then_some(idx))
+            .collect();
+        let keep = keep_user_turns.max(1);
+        if user_indices.len() <= keep {
+            return None;
+        }
+        let split = user_indices[user_indices.len() - keep];
+        if split == 0 {
+            return None;
+        }
+        let older: Vec<ChatMessage> = self.current().messages[..split].to_vec();
+        let summary = summarize_messages(&older);
+        let combined = match self
+            .current()
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|prev| !prev.is_empty())
+        {
+            Some(prev) => format!("{prev}\n{summary}"),
+            None => summary,
+        };
+        let combined = clip_summary(&combined, MAX_SUMMARY_CHARS);
+        let conv = self.current_mut();
+        conv.messages.drain(..split);
+        conv.summary = Some(combined);
+        conv.updated_at = unix_millis();
+        self.last_error = None;
+        self.notice = None;
+        self.save();
+        let kept = self.current().messages.len();
+        Some((split, kept))
+    }
+
+    /// Compacts automatically when the current conversation grows too large.
+    pub fn auto_compact_if_needed(&mut self) -> Option<(usize, usize)> {
+        if self.streaming {
+            return None;
+        }
+        let messages = &self.current().messages;
+        let chars: usize = messages.iter().map(|m| m.content.len()).sum();
+        if messages.len() <= AUTO_COMPACT_MESSAGES && chars <= AUTO_COMPACT_CHARS {
+            return None;
+        }
+        self.compact_current(4)
     }
 
     pub fn delete_conversation(&mut self, conversation_id: u64) {
@@ -417,8 +484,19 @@ impl ChatSession {
         while start < history.len() && history[start].role == "tool" {
             start += 1;
         }
-        let mut out = Vec::with_capacity(history.len() - start + 1);
+        let mut out = Vec::with_capacity(history.len() - start + 2);
         out.push(ChatMessage::new("system", system));
+        if let Some(summary) = self
+            .current()
+            .summary
+            .as_deref()
+            .filter(|summary| !summary.trim().is_empty())
+        {
+            out.push(ChatMessage::new(
+                "system",
+                format!("Summary of earlier conversation (compacted):\n{summary}"),
+            ));
+        }
         for message in &history[start..] {
             out.push(message.clone());
         }
@@ -645,6 +723,73 @@ pub fn expand_slash_command(input: &str) -> String {
 }
 
 /// Case-insensitive match of a conversation title or any message content against `query`.
+/// Builds a short local summary from compacted messages (user requests and tools used).
+fn summarize_messages(messages: &[ChatMessage]) -> String {
+    let mut user_lines: Vec<String> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    for message in messages {
+        match message.role.as_str() {
+            "user" => {
+                let line = message
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !line.is_empty() {
+                    let clipped = clip_chars(&line, 140);
+                    if user_lines.last() != Some(&clipped) {
+                        user_lines.push(clipped);
+                    }
+                }
+            }
+            "assistant" => {
+                for call in &message.tool_calls {
+                    if !tools.contains(&call.name) {
+                        tools.push(call.name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    if !user_lines.is_empty() {
+        let show_from = user_lines.len().saturating_sub(12);
+        out.push_str("Earlier user requests:\n");
+        if show_from > 0 {
+            out.push_str(&format!("- ({} earlier requests omitted)\n", show_from));
+        }
+        for line in &user_lines[show_from..] {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !tools.is_empty() {
+        out.push_str(&format!("Tools used earlier: {}\n", tools.join(", ")));
+    }
+    if out.trim().is_empty() {
+        out.push_str("(Earlier messages omitted)\n");
+    }
+    out.trim_end().to_owned()
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn clip_summary(summary: &str, max_chars: usize) -> String {
+    if summary.chars().count() <= max_chars {
+        return summary.to_owned();
+    }
+    let mut out: String = summary.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 pub fn conversation_matches_query(conv: &Conversation, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -921,6 +1066,68 @@ mod tests {
         assert!(conversation_matches_query(&conv, "deploy"));
         assert!(conversation_matches_query(&conv, "CARGO"));
         assert!(!conversation_matches_query(&conv, "missing"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn compacts_older_turns_into_summary_and_injects_it() {
+        let (path, mut session) = temp_session("compact");
+        for index in 1..=3 {
+            session
+                .prepare_user_turn(&format!("question {index}"))
+                .unwrap();
+            session.finish_stream(Ok(format!("answer {index}")));
+        }
+        assert_eq!(session.current().messages.len(), 6);
+        // Keeping the last 2 user turns summarizes the first turn.
+        let (summarized, kept) = session.compact_current(2).unwrap();
+        assert_eq!((summarized, kept), (2, 4));
+        let conv = session.current();
+        assert!(conv.messages.iter().all(|m| m.content != "question 1"));
+        let summary = conv.summary.as_deref().unwrap();
+        assert!(summary.contains("question 1"), "{summary}");
+        assert!(!summary.contains("question 2"), "{summary}");
+
+        let (expanded, context) = session.prepare_user_turn("question 4").unwrap();
+        let model = session.build_model_messages("system", 20, &context, &expanded);
+        assert_eq!(model[0].role, "system");
+        assert_eq!(model[1].role, "system");
+        assert!(
+            model[1]
+                .content
+                .contains("Summary of earlier conversation (compacted):"),
+            "{}",
+            model[1].content
+        );
+        assert!(model[1].content.contains("question 1"));
+        // A third user turn (question 4 above) makes the oldest remaining turn summarizable.
+        let (summarized_again, kept_again) = session.compact_current(2).unwrap();
+        assert_eq!((summarized_again, kept_again), (2, 3));
+        let summary = session.current().summary.as_deref().unwrap();
+        assert!(
+            summary.contains("question 1") && summary.contains("question 2"),
+            "{summary}"
+        );
+
+        // Persisted summary survives reload.
+        session.save();
+        let reloaded = ChatSession::load(path.clone());
+        assert!(reloaded.current().summary.is_some());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn auto_compaction_triggers_on_message_threshold() {
+        let (path, mut session) = temp_session("autocompact");
+        for index in 1..=22 {
+            session.prepare_user_turn(&format!("turn {index}")).unwrap();
+            session.finish_stream(Ok("ok".into()));
+        }
+        assert_eq!(session.current().messages.len(), 44);
+        let (summarized, kept) = session.auto_compact_if_needed().unwrap();
+        assert!(summarized >= 2, "summarized={summarized}");
+        assert!(kept <= 8, "kept={kept}");
+        assert!(session.current().summary.is_some());
         let _ = fs::remove_file(path);
     }
 }

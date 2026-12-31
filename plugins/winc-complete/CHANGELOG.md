@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.8
+
+### Chat compaction and history export
+- Long conversations can be compacted into a local summary of earlier user requests and tools used: `/compact` summarizes older turns while keeping the last 2 user turns (with all their replies/tool messages); automatic compaction triggers when the conversation exceeds 40 messages or 80,000 characters (keeping the last 4 user turns).
+- The summary is stored per conversation (persisted in history), injected as a system message (`Summary of earlier conversation (compacted): …`) in Chat/Agent model requests, rendered as a **Conversation summary** card at the top of the chat, included in exports, and cleared by Clear/New.
+- Chat export: header **export** icon writes the current conversation as Markdown (`winc-complete-chat-<slug>-<timestamp>.md`) or, in History view, all conversations as Markdown (`winc-complete-history-<timestamp>.md`); History view also has **Export all (Markdown)** and **Export JSON** buttons (`winc-complete-history-<timestamp>.json`). Files are written to the workspace root through `winc/writeFile` + `winc/keepChanges`, with success/error notices in the panel.
+- Composer placeholder/hints list `/compact`.
+- Tests: unit tests for compaction/summary injection/persistence, auto-compaction threshold, Markdown/JSON export formatting and slugs, page summary card/export buttons; new e2e covering three turns → `/compact` → summary system message in the next model call → Markdown export (`writeFile` + `keepChanges`) → JSON export from History.
+
 ## 0.0.7
 
 ### Custom gateway FIM fallback to chat completions

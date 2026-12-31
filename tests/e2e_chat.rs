@@ -1661,3 +1661,268 @@ async fn e2e_chat_settings_test_connection_success_and_errors() {
     assert!(status.success(), "plugin exited with {status}");
     server.abort();
 }
+
+#[tokio::test]
+async fn e2e_chat_compact_summary_and_export_files() {
+    let root = std::env::temp_dir().join(format!("winc_complete_export_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let chunk =
+                json!({ "choices": [{ "delta": { "content": format!("Answer {index}") } }] });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("export").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    for (index, question) in ["first question", "second question", "third question"]
+        .iter()
+        .enumerate()
+    {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/submit",
+            "params": {
+                "page": "chat", "tab": 42, "id": "input",
+                "value": question
+            }
+        }))
+        .await;
+        let reply = format!("Answer {index}");
+        host.wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains(&reply)
+        })
+        .await;
+    }
+
+    // /compact summarizes the oldest turn and renders a summary card.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/compact" }
+    }))
+    .await;
+    let compacted = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("Compacted 2 messages into a summary (4 kept).")
+                && msg.to_string().contains("summary_card")
+        })
+        .await;
+    let compacted_text = compacted.to_string();
+    assert!(
+        compacted_text.contains("first question"),
+        "{compacted_text}"
+    );
+
+    // The next model call receives the compacted summary as a system message.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input",
+            "value": "fourth question"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Answer 3")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 4, "expected 4 model calls");
+        let messages = bodies[3]["messages"].as_array().unwrap();
+        let system_messages: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(
+            system_messages.iter().any(|text| text
+                .contains("Summary of earlier conversation (compacted):")
+                && text.contains("first question")),
+            "summary system message missing: {system_messages:?}"
+        );
+        let user_texts: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(
+            !user_texts.contains(&"first question"),
+            "compacted user turn should be replaced by summary: {user_texts:?}"
+        );
+        assert!(user_texts.contains(&"fourth question"), "{user_texts:?}");
+    }
+
+    // Export current conversation as Markdown (winc/writeFile + winc/keepChanges).
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "export" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Exported to winc-complete-chat-")
+    })
+    .await;
+    let md_export = host
+        .requests
+        .iter()
+        .rev()
+        .find(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/writeFile")
+                && r["params"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(".md"))
+        })
+        .cloned()
+        .expect("markdown export writeFile request");
+    let md_path = md_export["params"]["path"].as_str().unwrap().to_owned();
+    let md_text = md_export["params"]["text"].as_str().unwrap();
+    assert!(
+        md_text.contains("# first question") || md_text.contains("# "),
+        "{md_text}"
+    );
+    assert!(
+        md_text.contains("## Summary of earlier messages"),
+        "{md_text}"
+    );
+    assert!(md_text.contains("first question"), "{md_text}");
+    assert!(md_text.contains("fourth question"), "{md_text}");
+    assert!(md_text.contains("Answer 3"), "{md_text}");
+    assert!(
+        host.requests.iter().any(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/keepChanges")
+                && r["params"]["paths"][0].as_str() == Some(md_path.as_str())
+        }),
+        "expected keepChanges for exported file"
+    );
+
+    // Export all conversations as JSON from the history view.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "history" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("export_json")
+            && msg.to_string().contains("export_all_md")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "export_json" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("Exported to winc-complete-history-")
+    })
+    .await;
+    let json_export = host
+        .requests
+        .iter()
+        .rev()
+        .find(|r| {
+            r.get("method").and_then(Value::as_str) == Some("winc/writeFile")
+                && r["params"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(".json"))
+        })
+        .cloned()
+        .expect("json export writeFile request");
+    let exported: Value =
+        serde_json::from_str(json_export["params"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exported["conversations"].as_array().unwrap().len(), 1);
+    assert!(
+        exported["conversations"][0]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("first question")),
+        "{exported}"
+    );
+
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
