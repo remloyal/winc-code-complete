@@ -212,53 +212,158 @@ pub fn normalize_acp_agent_preset(value: &str) -> String {
     .to_owned()
 }
 
-fn program_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
+fn program_path_on_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
         if cfg!(windows) {
-            ["exe", "cmd", "bat", "com"]
-                .iter()
-                .any(|ext| dir.join(format!("{name}.{ext}")).is_file())
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let candidate = dir.join(format!("{name}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         } else {
-            dir.join(name).is_file()
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
-    })
+    }
+    None
 }
 
-fn acp_preset_command_for(preset: &str, has_program: &dyn Fn(&str) -> bool) -> Option<String> {
-    let choose = |local_program: &str, local: &str, fallback: &str| -> String {
+fn program_on_path(name: &str) -> bool {
+    program_path_on_path(name).is_some()
+}
+
+fn node_exe_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = if cfg!(windows) {
+        vec![dir.join("node.exe")]
+    } else {
+        vec![dir.join("bin").join("node"), dir.join("node")]
+    };
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn npx_cli_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    [
+        dir.join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js"),
+        dir.join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// Finds Node installed through `fnm` (the default alias) when Node/npx is not on PATH.
+fn fnm_node_installation() -> Option<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("FNM_DIR").filter(|value| !value.is_empty()) {
+        roots.push(std::path::PathBuf::from(dir));
+    }
+    if let Some(fnm) = program_path_on_path("fnm") {
+        if let Some(parent) = fnm.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        roots.push(std::path::PathBuf::from(home).join(".fnm"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(std::path::PathBuf::from(appdata).join("fnm"));
+    }
+    for root in roots {
+        let alias = root.join("aliases").join("default");
+        if let Ok(dir) = std::fs::canonicalize(&alias) {
+            let dir = strip_verbatim_prefix(dir);
+            if node_exe_in(&dir).is_some() && npx_cli_in(&dir).is_some() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+/// `canonicalize` returns `\\?\D:\...` on Windows, which is invalid inside `PATH`.
+fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn resolve_npx_prefix() -> Option<String> {
+    if program_on_path("npx") {
+        return Some("npx".to_owned());
+    }
+    let dir = fnm_node_installation()?;
+    let node = node_exe_in(&dir)?;
+    let cli = npx_cli_in(&dir)?;
+    Some(format!(
+        "\"{}\" \"{}\"",
+        node.to_string_lossy(),
+        cli.to_string_lossy()
+    ))
+}
+
+fn acp_preset_command_with(
+    preset: &str,
+    has_program: &dyn Fn(&str) -> bool,
+    npx: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let choose = |local_program: &str, local: &str, args: &str| -> String {
         if has_program(local_program) {
             local.to_owned()
         } else {
-            fallback.to_owned()
+            npx(args)
         }
     };
     let command = match preset {
-        "claude" => "npx -y @agentclientprotocol/claude-agent-acp".to_owned(),
-        "codex" => "npx -y @agentclientprotocol/codex-acp".to_owned(),
-        "gemini" => choose("gemini", "gemini --acp", "npx -y @google/gemini-cli --acp"),
-        "copilot" => choose("copilot", "copilot --acp", "npx -y @github/copilot --acp"),
+        "claude" => npx("@agentclientprotocol/claude-agent-acp"),
+        "codex" => npx("@agentclientprotocol/codex-acp"),
+        "gemini" => choose("gemini", "gemini --acp", "@google/gemini-cli --acp"),
+        "copilot" => choose("copilot", "copilot --acp", "@github/copilot --acp"),
         "cursor" => "cursor-agent acp".to_owned(),
-        "opencode" => choose("opencode", "opencode acp", "npx -y opencode-ai acp"),
-        "pi" => choose("pi-acp", "pi-acp", "npx -y pi-acp"),
-        "cline" => choose("cline", "cline --acp", "npx -y cline --acp"),
-        "qwen" => choose("qwen", "qwen --acp", "npx -y @qwen-code/qwen-code --acp"),
-        "kimi" => choose("kimi", "kimi acp", "npx -y @moonshot-ai/kimi-code acp"),
+        "opencode" => choose("opencode", "opencode acp", "opencode-ai acp"),
+        "pi" => choose("pi-acp", "pi-acp", "pi-acp"),
+        "cline" => choose("cline", "cline --acp", "cline --acp"),
+        "qwen" => choose("qwen", "qwen --acp", "@qwen-code/qwen-code --acp"),
+        "kimi" => choose("kimi", "kimi acp", "@moonshot-ai/kimi-code acp"),
         "goose" => "goose acp".to_owned(),
         "amp" => "amp-acp".to_owned(),
-        "auggie" => choose("auggie", "auggie --acp", "npx -y @augmentcode/auggie --acp"),
-        "kilo" => choose("kilo", "kilo acp", "npx -y @kilocode/cli acp"),
+        "auggie" => choose("auggie", "auggie --acp", "@augmentcode/auggie --acp"),
+        "kilo" => choose("kilo", "kilo acp", "@kilocode/cli acp"),
         "antigravity" => "agy acp --process-per-session".to_owned(),
         _ => return None,
     };
     Some(command)
 }
 
-/// Built-in ACP agent presets. Prefers an installed CLI on `PATH` when one exists.
+#[cfg(test)]
+fn acp_preset_command_for(preset: &str, has_program: &dyn Fn(&str) -> bool) -> Option<String> {
+    acp_preset_command_with(preset, has_program, &|args| format!("npx -y {args}"))
+}
+
+/// Built-in ACP agent presets. Prefers an installed CLI on `PATH` when one exists, and can
+/// launch npm packages through a local Node installation (e.g. fnm) when `npx` is not on PATH.
 pub fn acp_preset_command(preset: &str) -> Option<String> {
-    acp_preset_command_for(preset, &program_on_path)
+    let prefix = resolve_npx_prefix().unwrap_or_else(|| "npx".to_owned());
+    acp_preset_command_with(preset, &program_on_path, &|args| {
+        format!("{prefix} -y {args}")
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,6 +690,37 @@ impl PluginConfig {
         }
     }
 
+    /// Environment used when launching preset ACP agents: when `npx` is missing from PATH,
+    /// Node's directory from fnm is prepended (so npm `.cmd` shims work), and pi-acp gets the
+    /// resolved pi executable.
+    pub fn acp_environment(&self) -> Vec<(String, String)> {
+        if self.acp_agent == "custom" {
+            return Vec::new();
+        }
+        let mut env = Vec::new();
+        if !program_on_path("npx") {
+            if let Some(node_dir) = fnm_node_installation() {
+                if let Some(path) = std::env::var_os("PATH") {
+                    let joined: Result<std::ffi::OsString, _> = std::env::join_paths(
+                        std::iter::once(node_dir).chain(std::env::split_paths(&path)),
+                    );
+                    if let Ok(joined) = joined {
+                        env.push(("PATH".to_owned(), joined.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+        if self.acp_agent == "pi" {
+            if let Some(pi) = program_path_on_path("pi") {
+                env.push((
+                    "PI_ACP_PI_COMMAND".to_owned(),
+                    pi.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        env
+    }
+
     /// Short label shown in the chat header for the ACP backend.
     pub fn acp_label(&self) -> String {
         if self.acp_agent == "custom" {
@@ -878,14 +1014,16 @@ mod tests {
         assert_eq!(cfg.acp_label(), "npx");
 
         let codex = PluginConfig::from_settings(&json!({ "acpAgent": "codex" }));
-        assert_eq!(
-            codex.acp_command_line().as_deref(),
-            Some("npx -y @agentclientprotocol/codex-acp")
+        let codex_cmd = codex.acp_command_line().expect("codex command");
+        assert!(
+            codex_cmd.contains("@agentclientprotocol/codex-acp"),
+            "{codex_cmd}"
         );
         assert_eq!(codex.acp_label(), "codex");
-        assert_eq!(
-            PluginConfig::default().acp_command_line().as_deref(),
-            Some("npx -y @agentclientprotocol/claude-agent-acp")
+        let default_cmd = PluginConfig::default().acp_command_line().unwrap();
+        assert!(
+            default_cmd.contains("@agentclientprotocol/claude-agent-acp"),
+            "{default_cmd}"
         );
         assert_eq!(
             PluginConfig::from_settings(&json!({ "acpAgent": "custom" })).acp_command_line(),
@@ -962,6 +1100,35 @@ mod tests {
         let parsed = PluginConfig::from_settings(&json!({ "acpAgent": "opencode-v2" }));
         assert_eq!(parsed.acp_agent, "opencode");
         assert_eq!(parsed.acp_label(), "opencode");
+    }
+
+    #[test]
+    fn resolves_npx_prefix_for_bundled_node_and_strips_verbatim_paths() {
+        let none = |_: &str| false;
+        let command = acp_preset_command_with("pi", &none, &|args| format!("node npx-cli {args}"));
+        assert_eq!(command.as_deref(), Some("node npx-cli pi-acp"));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(std::path::PathBuf::from(r"\\?\D:\node")),
+                std::path::PathBuf::from(r"D:\node")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(std::path::PathBuf::from(r"\\?\UNC\server\share\node")),
+                std::path::PathBuf::from(r"\\server\share\node")
+            );
+        }
+    }
+
+    #[test]
+    fn custom_acp_agent_has_no_injected_environment() {
+        let cfg = PluginConfig {
+            acp_agent: "custom".to_owned(),
+            acp_command: "my-agent --acp".to_owned(),
+            ..Default::default()
+        };
+        assert!(cfg.acp_environment().is_empty());
     }
 
     #[test]

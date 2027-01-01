@@ -1070,7 +1070,10 @@ impl Engine {
             let mcp_servers = self.acp_workspace_mcp_servers();
             let resume_candidate = self.chat.acp_resume_candidate.take();
             let launch = match launch_for_command(&command) {
-                Ok(launch) => launch,
+                Ok(mut launch) => {
+                    launch.env.extend(self.config.acp_environment());
+                    launch
+                }
                 Err(err) => {
                     let message = match self.locale {
                         UiLocale::En => format!("Invalid ACP agent command: {err}"),
@@ -1353,11 +1356,30 @@ impl Engine {
         }
     }
 
+    fn acp_error_message(&self, err: &AcpError, stderr: &str) -> String {
+        let base = match self.locale {
+            UiLocale::En => format!("ACP agent error ({}): {}", err.code, err.message),
+            UiLocale::Zh => format!("ACP agent 错误（{}）：{}", err.code, err.message),
+        };
+        if err.code == crate::acp::CLOSED {
+            if let Some(line) = last_stderr_line(stderr) {
+                return format!("{base}\n{line}");
+            }
+        }
+        base
+    }
+
     fn acp_prompt_done(&mut self, seq: u64, result: Result<Value, AcpError>) {
         if self.chat.acp_prewarm_seq == Some(seq) {
             self.chat.acp_prewarm_seq = None;
             let pending = self.chat.acp_pending_prompt.take();
             if let Err(err) = result {
+                let stderr = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .map(|rt| rt.conn.error_output())
+                    .unwrap_or_default();
                 if let Some((pseq, _)) = pending {
                     if pseq == self.chat.stream_seq && self.chat.session.streaming {
                         let attempted = self.chat.acp_prompt_blocks.take();
@@ -1367,14 +1389,7 @@ impl Engine {
                             }
                             self.chat.session.notice = Some(self.acp_auth_hint());
                         }
-                        let message = match self.locale {
-                            UiLocale::En => {
-                                format!("ACP agent error ({}): {}", err.code, err.message)
-                            }
-                            UiLocale::Zh => {
-                                format!("ACP agent 错误（{}）：{}", err.code, err.message)
-                            }
-                        };
+                        let message = self.acp_error_message(&err, &stderr);
                         self.finish_chat_error(message);
                         return;
                     }
@@ -1382,12 +1397,7 @@ impl Engine {
                 self.chat.session.notice = Some(if auth_error(&err) {
                     self.acp_auth_hint()
                 } else {
-                    match self.locale {
-                        UiLocale::En => format!("ACP agent error ({}): {}", err.code, err.message),
-                        UiLocale::Zh => {
-                            format!("ACP agent 错误（{}）：{}", err.code, err.message)
-                        }
-                    }
+                    self.acp_error_message(&err, &stderr)
                 });
             }
             self.sync_acp_view();
@@ -1440,6 +1450,12 @@ impl Engine {
             }
             Err(err) => {
                 let attempted = self.chat.acp_prompt_blocks.take();
+                let stderr = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .map(|rt| rt.conn.error_output())
+                    .unwrap_or_default();
                 if err.code == crate::acp::CLOSED {
                     self.acp_capture_resume_candidate();
                     let resume = self.chat.acp_resume_candidate.take();
@@ -1452,10 +1468,7 @@ impl Engine {
                     }
                     self.chat.session.notice = Some(self.acp_auth_hint());
                 }
-                let message = match self.locale {
-                    UiLocale::En => format!("ACP agent error ({}): {}", err.code, err.message),
-                    UiLocale::Zh => format!("ACP agent 错误（{}）：{}", err.code, err.message),
-                };
+                let message = self.acp_error_message(&err, &stderr);
                 self.finish_chat_error(message);
             }
         }
@@ -2317,14 +2330,13 @@ impl Engine {
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
         self.chat.acp_pending_prompt = None;
-        let detail = if stderr.trim().is_empty() {
-            self.acp_text("the agent closed its output", "agent 已关闭输出")
-        } else {
-            let last = stderr.lines().last().unwrap_or("").trim();
+        let detail = if let Some(last) = last_stderr_line(&stderr) {
             match self.locale {
                 UiLocale::En => format!("agent exited: {last}"),
                 UiLocale::Zh => format!("agent 已退出：{last}"),
             }
+        } else {
+            self.acp_text("the agent closed its output", "agent 已关闭输出")
         };
         log_warn!("acp agent closed: {}", detail);
         if self.chat.session.streaming {
@@ -2353,4 +2365,12 @@ impl Engine {
             self.render_chat_full();
         }
     }
+}
+
+fn last_stderr_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
 }
