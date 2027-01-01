@@ -1395,15 +1395,43 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_PLAN_REMOVE" }
     }))
     .await;
+    let after_plan = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "todo_card").is_none()
+                && find_node(nodes, "send").is_some()
+                && find_node(nodes, "stop").is_none()
+                && msg.to_string().contains("ACP_PLAN_REMOVE")
+                && menu_index(msg, "Fork current ACP session").is_some()
+        })
+        .await;
+    let index = menu_index(&after_plan, "Fork current ACP session").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
     host.wait_for(|msg| {
-        let nodes = &msg["params"]["nodes"];
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && find_node(nodes, "todo_card").is_none()
-            && find_node(nodes, "send").is_some()
-            && find_node(nodes, "stop").is_none()
-            && msg.to_string().contains("ACP_PLAN_REMOVE")
+            && msg
+                .to_string()
+                .contains("Forked ACP session: mock-session-forked")
     })
     .await;
+    let log = wait_log(
+        &mock_log,
+        &["session/fork:", "\"sessionId\":\"mock-session-1\""],
+    )
+    .await;
+    assert!(
+        log.lines()
+            .filter(|line| line.starts_with("session/fork:"))
+            .count()
+            == 1,
+        "expected one session/fork request: {log}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

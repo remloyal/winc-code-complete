@@ -507,6 +507,8 @@ pub struct Capabilities {
     pub close: bool,
     /// `session/delete` is available.
     pub delete: bool,
+    /// `session/fork` (experimental) is available.
+    pub fork: bool,
     /// Prompts may contain images.
     pub image: bool,
     /// Prompts may contain embedded resources.
@@ -528,6 +530,7 @@ pub fn capabilities(init: &Value) -> Capabilities {
         resume: present(&session["resume"]),
         close: present(&session["close"]),
         delete: present(&session["delete"]),
+        fork: present(&session["fork"]),
         image: caps["promptCapabilities"]["image"] == true,
         embedded_context: caps["promptCapabilities"]["embeddedContext"] == true,
         mcp_http: caps["mcpCapabilities"]["http"] == true,
@@ -1202,6 +1205,11 @@ pub fn session_resume_params(session_id: &str, cwd: &str, mcp_servers: &[Value])
     json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
 }
 
+/// Params of experimental `session/fork`: `{ sessionId, cwd, mcpServers }`.
+pub fn session_fork_params(session_id: &str, cwd: &str, mcp_servers: &[Value]) -> Value {
+    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
+}
+
 /// Params of `session/set_mode`: `{ sessionId, modeId }`.
 pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
     json!({ "sessionId": session_id, "modeId": mode_id })
@@ -1308,6 +1316,11 @@ pub enum ControlKind {
     Resume { session_id: String, cwd: String },
     Close(String),
     Delete(String),
+    /// Experimental `session/fork`: fork the active session into a new session id.
+    Fork {
+        session_id: String,
+        cwd: String,
+    },
 }
 
 /// Calls `session/list` and reads its result.
@@ -1346,6 +1359,19 @@ pub fn session_resume(
     conn.request(
         "session/resume",
         session_resume_params(session_id, cwd, mcp_servers),
+    )
+}
+
+/// Calls experimental `session/fork`.
+pub fn session_fork(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/fork",
+        session_fork_params(session_id, cwd, mcp_servers),
     )
 }
 
@@ -1871,12 +1897,13 @@ pub fn run_mock_agent() {
                         "protocolVersion": 1,
                         "agentCapabilities": {
                             "loadSession": true,
-                            "sessionCapabilities": {
-                                "list": {},
-                                "resume": {},
-                                "close": {},
-                                "delete": {}
-                            },
+                "sessionCapabilities": {
+                    "list": {},
+                    "resume": {},
+                    "close": {},
+                    "delete": {},
+                    "fork": {}
+                },
                             "promptCapabilities": { "image": true, "embeddedContext": true },
                             "mcpCapabilities": { "http": true, "sse": false }
                         },
@@ -2051,6 +2078,20 @@ pub fn run_mock_agent() {
             "session/close" | "session/delete" => {
                 log(&format!("{method}: {params}"));
                 reply(&mut out, &id, json!({}));
+            }
+            "session/fork" => {
+                log(&format!("session/fork: {params}"));
+                let forked = "mock-session-forked".to_owned();
+                session = forked.clone();
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "sessionId": forked,
+                        "modes": modes_payload(&mode_current),
+                        "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
+                    }),
+                );
             }
             "authenticate" => {
                 log(&format!("authenticate: {params}"));
@@ -2634,7 +2675,8 @@ mod tests {
                     "list": {},
                     "resume": true,
                     "close": { "supported": true },
-                    "delete": false
+                    "delete": false,
+                    "fork": {}
                 },
                 "promptCapabilities": { "image": true, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": false }
@@ -2648,6 +2690,7 @@ mod tests {
                 resume: true,
                 close: true,
                 delete: false,
+                fork: true,
                 image: true,
                 embedded_context: true,
                 mcp_http: true,
@@ -2875,6 +2918,10 @@ mod tests {
         );
         assert_eq!(
             session_resume_params("s1", "/w", &mcp),
+            json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": mcp })
+        );
+        assert_eq!(
+            session_fork_params("s1", "/w", &mcp),
             json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": mcp })
         );
         assert_eq!(

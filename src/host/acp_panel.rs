@@ -1164,6 +1164,40 @@ impl Engine {
         true
     }
 
+    /// Calls experimental `session/fork` when the agent advertises the capability.
+    #[allow(dead_code)]
+    pub fn acp_fork_session(&mut self, session_id: String, cwd: String) -> bool {
+        let Some((supported, conn)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.capabilities.fork, rt.conn.clone()))
+        else {
+            return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
+        };
+        if !supported {
+            return self.acp_unavailable(
+                "The ACP agent does not support forking sessions.",
+                "ACP agent 不支持派生会话。",
+            );
+        }
+        let mcp_servers = self.acp_workspace_mcp_servers();
+        let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
+        let kind = crate::acp::ControlKind::Fork {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+        };
+        thread::spawn(move || {
+            let result = crate::acp::session_fork(&conn, &session_id, &cwd, &mcp_servers);
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        true
+    }
+
     /// Calls `authenticate` for one of the sign-in methods of `initialize`.
     #[allow(dead_code)]
     pub fn acp_authenticate(&mut self, method_id: String) -> bool {
@@ -1905,6 +1939,43 @@ impl Engine {
                     }
                 }
                 Err(err) => self.acp_control_failed("delete", &err),
+            },
+            ControlKind::Fork { .. } => match result {
+                Ok(value) => {
+                    let resolved = value["sessionId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    if let Some(resolved) = resolved {
+                        if let Some(rt) = self.chat.acp.as_mut() {
+                            rt.session_id = Some(resolved.clone());
+                            if let Some(modes) = crate::acp::session_modes(&value["modes"]) {
+                                rt.modes = Some(modes);
+                            }
+                            let configs = crate::acp::config_options(&value["configOptions"]);
+                            if !configs.is_empty() {
+                                rt.config_options = configs;
+                            }
+                            rt.usage = None;
+                            rt.thought.clear();
+                            rt.reopen_backup = None;
+                        }
+                        self.chat
+                            .session
+                            .set_current_acp_session_id(Some(resolved.clone()));
+                        self.acp_set_notice(
+                            &format!("Forked ACP session: {resolved}"),
+                            &format!("已派生 ACP 会话：{resolved}"),
+                        );
+                    } else {
+                        self.chat.session.notice = Some(self.acp_text(
+                            "ACP session/fork did not return a sessionId.",
+                            "ACP session/fork 未返回 sessionId。",
+                        ));
+                    }
+                }
+                Err(err) => self.acp_control_failed("fork", &err),
             },
         }
         self.sync_acp_view();

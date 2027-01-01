@@ -109,6 +109,7 @@ pub enum WorkerEvent {
     },
     /// Next-edit prediction finished.
     NextEdit {
+        tab_id: u64,
         document: u64,
         revision: u64,
         before: String,

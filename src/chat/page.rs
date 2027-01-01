@@ -112,6 +112,8 @@ pub struct AcpMenuView {
     pub can_list: bool,
     pub can_close: bool,
     pub can_delete: bool,
+    #[doc = "Experimental session/fork support."]
+    pub can_fork: bool,
     pub usage: Option<AcpUsageView>,
     pub sessions_next: Option<String>,
 }
@@ -136,6 +138,7 @@ pub enum NewMenuAction {
     LoadAcpSession { id: String, cwd: String, load: bool },
     CloseAcpSession,
     DeleteAcpSession,
+    ForkAcpSession,
     Authenticate(String),
     LoadMoreAcpSessions,
 }
@@ -304,6 +307,18 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         };
         items.push(NewMenuItem {
             action: NewMenuAction::DeleteAcpSession,
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.session_id.is_some() && view.can_fork {
+        let label = match locale {
+            UiLocale::En => "Fork current ACP session",
+            UiLocale::Zh => "派生当前 ACP 会话",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::ForkAcpSession,
             label: label.to_owned(),
             group: Some(acp_group.to_owned()),
             note: None,
@@ -5633,6 +5648,7 @@ mod tests {
             can_list: true,
             can_close: true,
             can_delete: true,
+            can_fork: true,
             usage: Some(AcpUsageView {
                 used: 1000,
                 size: 4000,
@@ -5668,6 +5684,7 @@ mod tests {
         assert!(labels.contains(&"Load more ACP sessions"));
         assert!(labels.contains(&"Close current ACP session"));
         assert!(labels.contains(&"Delete current ACP session"));
+        assert!(labels.contains(&"Fork current ACP session"));
         assert!(labels.contains(&"Sign in to ACP agent…"));
         let claude = items
             .iter()

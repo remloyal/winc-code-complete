@@ -1626,12 +1626,15 @@ impl Engine {
                 });
             }
             WorkerEvent::NextEdit {
+                tab_id,
                 document,
                 revision,
                 before,
                 result,
             } => {
-                self.chat_next_edit_event(document, revision, before, result);
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.chat_next_edit_event(document, revision, before, result);
+                });
             }
             WorkerEvent::AgentCodebase {
                 tab_id,

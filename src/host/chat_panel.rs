@@ -1887,6 +1887,7 @@ impl Engine {
             view.can_list = rt.capabilities.list;
             view.can_close = rt.capabilities.close;
             view.can_delete = rt.capabilities.delete;
+            view.can_fork = rt.capabilities.fork;
             view.sessions_next = rt.sessions_next.clone();
             view.usage = rt.usage.as_ref().map(|usage| {
                 let cost = usage.cost.map(|amount| {
@@ -2010,6 +2011,37 @@ impl Engine {
                     });
                 }
                 self.render_chat_full();
+            }
+            page::NewMenuAction::ForkAcpSession => {
+                if busy {
+                    return;
+                }
+                let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
+                else {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "No active ACP session to fork.".to_owned(),
+                        UiLocale::Zh => "当前没有可派生的 ACP 会话。".to_owned(),
+                    });
+                    self.render_chat_full();
+                    return;
+                };
+                let cwd = self
+                    .workspace_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|dir| dir.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| ".".to_owned());
+                if !self.acp_fork_session(session_id, cwd) {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "This ACP agent does not support session/fork.".to_owned(),
+                        UiLocale::Zh => "当前 ACP agent 不支持 session/fork。".to_owned(),
+                    });
+                    self.render_chat_full();
+                }
             }
             page::NewMenuAction::Authenticate(_) => {
                 self.start_acp_auth();
@@ -3356,6 +3388,7 @@ impl Engine {
             return;
         };
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         tokio::spawn(async move {
             let result = client
                 .chat_stream(&cfg, &api_key, &messages, None, None, |_| {})
@@ -3363,6 +3396,7 @@ impl Engine {
                 .map(|turn| turn.content)
                 .map_err(|err| format!("{}: {}", err.short_label(), err.detail()));
             let _ = tx.send(WorkerEvent::NextEdit {
+                tab_id,
                 document,
                 revision,
                 before,
