@@ -73,6 +73,8 @@ pub struct SessionTabView {
     pub title: String,
     pub active: bool,
     pub streaming: bool,
+    /// Waiting for a tool/permission approval.
+    pub attention: bool,
 }
 
 /// One stored ACP session shown in the top-right menu.
@@ -741,12 +743,19 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         let mut row = Vec::new();
         for tab in opts.session_tabs {
             let title = clip_chars(&tab.title, 24);
-            let label = if tab.streaming {
+            let label = if tab.attention {
+                format!("! {title}")
+            } else if tab.streaming {
                 format!("● {title}")
             } else {
                 title.clone()
             };
-            let tip = if tab.streaming {
+            let tip = if tab.attention {
+                match locale {
+                    UiLocale::En => format!("{} · waiting for approval", tab.title),
+                    UiLocale::Zh => format!("{} · 等待审批", tab.title),
+                }
+            } else if tab.streaming {
                 match locale {
                     UiLocale::En => format!("{} · running", tab.title),
                     UiLocale::Zh => format!("{} · 运行中", tab.title),
@@ -5267,12 +5276,14 @@ mod tests {
                 title: "Main chat".into(),
                 active: true,
                 streaming: true,
+                attention: false,
             },
             SessionTabView {
                 id: 2,
                 title: "Other".into(),
                 active: false,
                 streaming: false,
+                attention: false,
             },
         ];
         let mut opts = base_opts("m", UiLocale::En);
@@ -5286,8 +5297,17 @@ mod tests {
         assert!(text.contains("● Main chat"), "{text}");
         assert!(text.contains("\"primary\":true"), "{text}");
 
+        let mut attention = tabs.clone();
+        attention[0].streaming = false;
+        attention[0].attention = true;
+        opts.session_tabs = &attention;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("! Main chat"), "{text}");
+        assert!(text.contains("waiting for approval"), "{text}");
+
         let mut history = tabs.clone();
         history[0].streaming = false;
+        history[0].attention = false;
         opts.session_tabs = &history;
         opts.history_mode = true;
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();

@@ -1202,6 +1202,15 @@ fn default_history_path() -> PathBuf {
     base.join("winc-complete").join("chat-history.json")
 }
 
+/// Path of the persisted open-tab layout (ordered tabs, active tab, per-tab Chat/Agent mode).
+/// Derived from the chat history path so test/isolated history paths stay isolated too.
+pub fn tabs_state_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("WINC_COMPLETE_TABS_STATE").filter(|s| !s.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    default_history_path().with_extension("tabs.json")
+}
+
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

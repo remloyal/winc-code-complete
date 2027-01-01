@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -331,6 +332,23 @@ impl SessionStats {
     }
 }
 
+/// Persisted layout of open session tabs across plugin restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredTabsState {
+    #[serde(default)]
+    tabs: Vec<StoredTabState>,
+    #[serde(default)]
+    active_tab_id: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredTabState {
+    id: u64,
+    conversation_id: u64,
+    #[serde(default)]
+    agent_mode: bool,
+}
+
 pub struct Engine {
     rpc: RpcSender,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -401,7 +419,7 @@ impl Engine {
         fim: FimClient,
         worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> Self {
-        Self {
+        let mut engine = Self {
             rpc,
             worker_tx,
             fim,
@@ -450,7 +468,9 @@ impl Engine {
             terminal_poll_at: None,
             mcp_poll_at: None,
             exit: false,
-        }
+        };
+        engine.restore_tabs_state();
+        engine
     }
 
     pub fn should_exit(&self) -> bool {
@@ -469,6 +489,121 @@ impl Engine {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
         id
+    }
+
+    /// Restores the saved open-tab layout after the plugin history has loaded. Tabs whose
+    /// conversation no longer exists are dropped; an empty/invalid state keeps the default tab.
+    fn restore_tabs_state(&mut self) {
+        let path = crate::chat::session::tabs_state_path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(state) = serde_json::from_str::<StoredTabsState>(&text) else {
+            log_warn!("ignoring invalid tab state file {}", path.display());
+            return;
+        };
+        let mut valid: Vec<StoredTabState> = Vec::new();
+        for tab in state.tabs {
+            if tab.id == 0
+                || valid
+                    .iter()
+                    .any(|existing| existing.id == tab.id || existing.conversation_id == tab.conversation_id)
+            {
+                continue;
+            }
+            if self
+                .chat
+                .session
+                .conversations
+                .iter()
+                .any(|conversation| conversation.id == tab.conversation_id)
+            {
+                valid.push(tab);
+            }
+        }
+        if valid.is_empty() {
+            return;
+        }
+        let active_index = valid
+            .iter()
+            .position(|tab| tab.id == state.active_tab_id)
+            .unwrap_or(valid.len() - 1);
+        let active_id = valid[active_index].id;
+        let active_conversation = valid[active_index].conversation_id;
+        let active_mode = valid[active_index].agent_mode;
+        self.chat.session.apply_ui_state(Default::default());
+        if !self.chat.session.activate_conversation(active_conversation) {
+            return;
+        }
+        self.chat.tab = crate::chat::TabState::default();
+        self.chat.tab.agent_mode = active_mode;
+        self.active_tab_id = active_id;
+        self.tab_order = valid.iter().map(|tab| tab.id).collect();
+        self.tabs = valid
+            .into_iter()
+            .filter(|tab| tab.id != active_id)
+            .map(|tab| OpenTab {
+                id: tab.id,
+                conversation_id: tab.conversation_id,
+                tab: crate::chat::TabState {
+                    agent_mode: tab.agent_mode,
+                    ..Default::default()
+                },
+                ui: crate::chat::session::SessionUiState::default(),
+            })
+            .collect();
+        self.next_tab_id = self
+            .tab_order
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .wrapping_add(1)
+            .max(2);
+        log_debug!(
+            "restored {} open tab(s), active={}",
+            self.tab_order.len(),
+            self.active_tab_id
+        );
+    }
+
+    /// Persists the ordered open tabs, active tab and per-tab Chat/Agent mode.
+    pub(super) fn save_tabs_state(&self) {
+        let mut tabs = Vec::new();
+        for id in &self.tab_order {
+            if *id == self.active_tab_id {
+                tabs.push(StoredTabState {
+                    id: *id,
+                    conversation_id: self.chat.session.active_conversation_id(),
+                    agent_mode: self.chat.agent_mode,
+                });
+            } else if let Some(tab) = self.tabs.iter().find(|tab| tab.id == *id) {
+                tabs.push(StoredTabState {
+                    id: tab.id,
+                    conversation_id: tab.conversation_id,
+                    agent_mode: tab.tab.agent_mode,
+                });
+            }
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        let state = StoredTabsState {
+            tabs,
+            active_tab_id: self.active_tab_id,
+        };
+        let path = crate::chat::session::tabs_state_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match serde_json::to_string(&state) {
+            Ok(text) => {
+                if let Err(err) = std::fs::write(&path, text) {
+                    log_warn!("failed to save tab state {}: {}", path.display(), err);
+                }
+            }
+            Err(err) => log_warn!("failed to serialize tab state: {}", err),
+        }
     }
 
     fn conversation_title(&self, conversation_id: u64) -> String {
@@ -616,6 +751,8 @@ impl Engine {
                         streaming: self.chat.session.streaming
                             || self.chat.agent_turn_active
                             || self.chat.acp_prewarm_seq.is_some(),
+                        attention: self.chat.pending_approval.is_some()
+                            || self.chat.acp_permission.is_some(),
                     })
                 } else {
                     self.tabs
@@ -628,6 +765,8 @@ impl Engine {
                             streaming: tab.ui.streaming
                                 || tab.tab.agent_turn_active
                                 || tab.tab.acp_prewarm_seq.is_some(),
+                            attention: tab.tab.pending_approval.is_some()
+                                || tab.tab.acp_permission.is_some(),
                         })
                 }
             })
@@ -649,6 +788,7 @@ impl Engine {
         self.load_active_tab(target);
         self.clear_ui_modes();
         self.chat.session.save();
+        self.save_tabs_state();
         self.sync_acp_view();
         self.render_chat_full();
         if self.chat.open {
@@ -731,6 +871,7 @@ impl Engine {
         self.chat.tab = crate::chat::TabState::default();
         self.chat.tab.agent_mode = agent_mode;
         self.clear_ui_modes();
+        self.save_tabs_state();
         self.sync_acp_view();
         self.render_chat_full();
         if self.chat.open {
@@ -760,6 +901,7 @@ impl Engine {
         self.chat.tab = crate::chat::TabState::default();
         self.chat.tab.agent_mode = agent_mode;
         self.clear_ui_modes();
+        self.save_tabs_state();
         self.sync_acp_view();
         self.render_chat_full();
         if self.chat.open {
@@ -805,6 +947,7 @@ impl Engine {
             self.chat.tab = crate::chat::TabState::default();
             self.chat.tab.agent_mode = agent_mode;
             self.clear_ui_modes();
+            self.save_tabs_state();
             self.sync_acp_view();
             self.render_chat_full();
             if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp
@@ -825,6 +968,7 @@ impl Engine {
             .apply_ui_state(crate::chat::session::SessionUiState::default());
         self.chat.session.activate_conversation(conversation_id);
         self.clear_ui_modes();
+        self.save_tabs_state();
         self.sync_acp_view();
         self.render_chat_full();
         if self.chat.open {
@@ -961,6 +1105,7 @@ impl Engine {
                     self.load_active_tab(target);
                 }
             }
+            self.save_tabs_state();
             self.sync_acp_view();
             self.render_chat_full();
             if self.chat.open && !self.chat.history_mode && !self.chat.settings_mode {
@@ -978,6 +1123,7 @@ impl Engine {
             self.stop_inactive_tab_resources(&mut tab);
             self.pending.retain(|_, entry| entry.tab_id != tab_id);
             self.tab_order.retain(|id| *id != tab_id);
+            self.save_tabs_state();
             self.render_chat_full();
         }
     }

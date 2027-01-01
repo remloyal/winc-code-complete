@@ -331,6 +331,11 @@ impl Engine {
                 page::set_chat_search(false, String::new());
                 self.refresh_chat_commands();
                 self.render_chat_full();
+                if self.chat.agent_mode
+                    && self.config.agent_backend == crate::config::AgentBackend::Acp
+                {
+                    self.prewarm_acp();
+                }
                 true
             }
             "winc/pageClosed"
@@ -1178,6 +1183,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.agent_mode = !self.chat.agent_mode;
+                self.save_tabs_state();
                 self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;

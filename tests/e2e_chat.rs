@@ -19,6 +19,7 @@ struct HostClient {
     requests: Vec<Value>,
     methods_seen: Vec<String>,
     set_inputs: Vec<String>,
+    history_path: std::path::PathBuf,
     settings_path: std::path::PathBuf,
     secret_value: Option<String>,
     choose_file_path: Option<String>,
@@ -30,6 +31,15 @@ struct HostClient {
 
 impl HostClient {
     async fn spawn(tag: &str) -> Self {
+        Self::spawn_inner(tag, false).await
+    }
+
+    /// Spawns a fresh plugin using the history and tab-state files left by an earlier host.
+    async fn spawn_existing(tag: &str) -> Self {
+        Self::spawn_inner(tag, true).await
+    }
+
+    async fn spawn_inner(tag: &str, keep_history_and_tabs: bool) -> Self {
         let stderr_cfg = if std::env::var_os("CHAT_E2E_TRACE").is_some() {
             Stdio::inherit()
         } else {
@@ -40,7 +50,10 @@ impl HostClient {
             std::process::id()
         ));
         let settings_path = history_path.with_extension("panel.json");
-        let _ = std::fs::remove_file(&history_path);
+        if !keep_history_and_tabs {
+            let _ = std::fs::remove_file(&history_path);
+            let _ = std::fs::remove_file(history_path.with_extension("tabs.json"));
+        }
         let _ = std::fs::remove_file(&settings_path);
         let embeddings_path = history_path.with_extension("embeddings.json");
         let _ = std::fs::remove_file(&embeddings_path);
@@ -62,6 +75,7 @@ impl HostClient {
             requests: Vec::new(),
             methods_seen: Vec::new(),
             set_inputs: Vec::new(),
+            history_path,
             settings_path,
             secret_value: None,
             choose_file_path: None,
@@ -5391,4 +5405,176 @@ async fn e2e_chat_multiple_tabs_preserve_drafts_and_background_stream() {
     assert!(status.success(), "plugin exited with {status}");
     server.abort();
     let _ = std::fs::remove_file(host.settings_path);
+}
+
+#[tokio::test]
+async fn e2e_chat_open_tabs_restore_after_restart() {
+    let tag = "persist_tabs";
+    let mut host = HostClient::spawn(tag).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "autoContext": false
+            },
+            "workspace": { "path": "C:/tmp/proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    // Second tab goes to Agent mode while the first stays in Chat mode.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_new" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "session_tab:2")
+                .is_some_and(|node| node["primary"] == true)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && find_node(nodes, "session_tab:2")
+                .is_some_and(|node| node["primary"] == true)
+    })
+    .await;
+    let tabs_path = host.history_path.with_extension("tabs.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&tabs_path).unwrap())
+        .expect("tab state should be saved");
+    assert_eq!(saved["tabs"].as_array().map(Vec::len), Some(2), "{saved}");
+    assert_eq!(saved["active_tab_id"], json!(2), "{saved}");
+    assert_eq!(saved["tabs"][1]["agent_mode"], json!(true), "{saved}");
+    assert_eq!(saved["tabs"][0]["agent_mode"], json!(false), "{saved}");
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let history_path = host.history_path.clone();
+    let settings_path = host.settings_path.clone();
+
+    // A fresh plugin process restores the ordered tabs, active tab and per-tab mode.
+    let mut host = HostClient::spawn_existing(tag).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "autoContext": false
+            },
+            "workspace": { "path": "C:/tmp/proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let restored = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1").is_some()
+                && find_node(nodes, "session_tab:2").is_some()
+                && find_node(nodes, "session_tab:2")
+                    .is_some_and(|node| node["primary"] == true)
+                && text.contains("New chat #1")
+                && text.contains("New chat #2")
+                && text.contains("Mode: Agent")
+        })
+        .await;
+    assert!(
+        restored.to_string().contains("session_tab:1"),
+        "{restored}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "session_tab:1")
+                .is_some_and(|node| node["primary"] == true)
+            && msg.to_string().contains("Mode: Chat")
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = std::fs::remove_file(history_path);
+    let _ = std::fs::remove_file(tabs_path);
+    let _ = std::fs::remove_file(settings_path);
 }

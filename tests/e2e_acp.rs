@@ -288,6 +288,12 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
     let approval_text = approval.to_string();
     assert!(approval_text.contains("tool_deny"), "{approval_text}");
     assert!(approval_text.contains("cargo test"), "{approval_text}");
+    let waiting_tab = find_node(&approval["params"]["nodes"], "session_tab:1")
+        .expect("session tab while waiting for approval");
+    assert!(
+        waiting_tab["text"].as_str().unwrap_or("").starts_with("! "),
+        "tab should show an attention marker while waiting for approval: {waiting_tab}"
+    );
 
     host.send(json!({
         "jsonrpc": "2.0",
@@ -316,6 +322,12 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
     assert!(done_text.contains("Wrote file."), "{done_text}");
     assert!(done_text.contains("Read: fn main() {}."), "{done_text}");
     assert!(done_text.contains("acp_written.txt"), "{done_text}");
+    let done_tab = find_node(&done["params"]["nodes"], "session_tab:1")
+        .expect("session tab after approval");
+    assert!(
+        !done_tab["text"].as_str().unwrap_or("").starts_with("! "),
+        "attention marker should clear after approval: {done_tab}"
+    );
 
     let write_req = host
         .requests
