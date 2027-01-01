@@ -470,6 +470,8 @@ pub struct SavedPanelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_init_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -514,6 +516,7 @@ impl SavedPanelSettings {
             && self.agent_backend.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
+            && self.acp_init_command.is_none()
             && self.context_size.is_none()
             && self.template.is_none()
             && self.multiline.is_none()
@@ -589,6 +592,9 @@ impl SavedPanelSettings {
         }
         if let Some(value) = &self.acp_command {
             config.acp_command = value.trim().to_owned();
+        }
+        if let Some(value) = &self.acp_init_command {
+            config.acp_init_command = value.trim().to_owned();
         }
         if let Some(value) = &self.context_size {
             config.context_size = ContextSize::parse(value);
@@ -732,6 +738,7 @@ pub struct SettingsDraft {
     pub agent_backend: String,
     pub acp_agent: String,
     pub acp_command: String,
+    pub acp_init_command: String,
     pub context_size: String,
     pub template: String,
     pub multiline: String,
@@ -791,6 +798,7 @@ impl SettingsDraft {
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
+            acp_init_command: config.acp_init_command.clone(),
             context_size: config.context_size.as_str().to_owned(),
             template: config.template.clone(),
             multiline: config.multiline.as_str().to_owned(),
@@ -817,6 +825,7 @@ impl SettingsDraft {
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
+        config.acp_init_command = self.acp_init_command.trim().to_owned();
         config.context_size = ContextSize::parse(&self.context_size);
         config.template = normalize_template(&self.template);
         config.multiline = MultilineMode::parse(&self.multiline);
@@ -882,6 +891,7 @@ impl SettingsDraft {
                 (agent != base_agent).then_some(agent)
             },
             acp_command: diff_str(&self.acp_command, &base.acp_command),
+            acp_init_command: diff_str(&self.acp_init_command, &base.acp_init_command),
             context_size: (context_size != base.context_size)
                 .then(|| context_size.as_str().to_owned()),
             template: (template != normalize_template(&base.template)).then_some(template),
@@ -1182,6 +1192,7 @@ mod tests {
         draft.auto_context = false;
         draft.agent_backend = "acp".into();
         draft.acp_command = "my-agent --acp".into();
+        draft.acp_init_command = "fnm use 26".into();
         let overrides = draft.to_overrides(&base);
         assert!(overrides.provider_profiles.is_some());
         assert_eq!(overrides.active_profile.as_deref(), Some("p1"));
@@ -1189,6 +1200,7 @@ mod tests {
         assert_eq!(overrides.auto_context, Some(false));
         assert_eq!(overrides.agent_backend.as_deref(), Some("acp"));
         assert_eq!(overrides.acp_command.as_deref(), Some("my-agent --acp"));
+        assert_eq!(overrides.acp_init_command.as_deref(), Some("fnm use 26"));
         assert!(overrides.provider.is_none());
         assert!(overrides.base_url.is_none());
         assert!(overrides.rules_file.is_none());
@@ -1203,6 +1215,7 @@ mod tests {
         assert!(!merged.auto_context);
         assert_eq!(merged.agent_backend, AgentBackend::Acp);
         assert_eq!(merged.acp_command, "my-agent --acp");
+        assert_eq!(merged.acp_init_command, "fnm use 26");
         // Untouched fields keep the Winc settings.
         assert_eq!(merged.rules_file, base.rules_file);
     }

@@ -468,6 +468,22 @@ fn muted_text(text: &str) -> Value {
     json!({ "type": "text", "muted": true, "text": text })
 }
 
+fn error_text(text: &str) -> Value {
+    if text.contains('\n') {
+        json!({ "type": "text", "tone": "error", "mono": true, "text": text })
+    } else {
+        json!({ "type": "text", "tone": "error", "text": text })
+    }
+}
+
+fn notice_text(text: &str) -> Value {
+    if text.contains('\n') {
+        json!({ "type": "text", "muted": true, "mono": true, "text": text })
+    } else {
+        muted_text(text)
+    }
+}
+
 fn bold_text(text: &str) -> Value {
     json!({ "type": "text", "spans": [{ "text": text, "bold": true }] })
 }
@@ -1248,14 +1264,10 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         }),
     ];
     if let Some(err) = &session.last_error {
-        settings_header.push(json!({
-            "type": "text",
-            "tone": "error",
-            "text": truncate_label(err, 400)
-        }));
+        settings_header.push(error_text(err));
     }
     if let Some(notice) = &session.notice {
-        settings_header.push(muted_text(&truncate_label(notice, 300)));
+        settings_header.push(notice_text(notice));
     }
     children.push(json!({
         "type": "box",
@@ -1756,7 +1768,7 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
             test_children.push(json!({
                 "type": "text",
                 "tone": "success",
-                "text": truncate_label(&text, 400)
+                "text": text
             }));
         }
         Some(ConnectionTest::Error(err)) => {
@@ -1764,11 +1776,7 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
                 UiLocale::En => format!("Connection failed: {err}"),
                 UiLocale::Zh => format!("连接失败：{err}"),
             };
-            test_children.push(json!({
-                "type": "text",
-                "tone": "error",
-                "text": truncate_label(&text, 600)
-            }));
+            test_children.push(error_text(&text));
         }
         None => {}
     }
@@ -1992,6 +2000,25 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
             Some(match locale {
                 UiLocale::En => "Required for Custom; presets ignore it.",
                 UiLocale::Zh => "自定义时必填；预设会忽略此项。",
+            }),
+        ));
+        agent.push(field_group(
+            match locale {
+                UiLocale::En => "ACP init command (optional)",
+                UiLocale::Zh => "ACP 启动前命令（可选）",
+            },
+            text_input(
+                "set_acp_init_command",
+                &draft.acp_init_command,
+                "fnm use 26",
+            ),
+            Some(match locale {
+                UiLocale::En => {
+                    "Runs in a shell before the agent starts (affects all presets). Supports `{command}`; e.g. `fnm use 26`, `source ~/.nvm/nvm.sh && nvm use 22`, or `set VAR=1`. Use && for multiple commands."
+                }
+                UiLocale::Zh => {
+                    "启动 ACP 前在 Shell 中执行并沿用其环境（对所有预设生效），如 `fnm use 26`、`source ~/.nvm/nvm.sh && nvm use 22`、`set VAR=1`；`{command}` 表示 Agent 命令，多条用 && 连接。"
+                }
             }),
         ));
     }
@@ -3835,14 +3862,10 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     }));
 
     if let Some(err) = &session.last_error {
-        children.push(json!({
-            "type": "text",
-            "tone": "error",
-            "text": truncate_label(err, 400)
-        }));
+        children.push(error_text(err));
     }
     if let Some(notice) = &session.notice {
-        children.push(muted_text(&truncate_label(notice, 200)));
+        children.push(notice_text(notice));
     }
     if session.usage.prompt_tokens + session.usage.completion_tokens > 0 {
         let current = session.current();
@@ -4234,6 +4257,7 @@ mod tests {
         assert!(text.contains("set_auto_title"));
         assert!(text.contains("set_acp_agent"));
         assert!(text.contains("set_acp_command"));
+        assert!(text.contains("set_acp_init_command"));
         assert!(text.contains("mcp_refresh"));
         assert!(text.contains("未连接 MCP 服务器"));
         assert!(text.contains("正在使用页面设置"));
@@ -4323,6 +4347,17 @@ mod tests {
             format_relative_time(now - 2 * 86_400 * 1000, now, UiLocale::En),
             "2d ago"
         );
+    }
+
+    #[test]
+    fn notice_and_error_render_full_multiline_logs_without_truncation() {
+        let mut s = sample_session();
+        s.last_error = Some("ACP agent error (-32099):\ncommand failed\nline three".into());
+        s.notice = Some(format!("stderr:\n{}", "x".repeat(1200)));
+        let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::En))).unwrap();
+        assert!(text.contains("\"mono\":true"), "{text}");
+        assert!(text.contains("command failed\\nline three"), "{text}");
+        assert!(text.contains(&"x".repeat(1200)), "{text}");
     }
 
     #[test]

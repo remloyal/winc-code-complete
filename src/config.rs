@@ -366,6 +366,13 @@ pub fn acp_preset_command(preset: &str) -> Option<String> {
     })
 }
 
+fn acp_init_needs_fnm_env(init: &str) -> bool {
+    let lower = init.to_ascii_lowercase();
+    (lower.contains("fnm use") || lower.contains("fnm.exe use"))
+        && !lower.contains("fnm env")
+        && !lower.contains("fnm exec")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum ConfigIssue {
@@ -403,6 +410,8 @@ pub struct PluginConfig {
     pub acp_agent: String,
     /// Custom ACP agent command line when `acp_agent` is `custom`.
     pub acp_command: String,
+    /// Optional shell command run before starting the ACP agent (supports `{command}`).
+    pub acp_init_command: String,
     /// Optional embedding model for `@codebase` / semantic FIM retrieval (empty = disabled).
     pub embedding_model: String,
     /// Optional embedding endpoint base URL override (defaults to the active provider base).
@@ -449,6 +458,7 @@ impl Default for PluginConfig {
             agent_backend: AgentBackend::Builtin,
             acp_agent: "claude".to_owned(),
             acp_command: String::new(),
+            acp_init_command: String::new(),
             embedding_model: String::new(),
             embedding_base_url: String::new(),
             terminal_context: true,
@@ -593,6 +603,9 @@ impl PluginConfig {
         if let Some(v) = obj.get("acpCommand").and_then(Value::as_str) {
             cfg.acp_command = v.trim().to_owned();
         }
+        if let Some(v) = obj.get("acpInitCommand").and_then(Value::as_str) {
+            cfg.acp_init_command = v.trim().to_owned();
+        }
         if let Some(v) = obj.get("embeddingModel").and_then(Value::as_str) {
             cfg.embedding_model = v.trim().to_owned();
         }
@@ -685,9 +698,44 @@ impl PluginConfig {
         if self.acp_agent == "custom" {
             let command = self.acp_command.trim();
             (!command.is_empty()).then(|| command.to_owned())
+        } else if !self.acp_init_command.trim().is_empty() {
+            // Let the user's init command choose Node/npx from PATH.
+            acp_preset_command_with(&self.acp_agent, &program_on_path, &|args| {
+                format!("npx -y {args}")
+            })
         } else {
             acp_preset_command(&self.acp_agent)
         }
+    }
+
+    /// Effective shell line combining `acp_init_command` with the agent command.
+    pub fn acp_launch_line(&self, command: &str) -> Option<String> {
+        let init = self.acp_init_command.trim();
+        if init.is_empty() {
+            return None;
+        }
+        let joined = init
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let mut line = String::new();
+        if acp_init_needs_fnm_env(&joined) {
+            if cfg!(windows) {
+                line.push_str(r#"(for /f "delims=" %i in ('fnm env --shell cmd') do @%i) && "#);
+            } else {
+                line.push_str(r#"eval "$(fnm env --shell bash)" && "#);
+            }
+        }
+        if joined.contains("{command}") {
+            line.push_str(&joined.replace("{command}", command));
+        } else {
+            line.push_str(&joined);
+            line.push_str(" && ");
+            line.push_str(command);
+        }
+        Some(line)
     }
 
     /// Environment used when launching preset ACP agents: when `npx` is missing from PATH,
@@ -1033,6 +1081,56 @@ mod tests {
         assert!(!PluginConfig::from_settings(&json!({ "autoContext": false })).auto_context);
         assert!(PluginConfig::default().auto_title);
         assert!(!PluginConfig::from_settings(&json!({ "autoTitle": false })).auto_title);
+    }
+
+    #[test]
+    fn parses_acp_init_command_and_builds_launch_line() {
+        let cfg = PluginConfig::from_settings(&json!({
+            "acpAgent": "pi",
+            "acpInitCommand": "  fnm use 26  "
+        }));
+        assert_eq!(cfg.acp_init_command, "fnm use 26");
+        let line = cfg.acp_launch_line("npx -y pi-acp").expect("launch line");
+        if cfg!(windows) {
+            assert!(
+                line.starts_with(r#"(for /f "delims=" %i in ('fnm env --shell cmd') do @%i) && "#),
+                "{line}"
+            );
+        } else {
+            assert!(
+                line.starts_with(r#"eval "$(fnm env --shell bash)" && "#),
+                "{line}"
+            );
+        }
+        assert!(line.ends_with("fnm use 26 && npx -y pi-acp"), "{line}");
+
+        let claude = PluginConfig {
+            acp_agent: "claude".to_owned(),
+            acp_init_command: "fnm use 26".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            claude.acp_command_line().as_deref(),
+            Some("npx -y @agentclientprotocol/claude-agent-acp")
+        );
+
+        let placeholder = PluginConfig {
+            acp_init_command: "set FOO=1 && {command}".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            placeholder.acp_launch_line("agent --acp").as_deref(),
+            Some("set FOO=1 && agent --acp")
+        );
+
+        let explicit = PluginConfig {
+            acp_init_command: r#"eval "$(fnm env)" && fnm use 26"#.to_owned(),
+            ..Default::default()
+        };
+        let line = explicit.acp_launch_line("npx -y pi-acp").unwrap();
+        assert!(!line.contains("fnm env --shell cmd"), "{line}");
+        assert!(line.ends_with("fnm use 26 && npx -y pi-acp"), "{line}");
+        assert!(PluginConfig::default().acp_launch_line("agent").is_none());
     }
 
     #[test]

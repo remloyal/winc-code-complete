@@ -1448,6 +1448,7 @@ impl Engine {
         match id {
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
+            "set_acp_init_command" => self.chat.settings_draft.acp_init_command = value.to_owned(),
             "set_embedding_model" => self.chat.settings_draft.embedding_model = value.to_owned(),
             "set_embedding_base_url" => {
                 self.chat.settings_draft.embedding_base_url = value.to_owned()
@@ -3790,6 +3791,7 @@ impl Engine {
         for (id, value) in [
             ("set_rules_file", draft.rules_file.as_str()),
             ("set_acp_command", draft.acp_command.as_str()),
+            ("set_acp_init_command", draft.acp_init_command.as_str()),
             ("set_embedding_model", draft.embedding_model.as_str()),
             ("set_embedding_base_url", draft.embedding_base_url.as_str()),
             ("set_config_file", draft.config_file.as_str()),

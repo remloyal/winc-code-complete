@@ -23,7 +23,7 @@ pub const INTERNAL: i64 = -32603;
 pub const AUTH_REQUIRED: i64 = -32001;
 /// The code of the error of a request cut short by the end of the agent process.
 pub const CLOSED: i64 = -32099;
-const STDERR_TAIL: usize = 4000;
+const STDERR_TAIL: usize = 64 * 1024;
 const MAX_STDOUT_LINE: usize = 64 << 20;
 const MAX_STDERR_LINE: usize = 64 << 10;
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
@@ -101,6 +101,8 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Arguments appended verbatim on Windows (for `cmd /C` command lines with quotes).
+    pub raw_args: Vec<String>,
 }
 
 type Waiting = Sender<Result<Value, AcpError>>;
@@ -183,11 +185,15 @@ impl Connection {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            let _ = &launch.raw_args;
             command.process_group(0);
         }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            for raw in &launch.raw_args {
+                command.raw_arg(raw);
+            }
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
@@ -1203,6 +1209,7 @@ pub fn launch_for_command(command: &str) -> Result<Launch, String> {
                 program: "cmd".to_owned(),
                 args: vec!["/C".to_owned(), command.to_owned()],
                 env: Vec::new(),
+                raw_args: Vec::new(),
             });
         }
     }
@@ -1210,7 +1217,31 @@ pub fn launch_for_command(command: &str) -> Result<Launch, String> {
         program: program.clone(),
         args: words[1..].to_vec(),
         env: Vec::new(),
+        raw_args: Vec::new(),
     })
+}
+
+/// Builds a shell launch for a full command line (used for ACP init commands, which may
+/// contain shell syntax and quotes).
+pub fn launch_for_shell_line(line: &str) -> Launch {
+    #[cfg(windows)]
+    {
+        Launch {
+            program: "cmd".to_owned(),
+            args: vec!["/C".to_owned()],
+            env: Vec::new(),
+            raw_args: vec![line.to_owned()],
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Launch {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), line.to_owned()],
+            env: Vec::new(),
+            raw_args: Vec::new(),
+        }
+    }
 }
 
 /// Builds a process launch from an explicit program and argument list, applying the same
@@ -1240,6 +1271,7 @@ pub fn launch_for_program(
                 program: "cmd".to_owned(),
                 args: vec!["/C".to_owned(), line],
                 env,
+                raw_args: Vec::new(),
             });
         }
     }
@@ -1247,6 +1279,7 @@ pub fn launch_for_program(
         program: program.to_owned(),
         args: args.to_vec(),
         env,
+        raw_args: Vec::new(),
     })
 }
 
