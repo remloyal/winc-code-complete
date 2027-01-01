@@ -1583,6 +1583,11 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     let first_text = first.to_string();
     assert!(first_text.contains("\"id\":\"bar_policy\""), "{first_text}");
     assert!(first_text.contains("\"id\":\"settings\""), "{first_text}");
+    assert!(
+        first_text.contains("\"id\":\"quick_model\""),
+        "{first_text}"
+    );
+    assert!(first_text.contains("Manage models…"), "{first_text}");
 
     // Open the in-page settings view.
     host.send(json!({
@@ -1767,6 +1772,22 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
         serde_json::from_str(&std::fs::read_to_string(&host.settings_path).unwrap()).unwrap();
     assert_eq!(saved["approval_policy"], "edits");
     assert!(saved.get("chat_model").is_none(), "{saved}");
+
+    // The single-model quick selector is still visible; its final entry opens model settings.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "quick_model", "property": "value", "value": 1 }
+    }))
+    .await;
+    let manage = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("settings_form")
+                && msg.to_string().contains("settings_tab:0")
+        })
+        .await;
+    assert!(manage.to_string().contains("prof:0:chat"), "{manage}");
 
     let _ = std::fs::remove_file(&host.settings_path);
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

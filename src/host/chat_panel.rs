@@ -3328,6 +3328,21 @@ impl Engine {
         }
     }
 
+    fn open_model_settings(&mut self) {
+        self.chat.settings_mode = true;
+        self.chat.history_mode = false;
+        self.chat.settings_tab = 0;
+        self.chat.settings_draft =
+            SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
+        self.chat.connection_test = None;
+        self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = None;
+        self.chat.session.last_error = None;
+        self.chat.session.notice = None;
+        self.render_chat_full();
+    }
+
     fn apply_quick_model_choice(&mut self, index: usize) {
         if self.chat.session.streaming {
             return;
@@ -3335,6 +3350,12 @@ impl Engine {
         let mut draft =
             SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
         let choices = panel_settings::quick_model_choices(&draft.profiles);
+        if index >= choices.len() {
+            if index == choices.len() {
+                self.open_model_settings();
+            }
+            return;
+        }
         let Some(choice) = choices.get(index).cloned() else {
             return;
         };

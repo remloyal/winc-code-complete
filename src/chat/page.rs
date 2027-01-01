@@ -3588,8 +3588,8 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let has_acp_controls = !acp_controls.is_empty();
     actions.append(&mut acp_controls);
     if !has_acp_controls {
-        if opts.quick_models.len() > 1 {
-            let options: Vec<Value> = opts
+        if !opts.quick_models.is_empty() {
+            let mut options: Vec<Value> = opts
                 .quick_models
                 .iter()
                 .map(|choice| {
@@ -3600,6 +3600,12 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                     })
                 })
                 .collect();
+            options.push(json!({
+                "label": match locale {
+                    UiLocale::En => "Manage models…",
+                    UiLocale::Zh => "管理模型…",
+                }
+            }));
             let mut quick_select = json!({
                 "type": "select",
                 "id": "quick_model",
@@ -3609,8 +3615,8 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 "compact": true,
                 "opens": "up",
                 "tooltip": match locale {
-                    UiLocale::En => "Quick switch model / provider",
-                    UiLocale::Zh => "快速切换模型 / 服务商",
+                    UiLocale::En => "Quick switch model / manage models",
+                    UiLocale::Zh => "快速切换模型 / 管理模型",
                 }
             });
             quick_select["disabled"] = json!(session.streaming);
@@ -4040,6 +4046,13 @@ mod tests {
         let mut opts = base_opts("m", UiLocale::Zh);
         opts.reasoning_levels = &levels;
         opts.reasoning_effort = Some("high-api");
+        let quick = vec![QuickModelChoice {
+            profile_id: "p1".into(),
+            profile_name: "Service".into(),
+            model_id: "group/model".into(),
+            label: "Model One · group/model".into(),
+        }];
+        opts.quick_models = &quick;
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
         assert!(text.contains("\"id\":\"reasoning_effort\""), "{text}");
         assert!(
@@ -4047,6 +4060,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\"value\":2"), "{text}");
+        assert!(text.contains("\"id\":\"quick_model\""), "{text}");
+        assert!(text.contains("Model One · group/model"), "{text}");
+        assert!(text.contains("管理模型…"), "{text}");
 
         opts.reasoning_levels = &[];
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
