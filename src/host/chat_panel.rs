@@ -30,7 +30,10 @@ use crate::i18n::UiLocale;
 use crate::rpc::Position;
 use crate::{log_debug, log_warn};
 
-use super::{AgentLspKind, Engine, PendingRpcEntry, PendingRpcRequest, StagedPatchWrite};
+use super::{
+    AgentLspKind, BackgroundTerminalAction, Engine, PendingRpcEntry, PendingRpcRequest,
+    StagedPatchWrite,
+};
 
 enum DirectPatchAction {
     Delete {
@@ -683,6 +686,9 @@ impl Engine {
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
+            PendingRpcRequest::BackgroundTerminalControl { id, action } => {
+                self.on_background_terminal_control(id, action, msg);
+            }
             PendingRpcRequest::AgentDiff => {
                 if let Some(err) = msg.get("error") {
                     let detail = err
@@ -1057,7 +1063,28 @@ impl Engine {
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
             _ => {
-                if let Some(idx_str) = id.strip_prefix("apply:") {
+                if let Some(id_str) = id.strip_prefix("term_show:") {
+                    if let Ok(terminal_id) = id_str.parse::<u64>() {
+                        self.background_terminal_control(
+                            terminal_id,
+                            BackgroundTerminalAction::Show,
+                        );
+                    }
+                } else if let Some(id_str) = id.strip_prefix("term_kill:") {
+                    if let Ok(terminal_id) = id_str.parse::<u64>() {
+                        self.background_terminal_control(
+                            terminal_id,
+                            BackgroundTerminalAction::Kill,
+                        );
+                    }
+                } else if let Some(id_str) = id.strip_prefix("term_close:") {
+                    if let Ok(terminal_id) = id_str.parse::<u64>() {
+                        self.background_terminal_control(
+                            terminal_id,
+                            BackgroundTerminalAction::Close,
+                        );
+                    }
+                } else if let Some(idx_str) = id.strip_prefix("apply:") {
                     if let Ok(idx) = idx_str.parse::<usize>() {
                         self.start_apply_code(idx);
                     }
@@ -3429,6 +3456,7 @@ impl Engine {
             reasoning_effort,
             connection_test,
             todo_items: &self.chat.todo_items,
+            background_terminals: &self.chat.background_terminals,
             pricing_overrides: &pricing_overrides,
             acp_menu: Some(&acp_menu),
             workspace_root: self.workspace_root.as_deref(),
@@ -3478,6 +3506,7 @@ impl Engine {
             pending,
             &self.chat.edited_paths,
             &self.chat.todo_items,
+            &self.chat.background_terminals,
             &label,
             &pricing_overrides,
         );
@@ -4760,6 +4789,8 @@ impl Engine {
         self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;
         self.chat.pending_apply_target = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
         let stopped = self.chat.session.stop_stream();
         if stopped || was_active {
             self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
@@ -6152,6 +6183,78 @@ impl Engine {
             },
         );
         self.rpc.request(id, "winc/run", params);
+    }
+
+    fn background_terminal_control(&mut self, id: u64, action: BackgroundTerminalAction) {
+        if !self
+            .chat
+            .background_terminals
+            .iter()
+            .any(|(terminal_id, _)| *terminal_id == id)
+        {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!("Background terminal #{id} is no longer tracked."),
+                UiLocale::Zh => format!("后台终端 #{id} 已不在跟踪列表中。"),
+            });
+            self.render_chat_full();
+            return;
+        }
+        let method = match action {
+            BackgroundTerminalAction::Show => "winc/showTerminal",
+            BackgroundTerminalAction::Kill => "winc/killTerminal",
+            BackgroundTerminalAction::Close => "winc/closeTerminal",
+        };
+        let request_id = self.alloc_id();
+        self.pending.insert(
+            request_id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                request: PendingRpcRequest::BackgroundTerminalControl { id, action },
+            },
+        );
+        self.rpc.request(request_id, method, json!({ "id": id }));
+    }
+
+    fn on_background_terminal_control(
+        &mut self,
+        id: u64,
+        action: BackgroundTerminalAction,
+        msg: &Value,
+    ) {
+        let error = msg
+            .get("error")
+            .and_then(|err| err.get("message"))
+            .and_then(Value::as_str);
+        let notice = if let Some(err) = error {
+            match self.locale {
+                UiLocale::En => format!("Terminal #{id} action failed: {err}"),
+                UiLocale::Zh => format!("终端 #{id} 操作失败：{err}"),
+            }
+        } else {
+            match action {
+                BackgroundTerminalAction::Show => match self.locale {
+                    UiLocale::En => format!("Showing terminal #{id}."),
+                    UiLocale::Zh => format!("已显示终端 #{id}。"),
+                },
+                BackgroundTerminalAction::Kill => match self.locale {
+                    UiLocale::En => format!("Kill requested for terminal #{id}."),
+                    UiLocale::Zh => format!("已请求终止终端 #{id}。"),
+                },
+                BackgroundTerminalAction::Close => {
+                    self.chat
+                        .background_terminals
+                        .retain(|(terminal_id, _)| *terminal_id != id);
+                    match self.locale {
+                        UiLocale::En => format!("Closed terminal #{id}."),
+                        UiLocale::Zh => format!("已关闭终端 #{id}。"),
+                    }
+                }
+            }
+        };
+        self.chat.session.notice = Some(notice);
+        if self.chat.open {
+            self.render_chat_full();
+        }
     }
 
     fn execute_background_command_tool(&mut self, call: ToolCall, args: Value) {

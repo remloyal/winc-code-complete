@@ -94,6 +94,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `search_codebase` | 自动 | 使用嵌入索引对工作区片段做语义检索；未配置 `embeddingModel` 时回退文本搜索 |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（把该工具保存到全局 `alwaysAllowTools` 覆盖列表，新对话同样自动允许）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
+- `run_background_command` 启动的后台终端会显示在对话顶部的 **后台命令** 卡片中，列出 `#id 命令` 及 **显示** / **终止** / **关闭** 按钮（对应 `winc/showTerminal` / `winc/killTerminal` / `winc/closeTerminal`）；点击 **关闭** 后会从跟踪列表移除。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
 - 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/暂存后的对比）、**保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`），以及每块修改摘要和独立的 **撤销此块** 按钮。撤销某块会用其余修改重建暂存文件并重新写入（差异视图同步更新）；撤销最后一块时会用 `winc/rejectChanges` 取消该文件暂存（新建文件则被丢弃）。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
@@ -135,7 +136,7 @@ globs: ["src/**/*.rs", "tests/**"]
 - 用 `acpAgent` 选择预设：`claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`codex`（`npx -y @agentclientprotocol/codex-acp`）、`gemini`（`npx -y @google/gemini-cli --acp`）、`cline`（`npx -y cline --acp`）、`qwen`（`npx -y @qwen-code/qwen-code --acp`）；或选 `custom` 并在 `acpCommand` 填写自定义命令行（如 `my-agent --acp`）。预设需要 `PATH` 中有 `npx`；Agent 自行完成模型登录，不使用插件密钥。
 - Agent 进程在首次 Agent 提问时启动，同一会话跨轮复用；在新建/清空、切换对话或模式、设置变更、工作区切换、Agent 退出或点击停止（发送 `session/cancel`）时重置。
 - 右上角 **＋** 菜单可直接切换到 ACP 预设（Claude Code、Codex、Gemini CLI、Cline、Qwen Code、自定义 ACP）或切回内置 Agent，无需进入设置；并管理 ACP 会话：**新建 ACP 对话**、刷新 `session/list`（分页时提供 **加载更多 ACP 会话**）、加载/恢复已存会话、关闭/删除当前会话，以及 Agent 声明认证方式时的 `authenticate` 登录。工作区 `.winc-complete/mcp.json`（回退 `.mcp.json`）配置的 MCP 服务器会作为 `mcpServers` 随 `session/new`/`session/load`/`session/resume` 转发。`usage_update` 在面板底部显示为 `ACP 用量：used / size Token（pct%）`（含可选费用）。
-- 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、`session/load`/`resume` 回放的 `user_message_chunk` 用户消息、工具调用（`tool_call`、`tool_call_update`）、计划、模式/配置选项（`session/set_mode`、`session/set_config_option`）、用量更新与可用命令。认证相关错误会显示 `ACP agent 需要登录认证——请点击右上角 + → ACP 登录认证。`，登录后会在已有连接上重新创建会话继续对话。
+- 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、`session/load`/`resume` 回放的 `user_message_chunk` 用户消息、工具调用（`tool_call`、`tool_call_update`）、计划、模式/配置选项（`session/set_mode`、`session/set_config_option`）、用量更新与可用命令。认证相关错误会显示 `ACP agent 需要登录认证——请点击右上角 + → ACP 登录认证。`；登录成功后会保留原提示词并自动重试一次上一条因认证失败的消息（提示显示 `— 正在重试上一条消息…`）。
 - `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
 - `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。客户端终端能力已支持（`terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill`、`terminal/release`，通过 `terminal: true` 声明），cwd 限制在工作区内、带输出字节上限并在重置/停止时清理；其他客户端方法返回 `method not found`。`$/cancel_request` 会关闭待处理权限卡片并回复 `cancelled`。
 

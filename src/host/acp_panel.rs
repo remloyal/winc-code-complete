@@ -596,6 +596,8 @@ impl Engine {
         self.chat.pending_models_profile = None;
         self.chat.agent_in_flight.clear();
         self.chat.acp_resume_candidate = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
         page::set_chat_search(false, String::new());
         cleanup_all_terminals();
         page::set_acp_view(None);
@@ -637,6 +639,8 @@ impl Engine {
         self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;
         self.chat.pending_apply_target = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
         self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.thought.clear();
@@ -996,6 +1000,33 @@ impl Engine {
         true
     }
 
+    /// Re-sends the ACP prompt that failed with an auth error once sign-in succeeds.
+    fn retry_acp_after_auth(&mut self, blocks: Vec<Value>) -> bool {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || !self.chat.agent_mode
+            || self.config.agent_backend != crate::config::AgentBackend::Acp
+        {
+            self.chat.acp_auth_retry = Some(blocks);
+            return false;
+        }
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        self.chat.stream_seq = seq;
+        self.chat.session.begin_stream();
+        self.chat.agent_turn_active = false;
+        self.chat.agent_steps = 0;
+        self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
+        self.chat.pending_approval = None;
+        self.chat.acp_permission = None;
+        self.chat.history_mode = false;
+        self.chat.settings_mode = false;
+        log_debug!("acp auth retry seq={}", seq);
+        self.start_acp_prompt(seq, blocks)
+    }
+
     /// Sends a prompt to the ACP agent, starting it (and a new session) on first use.
     pub(super) fn start_acp_prompt(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
         let Some(command) = self.config.acp_command_line() else {
@@ -1016,6 +1047,8 @@ impl Engine {
                     .map(|dir| dir.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| ".".to_owned());
+        self.chat.acp_prompt_blocks = Some(blocks.clone());
+        self.chat.acp_auth_retry = None;
 
         if self.chat.acp.is_none() {
             let mcp_servers = self.acp_workspace_mcp_servers();
@@ -1023,6 +1056,7 @@ impl Engine {
             let launch = match launch_for_command(&command) {
                 Ok(launch) => launch,
                 Err(err) => {
+                    self.chat.acp_prompt_blocks = None;
                     let message = match self.locale {
                         UiLocale::En => format!("Invalid ACP agent command: {err}"),
                         UiLocale::Zh => format!("ACP agent 命令无效：{err}"),
@@ -1039,6 +1073,7 @@ impl Engine {
             }) {
                 Ok(conn) => conn,
                 Err(err) => {
+                    self.chat.acp_prompt_blocks = None;
                     let message = match self.locale {
                         UiLocale::En => format!("Could not start ACP agent `{command}`: {err}"),
                         UiLocale::Zh => format!("无法启动 ACP agent `{command}`：{err}"),
@@ -1239,6 +1274,8 @@ impl Engine {
         self.sync_acp_view();
         match result {
             Ok(value) => {
+                self.chat.acp_prompt_blocks = None;
+                self.chat.acp_auth_retry = None;
                 let stop = value
                     .get("stopReason")
                     .and_then(Value::as_str)
@@ -1270,6 +1307,7 @@ impl Engine {
                 self.render_chat_full();
             }
             Err(err) => {
+                let attempted = self.chat.acp_prompt_blocks.take();
                 if err.code == crate::acp::CLOSED {
                     self.acp_capture_resume_candidate();
                     let resume = self.chat.acp_resume_candidate.take();
@@ -1277,6 +1315,9 @@ impl Engine {
                     self.chat.acp_resume_candidate = resume;
                 }
                 if auth_error(&err) {
+                    if self.chat.acp.is_some() {
+                        self.chat.acp_auth_retry = attempted;
+                    }
                     self.chat.session.notice = Some(self.acp_auth_hint());
                 }
                 let message = match self.locale {
@@ -1349,9 +1390,22 @@ impl Engine {
             },
             ControlKind::Authenticate(method_id) => match result {
                 Ok(_) => {
-                    let message = match self.locale {
-                        UiLocale::En => format!("ACP authentication completed: {method_id}"),
-                        UiLocale::Zh => format!("ACP 认证完成：{method_id}"),
+                    let retried = self
+                        .chat
+                        .acp_auth_retry
+                        .take()
+                        .is_some_and(|blocks| self.retry_acp_after_auth(blocks));
+                    let message = match (self.locale, retried) {
+                        (UiLocale::En, true) => format!(
+                            "ACP authentication completed: {method_id} — retrying the last prompt…"
+                        ),
+                        (UiLocale::Zh, true) => {
+                            format!("ACP 认证完成：{method_id} — 正在重试上一条消息…")
+                        }
+                        (UiLocale::En, false) => {
+                            format!("ACP authentication completed: {method_id}")
+                        }
+                        (UiLocale::Zh, false) => format!("ACP 认证完成：{method_id}"),
                     };
                     self.chat.session.notice = Some(message);
                 }
@@ -2120,6 +2174,8 @@ impl Engine {
         };
         let stderr = rt.conn.error_output();
         self.chat.acp_permission = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
         let detail = if stderr.trim().is_empty() {
             self.acp_text("the agent closed its output", "agent 已关闭输出")
         } else {

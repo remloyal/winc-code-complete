@@ -2428,11 +2428,21 @@ async fn e2e_agent_background_command_and_terminal_output() {
     }))
     .await;
 
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Background done.")
-    })
-    .await;
+    let replied = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Background done.")
+        })
+        .await;
+    let replied_text = replied.to_string();
+    assert!(
+        replied_text.contains("background_terminals_card")
+            && replied_text.contains("#12 echo bg-test")
+            && replied_text.contains("term_show:12")
+            && replied_text.contains("term_kill:12")
+            && replied_text.contains("term_close:12"),
+        "background terminal card missing: {replied_text}"
+    );
 
     // The plugin opened a Winc terminal in the background.
     let open_req = host
@@ -2461,6 +2471,67 @@ async fn e2e_agent_background_command_and_terminal_output() {
         .expect("terminalOutput request");
     assert_eq!(out_req["params"]["id"], json!(12));
     assert_eq!(out_req["params"]["limit"], json!(8000));
+
+    // The background commands card can focus, kill and close tracked terminals.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "term_show:12" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Showing terminal #12.")
+    })
+    .await;
+    let show_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/showTerminal"))
+        .expect("showTerminal request");
+    assert_eq!(show_req["params"]["id"], json!(12));
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "term_kill:12" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Kill requested for terminal #12.")
+    })
+    .await;
+    let kill_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/killTerminal"))
+        .expect("killTerminal request");
+    assert_eq!(kill_req["params"]["id"], json!(12));
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "term_close:12" }
+    }))
+    .await;
+    let closed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Closed terminal #12.")
+        })
+        .await;
+    let closed_text = closed.to_string();
+    assert!(
+        !closed_text.contains("background_terminals_card"),
+        "closed terminal should leave the card: {closed_text}"
+    );
+    let close_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/closeTerminal"))
+        .expect("closeTerminal request");
+    assert_eq!(close_req["params"]["id"], json!(12));
 
     {
         let bodies = bodies.lock().await;

@@ -241,6 +241,11 @@ enum PendingRpcRequest {
         call_id: String,
         id: u64,
     },
+    /// `winc/showTerminal` / `killTerminal` / `closeTerminal` reply for the chat card.
+    BackgroundTerminalControl {
+        id: u64,
+        action: BackgroundTerminalAction,
+    },
     /// `winc/openTerminal` reply storing the plugin-owned terminal id.
     TerminalOpen,
     /// `winc/listTerminals` reply used before polling `winc/terminalOutput`.
@@ -262,6 +267,13 @@ enum PendingRpcRequest {
 pub(super) enum AgentLspKind {
     Diagnostics,
     References,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackgroundTerminalAction {
+    Show,
+    Kill,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1566,6 +1578,7 @@ impl Engine {
                 | PendingRpcRequest::AgentDiff
                 | PendingRpcRequest::AgentBackgroundOpen { .. }
                 | PendingRpcRequest::AgentTerminalOutput { .. }
+                | PendingRpcRequest::BackgroundTerminalControl { .. }
                 | PendingRpcRequest::AgentSubagentGetSecret { .. }
                 | PendingRpcRequest::AcpWrite { .. }
         ) {
@@ -1692,6 +1705,7 @@ impl Engine {
             | PendingRpcRequest::AgentDiff
             | PendingRpcRequest::AgentBackgroundOpen { .. }
             | PendingRpcRequest::AgentTerminalOutput { .. }
+            | PendingRpcRequest::BackgroundTerminalControl { .. }
             | PendingRpcRequest::AgentSubagentGetSecret { .. }
             | PendingRpcRequest::AcpWrite { .. } => unreachable!("handled above"),
         }

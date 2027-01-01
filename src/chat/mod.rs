@@ -339,6 +339,10 @@ pub struct ChatRuntime {
     pub acp_permission: Option<AcpPermission>,
     /// Last ACP session snapshot kept across an unexpected agent exit.
     pub acp_resume_candidate: Option<AcpResumeCandidate>,
+    /// Prompt blocks of the in-flight ACP turn, kept for automatic retry after sign-in.
+    pub acp_prompt_blocks: Option<Vec<Value>>,
+    /// Prompt blocks of the last ACP turn that failed with an authentication error.
+    pub acp_auth_retry: Option<Vec<Value>>,
 }
 
 impl Default for ChatRuntime {
@@ -392,6 +396,8 @@ impl Default for ChatRuntime {
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,
+            acp_prompt_blocks: None,
+            acp_auth_retry: None,
         }
     }
 }

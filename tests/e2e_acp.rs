@@ -1552,34 +1552,38 @@ async fn e2e_acp_auth_required_notice_and_sign_in() {
         "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
     }))
     .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg
-                .to_string()
-                .contains("ACP authentication completed: mock-auth")
-    })
-    .await;
+    let signed_in = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("ACP authentication completed: mock-auth")
+        })
+        .await;
+    assert!(
+        signed_in.to_string().contains("retrying the last prompt"),
+        "auth completion should announce the automatic retry: {signed_in}"
+    );
 
-    // After signing in, sending another prompt creates the session and succeeds.
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/submit",
-        "params": { "page": "chat", "tab": 42, "id": "input", "value": "after sign in" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Hello from ACP.")
-            && msg.to_string().contains("Done.")
-    })
-    .await;
+    // The original prompt is retried automatically after sign-in and succeeds.
+    let replied = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Hello from ACP.")
+                && msg.to_string().contains("Done.")
+        })
+        .await;
+    assert!(
+        !replied.to_string().contains("ACP agent error"),
+        "retried prompt should clear the previous error: {replied}"
+    );
 
     let log = wait_log(
         &mock_log,
         &[
             "session/new auth required",
             "authenticate:",
-            "prompt: after sign in",
+            "prompt: hello",
         ],
     )
     .await;
@@ -1589,6 +1593,13 @@ async fn e2e_acp_auth_required_notice_and_sign_in() {
             .count(),
         2,
         "session/new should fail before sign-in and succeed after it: {log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("prompt: "))
+            .count(),
+        1,
+        "original prompt should be retried exactly once: {log}"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

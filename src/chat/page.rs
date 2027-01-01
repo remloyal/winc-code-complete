@@ -368,6 +368,8 @@ pub struct ChatViewOptions<'a> {
     pub connection_test: Option<&'a ConnectionTest>,
     /// Task list shown at the top of the chat view.
     pub todo_items: &'a [TodoItem],
+    /// Background terminals started by `run_background_command` (`id`, command).
+    pub background_terminals: &'a [(u64, String)],
     /// Optional per-model pricing overrides loaded from `.winc-complete/pricing.json`.
     pub pricing_overrides: &'a HashMap<String, ModelPrice>,
     /// Header/menu snapshot for the ACP backend.
@@ -484,6 +486,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.pending_approval,
             opts.edited_paths,
             opts.todo_items,
+            opts.background_terminals,
             opts.model_label,
             opts.pricing_overrides,
         )
@@ -2238,6 +2241,87 @@ fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
     }))
 }
 
+fn background_terminals_card(terminals: &[(u64, String)], locale: UiLocale) -> Option<Value> {
+    if terminals.is_empty() {
+        return None;
+    }
+    let title = match locale {
+        UiLocale::En => "Background commands",
+        UiLocale::Zh => "后台命令",
+    };
+    let show_label = match locale {
+        UiLocale::En => "Show",
+        UiLocale::Zh => "显示",
+    };
+    let kill_label = match locale {
+        UiLocale::En => "Kill",
+        UiLocale::Zh => "终止",
+    };
+    let close_label = match locale {
+        UiLocale::En => "Close",
+        UiLocale::Zh => "关闭",
+    };
+    let mut children = vec![bold_text(&format!("{title} ({})", terminals.len()))];
+    for (id, command) in terminals.iter().take(8) {
+        children.push(json!({
+            "type": "text",
+            "mono": true,
+            "muted": true,
+            "text": clip_chars(&format!("#{id} {command}"), 160)
+        }));
+        let show_tip = match locale {
+            UiLocale::En => format!("Show terminal #{id}"),
+            UiLocale::Zh => format!("显示终端 #{id}"),
+        };
+        let kill_tip = match locale {
+            UiLocale::En => format!("Kill the process in terminal #{id}"),
+            UiLocale::Zh => format!("终止终端 #{id} 中的进程"),
+        };
+        let close_tip = match locale {
+            UiLocale::En => format!("Close terminal #{id} and remove it from this list"),
+            UiLocale::Zh => format!("关闭终端 #{id} 并从列表中移除"),
+        };
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                button(
+                    &format!("term_show:{id}"),
+                    show_label,
+                    false,
+                    true,
+                    true,
+                    &show_tip
+                ),
+                button(
+                    &format!("term_kill:{id}"),
+                    kill_label,
+                    false,
+                    true,
+                    true,
+                    &kill_tip
+                ),
+                button(
+                    &format!("term_close:{id}"),
+                    close_label,
+                    false,
+                    true,
+                    true,
+                    &close_tip
+                )
+            ]
+        }));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "background_terminals_card",
+        "style": "surface",
+        "gap": 4,
+        "children": children
+    }))
+}
+
 fn summary_card(summary: &str, locale: UiLocale) -> Value {
     let title = match locale {
         UiLocale::En => "Conversation summary",
@@ -2263,6 +2347,7 @@ fn build_chat(
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
+    background_terminals: &[(u64, String)],
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
 ) -> Value {
@@ -2272,6 +2357,9 @@ fn build_chat(
         .unwrap_or(model_label);
     let mut children = Vec::new();
     if let Some(card) = todo_card(todo_items, locale) {
+        children.push(card);
+    }
+    if let Some(card) = background_terminals_card(background_terminals, locale) {
         children.push(card);
     }
     let current = session.current();
@@ -2786,6 +2874,7 @@ pub fn chat_root_node(
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
+    background_terminals: &[(u64, String)],
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
 ) -> Value {
@@ -2796,6 +2885,7 @@ pub fn chat_root_node(
         pending_approval,
         edited_paths,
         todo_items,
+        background_terminals,
         model_label,
         pricing_overrides,
     )
@@ -3808,6 +3898,7 @@ mod tests {
             reasoning_effort: None,
             connection_test: None,
             todo_items: &[],
+            background_terminals: &[],
             pricing_overrides: &EMPTY_PRICING,
             acp_menu: None,
             workspace_root: None,
@@ -4078,6 +4169,24 @@ mod tests {
         assert!(text.contains("✓"), "{text}");
         assert!(text.contains("◐"), "{text}");
         assert!(text.contains("○"), "{text}");
+
+        let terminals = vec![(12u64, "npm run dev".to_owned())];
+        let text = {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.background_terminals = &terminals;
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(
+            text.contains("\"id\":\"background_terminals_card\""),
+            "{text}"
+        );
+        assert!(text.contains("后台命令 (1)"), "{text}");
+        assert!(text.contains("#12 npm run dev"), "{text}");
+        assert!(text.contains("term_show:12"), "{text}");
+        assert!(text.contains("term_kill:12"), "{text}");
+        assert!(text.contains("term_close:12"), "{text}");
+        let empty = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::Zh))).unwrap();
+        assert!(!empty.contains("background_terminals_card"), "{empty}");
 
         let now = 1_000_000_000_000u64;
         assert_eq!(
