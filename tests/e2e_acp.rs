@@ -1122,16 +1122,31 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     assert_eq!(fast["value"], false);
     let done_text = done.to_string();
     assert!(
-        done_text.contains("insertcmd:review"),
-        "commands missing: {done_text}"
-    );
-    assert!(
-        done_text.contains("insertcmd:test"),
-        "commands missing: {done_text}"
+        !done_text.contains("insertcmd:review"),
+        "ACP commands should only be shown via the slash palette: {done_text}"
     );
     assert!(
         !done_text.contains("Inspecting modes and options."),
         "thought should be cleared after the turn: {done_text}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/" }
+    }))
+    .await;
+    let slash = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/update")
+                && msg["params"]["id"] == "slash_panel"
+                && text.contains("insertcmd:review")
+                && text.contains("insertcmd:test")
+        })
+        .await;
+    assert!(
+        slash.to_string().contains("insertcmd:compact"),
+        "ACP commands missing from slash palette: {slash}"
     );
 
     host.send(json!({

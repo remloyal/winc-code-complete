@@ -3377,6 +3377,11 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     } else {
         let query = draft.to_ascii_lowercase();
         let mut shown = 0usize;
+        let acp_matching = acp_commands
+            .iter()
+            .filter(|(name, _)| format!("/{name}").starts_with(&query))
+            .count();
+        let mut acp_shown = 0usize;
         for (name, description) in &acp_commands {
             let full = format!("/{name}");
             if !full.starts_with(&query) {
@@ -3386,6 +3391,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 break;
             }
             shown += 1;
+            acp_shown += 1;
             let description = if description.trim().is_empty() {
                 match locale {
                     UiLocale::En => "ACP command",
@@ -3409,6 +3415,20 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                     ),
                     muted_text(description)
                 ]
+            }));
+        }
+        if acp_matching > acp_shown {
+            children.push(muted_text(&match locale {
+                UiLocale::En => {
+                    format!(
+                        "… {} more matching ACP commands (keep typing to filter)",
+                        acp_matching - acp_shown
+                    )
+                }
+                UiLocale::Zh => format!(
+                    "… 另有 {} 个匹配的 ACP 命令（继续输入可筛选）",
+                    acp_matching - acp_shown
+                ),
             }));
         }
         for (name, description) in &session.custom_command_entries {
@@ -3723,42 +3743,6 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         controls.sort_by_key(|(sort_key, _)| *sort_key);
         controls.truncate(4);
         acp_controls = controls.into_iter().map(|(_, control)| control).collect();
-        if !view.commands.is_empty() {
-            let mut row = vec![muted_text(match locale {
-                UiLocale::En => "ACP commands",
-                UiLocale::Zh => "ACP 命令",
-            })];
-            for (name, description) in view.commands.iter().take(12) {
-                let label = format!("/{name}");
-                let tip = if description.trim().is_empty() {
-                    label.clone()
-                } else {
-                    description.clone()
-                };
-                row.push(button(
-                    &format!("insertcmd:{name}"),
-                    &label,
-                    false,
-                    true,
-                    true,
-                    &tip,
-                ));
-            }
-            if view.commands.len() > 12 {
-                row.push(muted_text(&match locale {
-                    UiLocale::En => format!("+{} more (type /)", view.commands.len() - 12),
-                    UiLocale::Zh => {
-                        format!("另有 {} 个（输入 /）", view.commands.len() - 12)
-                    }
-                }));
-            }
-            children.push(json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 4,
-                "children": row
-            }));
-        }
     }
     if let Some(usage) = opts.acp_menu.and_then(|menu| menu.usage.as_ref()) {
         let mut parts = Vec::new();
@@ -3807,23 +3791,18 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     children.push(slash_panel_node(session, locale));
     children.push(mention_panel_node(session, opts.workspace_root, locale));
 
-    let mut command_list = if let Some(view) = &acp {
-        let mut list = view
-            .commands
-            .iter()
-            .take(8)
-            .map(|(name, _)| format!("/{name}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if view.commands.len() > 8 {
-            list.push_str(" …");
+    let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
+    let placeholder = if acp_command_count > 0 {
+        match locale {
+            UiLocale::En => format!(
+                "Describe what to build… (Enter to send, Shift+Enter newline; type / for {acp_command_count} ACP commands)"
+            ),
+            UiLocale::Zh => format!(
+                "描述要构建的内容…（Enter 发送，Shift+Enter 换行；输入 / 查看 {acp_command_count} 个 ACP 命令）"
+            ),
         }
-        list
     } else {
-        String::new()
-    };
-    if command_list.is_empty() {
-        command_list =
+        let mut command_list =
             "/explain /fix /test /doc /refactor /export /compact /clear /help".to_owned();
         if !session.custom_commands.is_empty() {
             let extra = session
@@ -3839,13 +3818,15 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 command_list.push_str(" …");
             }
         }
-    }
-    let placeholder = match locale {
-        UiLocale::En => {
-            format!("Describe what to build… (Enter to send, Shift+Enter newline; {command_list})")
-        }
-        UiLocale::Zh => {
-            format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
+        match locale {
+            UiLocale::En => {
+                format!(
+                    "Describe what to build… (Enter to send, Shift+Enter newline; {command_list})"
+                )
+            }
+            UiLocale::Zh => {
+                format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
+            }
         }
     };
     children.push(json!({
@@ -4734,8 +4715,8 @@ mod tests {
         assert!(text.contains("\"id\":\"acp_config:fast\""), "{text}");
         assert!(!text.contains("\"id\":\"quick_model\""), "{text}");
         assert!(!text.contains("\"id\":\"reasoning_effort\""), "{text}");
-        assert!(text.contains("insertcmd:review"), "{text}");
-        assert!(text.contains("insertcmd:test"), "{text}");
+        assert!(!text.contains("insertcmd:review"), "{text}");
+        assert!(!text.contains("insertcmd:test"), "{text}");
         assert!(text.contains("\"id\":\"acp_thought\""), "{text}");
         assert!(text.contains("Checking the files"), "{text}");
         assert!(text.contains("\"disabled\":true"), "{text}");
@@ -4754,6 +4735,15 @@ mod tests {
         assert!(text.contains("\"id\":\"acp_mode\""), "{text}");
         assert!(text.contains("\"disabled\":false"), "{text}");
         assert!(text.contains("ACP commands"), "{text}");
+        assert!(text.contains("insertcmd:review"), "{text}");
+        assert!(text.contains("insertcmd:test"), "{text}");
+
+        // Typing `/` surfaces the agent commands in the slash palette, not above the input.
+        s.show_help = false;
+        s.draft = "/".into();
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("insertcmd:review"), "{text}");
+        assert!(text.contains("insertcmd:test"), "{text}");
         set_acp_view(None);
     }
 
