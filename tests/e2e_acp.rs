@@ -525,6 +525,208 @@ async fn e2e_acp_terminal_flow() {
 }
 
 #[tokio::test]
+async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_menu_switch_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let settings_path = history_path.with_extension("panel.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let first = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    assert!(menu_index(&first, "Built-in Agent").is_some(), "{first}");
+    assert!(menu_index(&first, "Claude Code").is_some(), "{first}");
+    assert!(menu_index(&first, "Codex").is_some(), "{first}");
+    assert!(menu_index(&first, "Gemini CLI").is_some(), "{first}");
+    assert!(menu_index(&first, "Cline").is_some(), "{first}");
+    assert!(menu_index(&first, "Qwen Code").is_some(), "{first}");
+    assert!(menu_index(&first, "Custom ACP").is_some(), "{first}");
+    let options = find_node(&first["params"]["nodes"], "new_menu").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let builtin_option = options
+        .iter()
+        .find(|option| option["label"] == "Built-in Agent")
+        .unwrap();
+    assert_eq!(builtin_option["note"], "current", "{first}");
+
+    // Pick a preset directly from the `+` menu without opening settings.
+    let codex_index = menu_index(&first, "Codex").expect("Codex menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": codex_index }
+    }))
+    .await;
+    let codex = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Switched to ACP agent: Codex")
+                && msg.to_string().contains("Mode: Agent")
+                && msg.to_string().contains("ACP · codex")
+        })
+        .await;
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["agent_backend"], "acp", "{saved}");
+    assert_eq!(saved["acp_agent"], "codex", "{saved}");
+    let codex_options = find_node(&codex["params"]["nodes"], "new_menu").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let codex_option = codex_options
+        .iter()
+        .find(|option| option["label"] == "Codex")
+        .unwrap();
+    assert_eq!(codex_option["note"], "current", "{codex}");
+    let builtin_option = codex_options
+        .iter()
+        .find(|option| option["label"] == "Built-in Agent")
+        .unwrap();
+    assert!(builtin_option.get("note").is_none(), "{codex}");
+
+    // Switch to the configured custom ACP agent and immediately run a prompt.
+    let custom_index = menu_index(&codex, "Custom ACP").expect("Custom ACP menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": custom_index }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("Switched to ACP agent: Custom ACP")
+    })
+    .await;
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["agent_backend"], "acp", "{saved}");
+    assert!(saved.get("acp_agent").is_none(), "{saved}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello from menu" }
+    }))
+    .await;
+    let replied = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Hello from ACP.")
+        })
+        .await;
+    wait_log(&mock_log, &["prompt: hello from menu"]).await;
+
+    // Switch back to the built-in agent: clears the ACP override and starts a fresh chat.
+    let builtin_index = menu_index(&replied, "Built-in Agent").expect("Built-in menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": builtin_index }
+    }))
+    .await;
+    let builtin = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Switched to Built-in Agent.")
+                && text.contains("Mode: Agent")
+                && !text.contains("ACP · ")
+        })
+        .await;
+    assert!(
+        !builtin.to_string().contains("Hello from ACP."),
+        "{builtin}"
+    );
+    assert!(
+        !settings_path.exists(),
+        "switching back to the base backend should clear the override"
+    );
+    let builtin_options = find_node(&builtin["params"]["nodes"], "new_menu").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let builtin_option = builtin_options
+        .iter()
+        .find(|option| option["label"] == "Built-in Agent")
+        .unwrap();
+    assert_eq!(builtin_option["note"], "current", "{builtin}");
+
+    let _ = fs::remove_file(&history_path);
+    let _ = fs::remove_file(&settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn acp_mock_protocol_covers_session_control_methods() {
     let root =
         std::env::temp_dir().join(format!("winc_complete_acp_protocol_{}", std::process::id()));

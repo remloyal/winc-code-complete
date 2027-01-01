@@ -1563,6 +1563,7 @@ impl Engine {
         let enabled = self.config.agent_backend == crate::config::AgentBackend::Acp;
         let mut view = page::AcpMenuView {
             enabled,
+            current_agent: self.config.acp_agent.clone(),
             agent_mode: self.chat.agent_mode,
             ..Default::default()
         };
@@ -1667,6 +1668,18 @@ impl Engine {
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
+            }
+            page::NewMenuAction::UseBuiltinAgent => {
+                if busy {
+                    return;
+                }
+                self.apply_agent_choice("builtin", None);
+            }
+            page::NewMenuAction::UseAcpAgent { preset } => {
+                if busy {
+                    return;
+                }
+                self.apply_agent_choice("acp", Some(&preset));
             }
             page::NewMenuAction::RefreshAcpSessions => {
                 self.refresh_acp_sessions();
@@ -3205,6 +3218,78 @@ impl Engine {
             })
             .unwrap_or(0);
         (choices, selected)
+    }
+
+    /// Switches the agent backend/preset directly from the header `+` menu, persists the
+    /// override and starts a fresh Agent conversation.
+    fn apply_agent_choice(&mut self, backend: &str, agent: Option<&str>) {
+        let mut draft =
+            SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
+        draft.agent_backend = backend.to_owned();
+        if let Some(agent) = agent {
+            draft.acp_agent = agent.to_owned();
+        }
+        let base = self.base_winc_config();
+        let overrides = draft.to_overrides(&base);
+        let result = if overrides.is_empty() {
+            panel_settings::remove_stored().map(|_| None)
+        } else {
+            overrides.clone().save().map(|_| Some(overrides))
+        };
+        match result {
+            Ok(saved) => {
+                self.panel_settings = saved;
+                self.rebuild_config_with_overrides();
+                self.chat_reset_acp();
+                self.chat.agent_mode = true;
+                self.chat.session.new_conversation();
+                self.chat.background_terminals.clear();
+                self.chat.agent_always_allow.clear();
+                self.chat.history_mode = false;
+                self.chat.settings_mode = false;
+                self.set_chat_input("");
+                self.chat.connection_test = None;
+                self.chat.session.last_error = None;
+                if self.config.agent_backend == crate::config::AgentBackend::Builtin {
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "Switched to Built-in Agent.".to_owned(),
+                        UiLocale::Zh => "已切换到内置 Agent。".to_owned(),
+                    });
+                    self.render_chat_full();
+                    self.focus_chat_input();
+                    return;
+                }
+                let agent_label = page::acp_agent_label(&self.config.acp_agent, self.locale);
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!("Switched to ACP agent: {agent_label}"),
+                    UiLocale::Zh => format!("已切换 ACP agent：{agent_label}"),
+                });
+                if self.config.acp_agent == "custom" && self.config.acp_command_line().is_none() {
+                    self.chat.settings_mode = true;
+                    self.chat.settings_tab = 3;
+                    self.chat.settings_draft = SettingsDraft::from_config_with_saved(
+                        &self.config,
+                        self.panel_settings.as_ref(),
+                    );
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => {
+                            "Enter the Custom ACP command in Agent & context settings.".to_owned()
+                        }
+                        UiLocale::Zh => {
+                            "请在“Agent 与上下文”设置中填写自定义 ACP 命令。".to_owned()
+                        }
+                    });
+                    self.render_chat_full();
+                    return;
+                }
+                self.render_chat_full();
+                self.focus_chat_input();
+            }
+            Err(err) => {
+                self.chat.session.last_error = Some(format!("Could not switch agent: {err}"));
+                self.render_chat_full();
+            }
+        }
     }
 
     fn apply_quick_model_choice(&mut self, index: usize) {

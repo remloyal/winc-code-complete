@@ -83,6 +83,8 @@ pub struct AcpAuthMethodView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpMenuView {
     pub enabled: bool,
+    /// Configured ACP preset (`claude`, `codex`, `gemini`, `cline`, `qwen`, `custom`).
+    pub current_agent: String,
     pub agent_mode: bool,
     pub session_id: Option<String>,
     pub sessions: Vec<AcpSessionView>,
@@ -100,6 +102,8 @@ pub struct AcpMenuView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewMenuAction {
     NewChat,
+    UseBuiltinAgent,
+    UseAcpAgent { preset: String },
     NewAcpChat,
     RefreshAcpSessions,
     LoadAcpSession { id: String, cwd: String, load: bool },
@@ -131,6 +135,38 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         group: None,
         note: None,
     }];
+    let agent_group = match locale {
+        UiLocale::En => "Agent backend",
+        UiLocale::Zh => "Agent 后端",
+    };
+    let current_note = match locale {
+        UiLocale::En => "current",
+        UiLocale::Zh => "当前",
+    };
+    let builtin_label = match locale {
+        UiLocale::En => "Built-in Agent",
+        UiLocale::Zh => "内置 Agent",
+    };
+    items.push(NewMenuItem {
+        action: NewMenuAction::UseBuiltinAgent,
+        label: builtin_label.to_owned(),
+        group: Some(agent_group.to_owned()),
+        note: (acp.is_some() && !acp.is_some_and(|view| view.enabled))
+            .then(|| current_note.to_owned()),
+    });
+    for preset in ACP_AGENT_VALUES {
+        let is_current = acp.is_some_and(|view| {
+            view.enabled && view.current_agent.trim().eq_ignore_ascii_case(preset)
+        });
+        items.push(NewMenuItem {
+            action: NewMenuAction::UseAcpAgent {
+                preset: (*preset).to_owned(),
+            },
+            label: acp_agent_label(preset, locale),
+            group: Some(agent_group.to_owned()),
+            note: is_current.then(|| current_note.to_owned()),
+        });
+    }
     let Some(view) = acp.filter(|view| view.enabled) else {
         return items;
     };
@@ -515,8 +551,8 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         })
         .collect();
     let new_tip = match locale {
-        UiLocale::En => "New chat / ACP sessions",
-        UiLocale::Zh => "新建聊天 / ACP 会话",
+        UiLocale::En => "New chat / agent backend / ACP sessions",
+        UiLocale::Zh => "新建聊天 / Agent 后端 / ACP 会话",
     };
     let mut menu = json!({
         "type": "select",
@@ -886,6 +922,28 @@ fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
         UiLocale::Zh => &["Claude", "Codex", "Gemini", "Cline", "Qwen", "自定义"],
     };
     labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Display name for one ACP preset, shared by the `+` menu and switch notices.
+pub fn acp_agent_label(preset: &str, locale: UiLocale) -> String {
+    let normalized = preset.trim().to_ascii_lowercase();
+    let name = match normalized.as_str() {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini CLI",
+        "cline" => "Cline",
+        "qwen" => "Qwen Code",
+        "custom" => match locale {
+            UiLocale::En => "Custom ACP",
+            UiLocale::Zh => "自定义 ACP",
+        },
+        other if !other.is_empty() => other,
+        _ => match locale {
+            UiLocale::En => "ACP agent",
+            UiLocale::Zh => "ACP agent",
+        },
+    };
+    name.to_owned()
 }
 
 fn template_labels(locale: UiLocale) -> Vec<String> {
@@ -4185,6 +4243,7 @@ mod tests {
     fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
         let menu = AcpMenuView {
             enabled: true,
+            current_agent: "claude".into(),
             agent_mode: true,
             session_id: Some("s1".into()),
             sessions: vec![
@@ -4221,6 +4280,13 @@ mod tests {
         let items = new_menu_items(Some(&menu), UiLocale::En);
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(labels[0], "New chat");
+        assert!(labels.contains(&"Built-in Agent"));
+        assert!(labels.contains(&"Claude Code"));
+        assert!(labels.contains(&"Codex"));
+        assert!(labels.contains(&"Gemini CLI"));
+        assert!(labels.contains(&"Cline"));
+        assert!(labels.contains(&"Qwen Code"));
+        assert!(labels.contains(&"Custom ACP"));
         assert!(labels.contains(&"New ACP conversation"));
         assert!(labels.contains(&"Refresh ACP sessions"));
         assert!(labels.contains(&"Session One"));
@@ -4229,6 +4295,23 @@ mod tests {
         assert!(labels.contains(&"Close current ACP session"));
         assert!(labels.contains(&"Delete current ACP session"));
         assert!(labels.contains(&"Sign in to ACP agent…"));
+        let claude = items
+            .iter()
+            .find(|item| item.label == "Claude Code")
+            .unwrap();
+        assert_eq!(
+            claude.action,
+            NewMenuAction::UseAcpAgent {
+                preset: "claude".into()
+            }
+        );
+        assert_eq!(claude.note.as_deref(), Some("current"));
+        assert!(items
+            .iter()
+            .find(|item| item.label == "Built-in Agent")
+            .unwrap()
+            .note
+            .is_none());
         let load = items
             .iter()
             .find(|item| item.label == "Session One")
@@ -4255,10 +4338,13 @@ mod tests {
             "{text}"
         );
 
-        // Without the ACP backend only the plain New chat entry remains.
+        // Agent choices are available even when the backend view is absent.
         let plain = new_menu_items(None, UiLocale::Zh);
-        assert_eq!(plain.len(), 1);
+        assert_eq!(plain.len(), 8);
         assert_eq!(plain[0].label, "新建聊天");
+        assert!(plain.iter().any(|item| item.label == "内置 Agent"));
+        assert!(plain.iter().any(|item| item.label == "Claude Code"));
+        assert!(plain.iter().any(|item| item.label == "自定义 ACP"));
     }
 
     #[test]

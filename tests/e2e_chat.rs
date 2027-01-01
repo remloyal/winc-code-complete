@@ -238,6 +238,27 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+    match value {
+        Value::Array(items) => items.iter().find_map(|item| find_node(item, id)),
+        Value::Object(map) => {
+            if map.get("id").and_then(Value::as_str) == Some(id) {
+                return Some(value);
+            }
+            map.get("children")
+                .and_then(|children| find_node(children, id))
+        }
+        _ => None,
+    }
+}
+
+fn menu_index(msg: &Value, label: &str) -> Option<usize> {
+    find_node(&msg["params"]["nodes"], "new_menu")?["options"]
+        .as_array()?
+        .iter()
+        .position(|option| option["label"].as_str() == Some(label))
+}
+
 async fn read_http_raw(socket: &mut TcpStream) -> Option<(String, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -4453,12 +4474,15 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
     let first_text = first.to_string();
     assert!(first_text.contains("\"id\":\"new_menu\""), "{first_text}");
     assert!(first_text.contains("New ACP conversation"), "{first_text}");
+    assert!(first_text.contains("Claude Code"), "{first_text}");
+    assert!(first_text.contains("Custom ACP"), "{first_text}");
 
-    // The second menu entry creates a new conversation in Agent mode.
+    // The New ACP conversation entry resets the chat and enters Agent mode.
+    let new_acp_index = menu_index(&first, "New ACP conversation").expect("new ACP menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 1 }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": new_acp_index }
     }))
     .await;
     host.wait_for(|msg| {
@@ -4473,17 +4497,19 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
         "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello" }
     }))
     .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Hello from ACP.")
-    })
-    .await;
+    let greeted = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Hello from ACP.")
+        })
+        .await;
 
-    // Refresh ACP sessions (index 2 with no listed sessions yet).
+    // Refresh ACP sessions with no listed sessions yet.
+    let refresh_index = menu_index(&greeted, "Refresh ACP sessions").expect("refresh menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 2 }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": refresh_index }
     }))
     .await;
     let listed = host
@@ -4507,12 +4533,12 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
         "{listed_text}"
     );
 
-    // With one listed session the menu is: new chat, new ACP, refresh, session, close,
-    // delete, sign in. Index 6 signs in (single mock auth method is used directly).
+    // Sign in using the menu entry (single mock auth method is used directly).
+    let auth_index = menu_index(&listed, "Sign in to ACP agent…").expect("auth menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 6 }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": auth_index }
     }))
     .await;
     host.wait_for(|msg| {
@@ -4523,11 +4549,12 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
     })
     .await;
 
-    // Close the active session via the menu (index 4).
+    // Close the active session via the menu.
+    let close_index = menu_index(&listed, "Close current ACP session").expect("close menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": 4 }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "property": "value", "value": close_index }
     }))
     .await;
     host.wait_for(|msg| {
