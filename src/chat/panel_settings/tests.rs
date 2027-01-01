@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::llm::ModelInfo;
+use crate::chat::routing::{join_roles, parse_roles, AcpRouteAgent, AcpRoutingConfig, RoutingMode};
 use crate::config::{AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig, Provider};
 use std::fs;
 
@@ -591,4 +592,202 @@ use std::fs;
         }));
         SavedPanelSettings::default().apply_to(&mut config);
         assert_eq!(config.always_allow_tools, vec!["read_file"]);
+    }
+
+    #[test]
+    fn routing_mode_parse_and_roles_roundtrip() {
+        assert_eq!(RoutingMode::parse("manual"), RoutingMode::Manual);
+        assert_eq!(RoutingMode::parse(" AUTO "), RoutingMode::Auto);
+        assert_eq!(RoutingMode::parse("suggest"), RoutingMode::Suggest);
+        assert_eq!(RoutingMode::parse("nonsense"), RoutingMode::Suggest);
+        assert_eq!(RoutingMode::default(), RoutingMode::Suggest);
+        assert_eq!(RoutingMode::Manual.as_str(), "manual");
+        assert_eq!(RoutingMode::Suggest.as_str(), "suggest");
+        assert_eq!(RoutingMode::Auto.as_str(), "auto");
+
+        assert_eq!(
+            parse_roles(" Dev, review ,DEV, , test "),
+            vec!["dev".to_owned(), "review".to_owned(), "test".to_owned()]
+        );
+        assert!(parse_roles(" , ").is_empty());
+        assert_eq!(
+            join_roles(&["dev".to_owned(), "review".to_owned()]),
+            "dev, review"
+        );
+    }
+
+    #[test]
+    fn routing_agent_normalizes_and_matches() {
+        let mut agent = AcpRouteAgent::new(" Claude-Code ");
+        assert_eq!(agent.preset, "claude");
+        assert!(agent.enabled);
+        assert!(!agent.is_default);
+        assert!(agent.roles.is_empty());
+        assert_eq!(agent.display_name(), "claude");
+        assert!(agent.matches("claude"));
+        assert!(agent.matches(" CLAUDE "));
+        assert!(agent.matches("claude-code"));
+        assert!(!agent.matches("codex"));
+        assert!(!agent.matches("  "));
+
+        agent.label = Some("  My Claude  ".into());
+        assert_eq!(agent.display_name(), "My Claude");
+        assert!(agent.matches(" my claude "));
+        agent.roles = vec![" Dev ".into(), "review".into(), "DEV".into()];
+        agent.command = Some("   ".into());
+        agent.init_command = Some(" fnm use 26 ".into());
+        let config = AcpRoutingConfig {
+            mode: RoutingMode::Manual,
+            decision_model: Some("   ".into()),
+            agents: vec![agent],
+        };
+        let normalized = config.normalized();
+        let agent = &normalized.agents[0];
+        assert_eq!(agent.label.as_deref(), Some("My Claude"));
+        assert_eq!(agent.roles, vec!["dev".to_owned(), "review".to_owned()]);
+        assert_eq!(agent.command, None);
+        assert_eq!(agent.init_command.as_deref(), Some("fnm use 26"));
+        assert!(agent.has_role("DEV"));
+        assert!(agent.has_role(" review "));
+        assert!(!agent.has_role("test"));
+        assert!(!agent.has_role("  "));
+        assert_eq!(normalized.decision_model, None);
+
+        let custom = AcpRouteAgent::new("Custom:MyAgent");
+        assert_eq!(custom.preset, "custom:MyAgent");
+        assert!(custom.matches("custom:MyAgent"));
+    }
+
+    #[test]
+    fn routing_config_resolves_requested_role_and_default() {
+        let mut claude = AcpRouteAgent::new("claude");
+        claude.roles = vec!["dev".into()];
+        let mut codex = AcpRouteAgent::new("codex");
+        codex.is_default = true;
+        codex.roles = vec!["review".into(), "dev".into()];
+        let mut gemini = AcpRouteAgent::new("gemini");
+        gemini.label = Some("Backup".into());
+        gemini.enabled = false;
+        let config = AcpRoutingConfig {
+            mode: RoutingMode::Auto,
+            decision_model: Some(" active ".into()),
+            agents: vec![claude, codex, gemini],
+        }
+        .normalized();
+        assert_eq!(config.mode, RoutingMode::Auto);
+        assert_eq!(config.decision_model.as_deref(), Some("active"));
+        assert_eq!(config.enabled_agents().len(), 2);
+        assert!(config.has_configured_agents());
+        assert_eq!(config.default_agent().unwrap().preset, "codex");
+
+        // Explicit requested agent matches preset/alias for enabled agents only.
+        assert_eq!(config.resolve(Some("claude"), None).unwrap().preset, "claude");
+        assert_eq!(
+            config.resolve(Some("CLAUDE-CODE"), None).unwrap().preset,
+            "claude"
+        );
+        assert_eq!(config.resolve(Some("backup"), None).unwrap().preset, "codex");
+        assert_eq!(config.resolve(Some("unknown"), None).unwrap().preset, "codex");
+        // Role match prefers the default agent, else the first matching agent.
+        assert_eq!(
+            config.resolve(None, Some("review")).unwrap().preset,
+            "codex"
+        );
+        assert_eq!(config.resolve(None, Some("DEV")).unwrap().preset, "codex");
+        assert_eq!(config.resolve(None, Some("other")).unwrap().preset, "codex");
+        // Requested agent wins over role.
+        assert_eq!(
+            config.resolve(Some("claude"), Some("review")).unwrap().preset,
+            "claude"
+        );
+
+        // Without a default flag, the first enabled agent is the default.
+        let mut first = AcpRouteAgent::new("qwen");
+        first.roles = vec!["review".into()];
+        let mut second = AcpRouteAgent::new("kimi");
+        second.roles = vec!["review".into()];
+        let no_default = AcpRoutingConfig {
+            agents: vec![first, second],
+            ..Default::default()
+        };
+        assert_eq!(no_default.default_agent().unwrap().preset, "qwen");
+        assert_eq!(
+            no_default.resolve(None, Some("review")).unwrap().preset,
+            "qwen"
+        );
+
+        // No enabled agents resolves to None.
+        let mut disabled = AcpRouteAgent::new("claude");
+        disabled.enabled = false;
+        let empty = AcpRoutingConfig {
+            agents: vec![disabled],
+            ..Default::default()
+        };
+        assert!(!empty.has_configured_agents());
+        assert!(empty.default_agent().is_none());
+        assert!(empty.resolve(Some("claude"), Some("dev")).is_none());
+    }
+
+    #[test]
+    fn routing_saved_settings_and_draft_roundtrip() {
+        let mut claude = AcpRouteAgent::new("claude");
+        claude.roles = vec!["dev".into(), "review".into()];
+        let mut codex = AcpRouteAgent::new("codex");
+        codex.label = Some("Codex Reviewer".into());
+        codex.is_default = true;
+        codex.command = Some("codex-acp".into());
+        codex.init_command = Some("fnm use 26".into());
+        let routing = AcpRoutingConfig {
+            mode: RoutingMode::Auto,
+            decision_model: Some("active".into()),
+            agents: vec![claude, codex],
+        };
+
+        let saved = SavedPanelSettings {
+            acp_routing: Some(routing.clone()),
+            ..Default::default()
+        };
+        assert!(!saved.is_empty());
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("\"acp_routing\""), "{json}");
+        assert!(json.contains("\"mode\":\"auto\""), "{json}");
+        let decoded: SavedPanelSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, saved);
+        assert_eq!(decoded.acp_routing, Some(routing.clone()));
+
+        // Missing fields deserialize to defaults.
+        let legacy: SavedPanelSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.is_empty());
+        assert!(legacy.acp_routing.is_none());
+        let partial: AcpRoutingConfig =
+            serde_json::from_value(serde_json::json!({ "agents": [{ "preset": "claude" }] }))
+                .unwrap();
+        assert_eq!(partial.mode, RoutingMode::Suggest);
+        assert_eq!(partial.decision_model, None);
+        assert_eq!(partial.agents[0], AcpRouteAgent::new("claude"));
+        let default_agent: AcpRouteAgent = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(default_agent.preset, "claude");
+        assert!(default_agent.enabled);
+        assert!(!default_agent.is_default);
+
+        // Draft picks routing from saved settings and persists it via overrides.
+        let base = PluginConfig::default();
+        let draft = SettingsDraft::from_config_with_saved(&base, Some(&saved));
+        assert_eq!(draft.routing, routing);
+        // apply_to stays untouched by routing.
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied, base);
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(overrides.acp_routing, Some(routing.clone()));
+        assert!(!overrides.is_empty());
+        let reloaded = SettingsDraft::from_config_with_saved(&base, Some(&overrides));
+        assert_eq!(reloaded.routing, routing);
+        assert_eq!(reloaded.to_overrides(&base).acp_routing, Some(routing));
+
+        // Default routing is not persisted.
+        let empty_draft = SettingsDraft::from_config(&base);
+        assert_eq!(empty_draft.routing, AcpRoutingConfig::default());
+        assert!(empty_draft.to_overrides(&base).acp_routing.is_none());
+        assert!(empty_draft.to_overrides(&base).is_empty());
     }

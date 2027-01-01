@@ -663,6 +663,7 @@ impl Engine {
             crate::host::acp_panel::cleanup_terminals(acp.conn_id);
             acp.conn.stop(acp.session_id);
         }
+        crate::host::agent_backend::cleanup_delegated_tab_state(&mut tab.tab);
         tab.tab.acp_permissions.clear();
         tab.tab.acp_pref_queue.clear();
         tab.tab.acp_resume_candidate = None;
@@ -705,6 +706,7 @@ impl Engine {
     }
 
     pub(in crate::host) fn reset_active_tab_for_discard(&mut self) {
+        self.cancel_delegated_acp_tasks();
         if let Some(task) = self.chat.task.take() {
             task.abort();
         }
@@ -773,6 +775,7 @@ impl Engine {
             || tab.agent_turn_active
             || tab.pending_approval.is_some()
             || !tab.acp_permissions.is_empty()
+            || !tab.delegated_acp_handles.is_empty()
             || tab.acp_subagents.iter().any(crate::chat::AcpSubagent::active)
     }
 
@@ -876,6 +879,7 @@ impl Engine {
                 owners.push(acp.conn_id);
                 acp.conn.stop(acp.session_id);
             }
+            crate::host::agent_backend::cleanup_delegated_tab_state(&mut tab.tab);
             tab.tab.acp_permissions.clear();
             tab.tab.acp_pref_queue.clear();
             tab.tab.acp_resume_candidate = None;
@@ -965,6 +969,7 @@ impl Engine {
             if let Some(id) = tab.tab.acp_auth_terminal.take() {
                 auth_terminals.push(id);
             }
+            crate::host::agent_backend::cleanup_delegated_tab_state(&mut tab.tab);
             tab.tab.acp_permissions.clear();
             tab.tab.acp_pref_queue.clear();
             tab.tab.acp_pending_prompt = None;

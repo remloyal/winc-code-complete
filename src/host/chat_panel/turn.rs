@@ -27,6 +27,10 @@ impl Engine {
         if input.is_empty() && !can_send_empty {
             return;
         }
+        if self.chat.pending_route.is_some() {
+            self.chat.pending_route = None;
+            self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
+        }
         let acp_command = self.acp_advertises_command(&input);
         if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
@@ -417,6 +421,22 @@ impl Engine {
                 }
             });
         }
+        if !acp_backend
+            && self.chat.agent_mode
+            && self.intercept_route_suggestion(&expanded, &context, turn_target)
+        {
+            return;
+        }
+        self.launch_prepared_turn(expanded, context, turn_target);
+    }
+
+    /// Starts a prepared turn (context/mentions already resolved) through the active backend.
+    pub(in crate::host) fn launch_prepared_turn(
+        &mut self,
+        expanded: String,
+        context: Vec<ContextItem>,
+        turn_target: Option<ApplyTarget>,
+    ) {
         self.chat.pending_apply_target = turn_target;
         self.chat.turn_expanded = expanded;
         self.chat.turn_context = context;
@@ -424,6 +444,6 @@ impl Engine {
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
-        driver.start_turn(self, seq);
+        active_driver(self).start_turn(self, seq);
     }
 }

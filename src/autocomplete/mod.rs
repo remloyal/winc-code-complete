@@ -131,6 +131,30 @@ pub enum WorkerEvent {
         tab_id: u64,
         event: crate::acp::AcpEvent,
     },
+    /// Incoming JSON-RPC message from a plugin-initiated delegated ACP task connection.
+    DelegatedAcp {
+        tab_id: u64,
+        task_id: u64,
+        incoming: crate::acp::Incoming,
+    },
+    /// Optional decision-model routing result for a paused default-agent turn.
+    RouteDecision {
+        tab_id: u64,
+        seq: u64,
+        result: Result<String, String>,
+    },
+    /// A delegated ACP task established its session id.
+    DelegatedAcpSession {
+        tab_id: u64,
+        task_id: u64,
+        session_id: String,
+    },
+    /// A delegated ACP task finished (final assistant text or error message).
+    DelegatedAcpDone {
+        tab_id: u64,
+        task_id: u64,
+        result: Result<String, String>,
+    },
     /// User-triggered agent registry refresh finished.
     AgentRegistryRefreshed {
         result: Result<(), String>,

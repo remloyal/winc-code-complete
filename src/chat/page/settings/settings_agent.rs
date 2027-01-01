@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::chat::panel_settings::{value_index, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES};
+use crate::chat::routing::join_roles;
 
 use super::settings_labels::*;
 use super::settings_agent_registry::build_agent_registry_section;
@@ -91,6 +92,7 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                 }
             }),
         ));
+        agent.push(build_acp_routing_section(draft, locale));
     }
     agent.push(build_agent_registry_section(opts, draft, locale));
     agent.push(field_group(
@@ -369,4 +371,267 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
         }),
     ));
     agent
+}
+
+fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
+    let mut body = Vec::new();
+    let mode_values = ["manual", "suggest", "auto"];
+    let mode_labels = match locale {
+        UiLocale::En => vec!["Manual".to_owned(), "Suggest".to_owned(), "Auto".to_owned()],
+        UiLocale::Zh => vec!["手动".to_owned(), "建议".to_owned(), "自动".to_owned()],
+    };
+    body.push(field_group(
+        match locale {
+            UiLocale::En => "Routing mode",
+            UiLocale::Zh => "路由模式",
+        },
+        select_control(
+            "set_routing_mode",
+            mode_labels,
+            value_index(&mode_values, draft.routing.mode.as_str()),
+            false,
+            match locale {
+                UiLocale::En => "Manual uses only the selected ACP agent; Suggest proposes agents; Auto delegates to enabled agents",
+                UiLocale::Zh => "手动仅使用所选 ACP Agent；建议由模型推荐 Agent；自动委派给已启用的 Agent",
+            },
+        ),
+        None,
+    ));
+    let mut decision_labels = vec![
+        match locale {
+            UiLocale::En => "Off (no model decision)".to_owned(),
+            UiLocale::Zh => "关闭（不调用模型决策）".to_owned(),
+        },
+        match locale {
+            UiLocale::En => "Active main model".to_owned(),
+            UiLocale::Zh => "当前主模型".to_owned(),
+        },
+    ];
+    for profile in &draft.profiles {
+        let name = profile.name.trim();
+        decision_labels.push(if name.is_empty() {
+            profile.id.clone()
+        } else {
+            name.to_owned()
+        });
+    }
+    let decision = draft
+        .routing
+        .decision_model
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let decision_selected = if decision.is_empty() {
+        0
+    } else if decision.eq_ignore_ascii_case("active") {
+        1
+    } else if let Some(index) = draft
+        .profiles
+        .iter()
+        .position(|profile| profile.id == decision)
+    {
+        index + 2
+    } else {
+        decision_labels.push(match locale {
+            UiLocale::En => format!("{} (custom)", clip_chars(decision, 60)),
+            UiLocale::Zh => format!("{}（自定义）", clip_chars(decision, 60)),
+        });
+        decision_labels.len() - 1
+    };
+    body.push(field_group(
+        match locale {
+            UiLocale::En => "Decision model",
+            UiLocale::Zh => "决策模型",
+        },
+        select_control(
+            "set_routing_model",
+            decision_labels,
+            decision_selected,
+            false,
+            match locale {
+                UiLocale::En => "Model used to choose or suggest ACP agents",
+                UiLocale::Zh => "用于选择或建议 ACP Agent 的模型",
+            },
+        ),
+        None,
+    ));
+
+    if draft.routing.agents.is_empty() {
+        body.push(muted_text(match locale {
+            UiLocale::En => "No routing agents configured yet.",
+            UiLocale::Zh => "尚未配置路由 Agent。",
+        }));
+    }
+    let preset_labels = acp_agent_labels(locale);
+    for (index, agent) in draft.routing.agents.iter().enumerate() {
+        let mut preset_options = preset_labels.clone();
+        let mut preset_selected = value_index(ACP_AGENT_VALUES, &agent.preset);
+        let preset = agent.preset.trim();
+        if !preset.is_empty()
+            && !ACP_AGENT_VALUES
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(preset))
+        {
+            preset_options.push(match locale {
+                UiLocale::En => format!("{} (custom)", clip_chars(preset, 60)),
+                UiLocale::Zh => format!("{}（自定义）", clip_chars(preset, 60)),
+            });
+            preset_selected = preset_options.len() - 1;
+        }
+        let default_label = match locale {
+            UiLocale::En => "Default",
+            UiLocale::Zh => "默认",
+        };
+        let enabled_label = match locale {
+            UiLocale::En => "Enabled",
+            UiLocale::Zh => "启用",
+        };
+        let remove_label = match locale {
+            UiLocale::En => "Remove",
+            UiLocale::Zh => "移除",
+        };
+        body.push(json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 2,
+            "children": [
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        select_control(
+                            &format!("routing_agent_preset:{index}"),
+                            preset_options,
+                            preset_selected,
+                            false,
+                            match locale {
+                                UiLocale::En => "ACP agent preset for this route",
+                                UiLocale::Zh => "此路由使用的 ACP Agent 预设",
+                            },
+                        ),
+                        json!({
+                            "type": "checkbox",
+                            "id": format!("routing_agent_default:{index}"),
+                            "value": agent.is_default,
+                            "label": default_label,
+                            "tooltip": match locale {
+                                UiLocale::En => "Try this agent first; only one default is kept",
+                                UiLocale::Zh => "优先尝试此 Agent；仅保留一个默认项",
+                            }
+                        }),
+                        json!({
+                            "type": "checkbox",
+                            "id": format!("routing_agent_enabled:{index}"),
+                            "value": agent.enabled,
+                            "label": enabled_label,
+                            "tooltip": match locale {
+                                UiLocale::En => "Include this agent in delegation and suggestions",
+                                UiLocale::Zh => "在委派与建议中使用此 Agent",
+                            }
+                        }),
+                        json!({ "type": "box", "grow": true, "children": [] }),
+                        button(
+                            &format!("routing_agent_remove:{index}"),
+                            remove_label,
+                            false,
+                            true,
+                            true,
+                            match locale {
+                                UiLocale::En => "Remove this ACP routing agent",
+                                UiLocale::Zh => "移除此 ACP 路由 Agent",
+                            },
+                        )
+                    ]
+                }),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        text_input(
+                            &format!("routing_agent_label:{index}"),
+                            agent.label.as_deref().unwrap_or(""),
+                            match locale {
+                                UiLocale::En => "Label (optional)",
+                                UiLocale::Zh => "显示名称（可选）",
+                            },
+                        ),
+                        text_input(
+                            &format!("routing_agent_roles:{index}"),
+                            &join_roles(&agent.roles),
+                            match locale {
+                                UiLocale::En => "Roles, e.g. coding, review, research",
+                                UiLocale::Zh => "角色，如 coding, review, research",
+                            },
+                        )
+                    ]
+                }),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        text_input(
+                            &format!("routing_agent_command:{index}"),
+                            agent.command.as_deref().unwrap_or(""),
+                            match locale {
+                                UiLocale::En => "Command override (optional)",
+                                UiLocale::Zh => "命令覆盖（可选）",
+                            },
+                        ),
+                        text_input(
+                            &format!("routing_agent_init:{index}"),
+                            agent.init_command.as_deref().unwrap_or(""),
+                            match locale {
+                                UiLocale::En => "Init command (optional)",
+                                UiLocale::Zh => "启动前命令（可选）",
+                            },
+                        )
+                    ]
+                })
+            ]
+        }));
+    }
+    body.push(muted_text(match locale {
+        UiLocale::En => "Roles are comma-separated tags such as coding, review, research. Delegation and suggestions only use enabled agents; the default agent is tried first, falling back to the first enabled agent.",
+        UiLocale::Zh => "角色为逗号分隔的标签，如 coding、review、research。委派与建议只使用已启用的 Agent；优先使用默认 Agent，否则回退到第一个已启用的 Agent。",
+    }));
+    body.push(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            button(
+                "routing_agent_add",
+                match locale {
+                    UiLocale::En => "Add ACP agent",
+                    UiLocale::Zh => "添加 ACP Agent",
+                },
+                false,
+                true,
+                false,
+                match locale {
+                    UiLocale::En => "Add an ACP agent route",
+                    UiLocale::Zh => "添加一个 ACP Agent 路由",
+                },
+            )
+        ]
+    }));
+    field_group(
+        match locale {
+            UiLocale::En => "ACP routing",
+            UiLocale::Zh => "ACP 路由",
+        },
+        json!({
+            "type": "box",
+            "id": "acp_routing",
+            "gap": 4,
+            "children": body
+        }),
+        Some(match locale {
+            UiLocale::En => "Route tasks across enabled ACP agents; suggestions and delegation respect these settings.",
+            UiLocale::Zh => "在已启用的 ACP Agent 之间路由任务；建议与委派遵循这些设置。",
+        }),
+    )
 }

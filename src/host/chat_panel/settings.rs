@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::chat::routing::{parse_roles, RoutingMode};
+
 impl Engine {
     pub(super) fn base_winc_config(&self) -> PluginConfig {
         let mut cfg = PluginConfig::from_settings(&self.raw_settings);
@@ -10,6 +12,26 @@ impl Engine {
     /// Updates text fields of the in-page settings draft without re-rendering the input.
     pub(super) fn apply_settings_input(&mut self, id: &str, value: &str) {
         if !self.chat.settings_mode {
+            return;
+        }
+        if let Some((field, rest)) = id
+            .strip_prefix("routing_agent_")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            let Ok(index) = rest.parse::<usize>() else {
+                return;
+            };
+            let Some(agent) = self.chat.settings_draft.routing.agents.get_mut(index) else {
+                return;
+            };
+            let trimmed = value.trim();
+            match field {
+                "label" => agent.label = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                "roles" => agent.roles = parse_roles(value),
+                "command" => agent.command = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                "init" => agent.init_command = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                _ => {}
+            }
             return;
         }
         if self.apply_agent_registry_input(id, value) {
@@ -115,7 +137,74 @@ impl Engine {
             self.render_chat_full();
             return;
         }
+        if let Some(rest) = id.strip_prefix("routing_agent_preset:") {
+            let Ok(row) = rest.parse::<usize>() else {
+                return;
+            };
+            if let Some(preset) = index.and_then(|i| ACP_AGENT_VALUES.get(i).copied()) {
+                if let Some(agent) = self.chat.settings_draft.routing.agents.get_mut(row) {
+                    agent.preset = crate::config::normalize_acp_agent_preset(preset);
+                    agent.command = None;
+                    agent.init_command = None;
+                }
+            }
+            self.chat.connection_test = None;
+            self.render_chat_full();
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("routing_agent_default:") {
+            let Ok(row) = rest.parse::<usize>() else {
+                return;
+            };
+            let is_default = value.as_bool().unwrap_or(false);
+            let agents = &mut self.chat.settings_draft.routing.agents;
+            if row < agents.len() {
+                if is_default {
+                    for agent in agents.iter_mut() {
+                        agent.is_default = false;
+                    }
+                }
+                if let Some(agent) = agents.get_mut(row) {
+                    agent.is_default = is_default;
+                }
+            }
+            self.chat.connection_test = None;
+            self.render_chat_full();
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("routing_agent_enabled:") {
+            let Ok(row) = rest.parse::<usize>() else {
+                return;
+            };
+            let enabled = value.as_bool().unwrap_or(false);
+            if let Some(agent) = self.chat.settings_draft.routing.agents.get_mut(row) {
+                agent.enabled = enabled;
+            }
+            self.chat.connection_test = None;
+            self.render_chat_full();
+            return;
+        }
         match id {
+            "set_routing_mode" => {
+                if let Some(v) = index.and_then(|i| ["manual", "suggest", "auto"].get(i).copied()) {
+                    self.chat.settings_draft.routing.mode = RoutingMode::parse(v);
+                }
+            }
+            "set_routing_model" => {
+                if let Some(i) = index {
+                    let decision = match i {
+                        0 => None,
+                        1 => Some("active".to_owned()),
+                        n => self
+                            .chat
+                            .settings_draft
+                            .profiles
+                            .get(n - 2)
+                            .map(|profile| profile.id.clone()),
+                    };
+                    self.chat.settings_draft.routing.decision_model = decision;
+                }
+            }
             "set_approval" => {
                 if let Some(v) = index.and_then(|i| APPROVAL_VALUES.get(i).copied()) {
                     self.chat.settings_draft.approval_policy = v.to_owned();

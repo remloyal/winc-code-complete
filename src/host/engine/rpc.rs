@@ -211,6 +211,38 @@ impl Engine {
                     engine.chat_acp_event(event);
                 });
             }
+            WorkerEvent::RouteDecision { tab_id, seq, result } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.route_decision_event(seq, result);
+                });
+            }
+            WorkerEvent::DelegatedAcp {
+                tab_id,
+                task_id,
+                incoming,
+            } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.delegated_acp_incoming(task_id, incoming);
+                });
+            }
+            WorkerEvent::DelegatedAcpSession {
+                tab_id,
+                task_id,
+                session_id,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.delegated_acp_session(task_id, session_id);
+                });
+            }
+            WorkerEvent::DelegatedAcpDone {
+                tab_id,
+                task_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.delegated_acp_done(task_id, result);
+                });
+            }
             WorkerEvent::AgentRegistryRefreshed { result } => {
                 self.agent_registry_event(result);
             }
@@ -452,6 +484,7 @@ impl Engine {
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
                 | PendingRpcRequest::ChatTitleGetSecret { .. }
+                | PendingRpcRequest::RouteDecisionGetSecret { .. }
                 | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
@@ -582,6 +615,7 @@ impl Engine {
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
             | PendingRpcRequest::ChatTitleGetSecret { .. }
+            | PendingRpcRequest::RouteDecisionGetSecret { .. }
             | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit

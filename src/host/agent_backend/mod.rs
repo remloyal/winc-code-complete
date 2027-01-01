@@ -7,8 +7,62 @@
 
 mod acp;
 mod builtin;
+mod delegation;
+mod routing;
+
+pub(in crate::host) use delegation::cleanup_delegated_tab_state;
 
 use super::Engine;
+use serde_json::{json, Value};
+
+/// Builds the ACP prompt blocks (context resources, expanded text, images) shared by the main
+/// ACP backend and routed delegated turns.
+pub(super) fn acp_prompt_blocks(
+    engine: &Engine,
+    expanded: &str,
+    context: &[crate::chat::session::ContextItem],
+) -> Vec<Value> {
+    let mut blocks: Vec<Value> = context
+        .iter()
+        .map(|item| {
+            crate::acp::context_resource_block(
+                &item.label,
+                &item.code,
+                engine.workspace_root.as_deref(),
+            )
+        })
+        .collect();
+    if !expanded.trim().is_empty() {
+        blocks.push(json!({ "type": "text", "text": expanded.to_owned() }));
+    }
+    if let Some(last_user) = engine
+        .chat
+        .session
+        .current()
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+    {
+        for image in &last_user.images {
+            if image.is_svg() {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[SVG image: {}]", image.name)
+                }));
+                continue;
+            }
+            match image.acp_block() {
+                Ok(block) => blocks.push(block),
+                Err(err) => blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[image unavailable: {} ({err})]", image.name)
+                })),
+            }
+        }
+    }
+    blocks
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::host) struct BackendCaps {
@@ -59,6 +113,7 @@ fn turn_was_active(engine: &Engine) -> bool {
 
 /// Shared tail for cancelling the active turn after backend-specific work is done.
 fn stop_stream_tail(engine: &mut Engine, was_active: bool) {
+    engine.cancel_delegated_acp_tasks();
     engine.chat.clear_turn_state();
     engine.chat.acp_prompt_blocks = None;
     engine.chat.acp_auth_retry = None;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::routing::AcpRouteAgent;
 use crate::host::agent_backend::ApprovalAction;
 
 impl Engine {
@@ -349,7 +350,14 @@ impl Engine {
         // clicks stay valid; other actions are deduped because Winc may emit click+activate pairs.
         let dedupe = !matches!(
             id,
-            "send" | "stop" | "tool_allow" | "tool_allow_all" | "tool_deny" | "test_connection"
+            "send"
+                | "stop"
+                | "tool_allow"
+                | "tool_allow_all"
+                | "tool_deny"
+                | "test_connection"
+                | "route_use"
+                | "route_use_default"
         );
         if dedupe && self.chat_action_recent(id) {
             return;
@@ -602,7 +610,34 @@ impl Engine {
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
             _ => {
-                if let Some(rest) = id.strip_prefix("mcp_detail:") {
+                if id == "routing_agent_add" {
+                    if self.chat.settings_mode {
+                        self.chat
+                            .settings_draft
+                            .routing
+                            .agents
+                            .push(AcpRouteAgent::new("claude"));
+                        self.chat.connection_test = None;
+                        self.render_chat_full();
+                        self.sync_settings_inputs();
+                    }
+                } else if let Some(rest) = id.strip_prefix("routing_agent_remove:") {
+                    if self.chat.settings_mode {
+                        if let Ok(index) = rest.parse::<usize>() {
+                            if index < self.chat.settings_draft.routing.agents.len() {
+                                let removed = self.chat.settings_draft.routing.agents.remove(index);
+                                if removed.is_default {
+                                    for agent in &mut self.chat.settings_draft.routing.agents {
+                                        agent.is_default = false;
+                                    }
+                                }
+                                self.chat.connection_test = None;
+                                self.render_chat_full();
+                                self.sync_settings_inputs();
+                            }
+                        }
+                    }
+                } else if let Some(rest) = id.strip_prefix("mcp_detail:") {
                     if let Ok(index) = rest.parse::<usize>() {
                         let entries = self.mcp_entries();
                         if let Some((name, _)) = entries.get(index) {
@@ -620,6 +655,10 @@ impl Engine {
                     if let Ok(index) = rest.parse::<usize>() {
                         self.mcp_check_server(index);
                     }
+                } else if id == "route_use" {
+                    self.route_accept_suggestion(true);
+                } else if id == "route_use_default" {
+                    self.route_accept_suggestion(false);
                 } else if let Some(tab_str) = id.strip_prefix("session_tab_close:") {
                     if let Ok(tab_id) = tab_str.parse::<u64>() {
                         self.request_close_tab(tab_id);

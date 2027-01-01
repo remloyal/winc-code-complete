@@ -6,6 +6,7 @@ mod acp;
 mod chat;
 mod commands;
 mod composer;
+mod delegation;
 mod helpers;
 mod history;
 mod images;
@@ -42,6 +43,7 @@ pub use commands::{
     mention_panel_node, slash_button_ids, slash_keys_active, slash_panel_node,
 };
 pub use composer::input_node as composer_input_node;
+pub use delegation::{delegation_card, route_suggest_card};
 #[allow(unused_imports)]
 pub use history::format_relative_time;
 pub use history::history_list_node;
@@ -257,6 +259,10 @@ pub struct ChatViewOptions<'a> {
     pub acp_subagents: &'a [AcpSubagent],
     /// Index of the subagent whose inline log is expanded.
     pub acp_subagent_open: Option<usize>,
+    /// Plugin-initiated delegated ACP tasks for the active tab.
+    pub delegated_acp: &'a [crate::chat::DelegatedAcpTask],
+    /// Pending routing suggestion/confirmation for the default agent.
+    pub pending_route: Option<&'a crate::chat::PendingRoute>,
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.

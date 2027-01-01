@@ -243,6 +243,8 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         session.streaming,
         locale,
     ));
+    children.push(delegation_card(opts.delegated_acp, locale));
+    children.push(route_suggest_card(opts.pending_route, locale));
 
     children.push(input_node(session, locale));
 

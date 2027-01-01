@@ -53,6 +53,15 @@ impl BackendDriver for BuiltinDriver {
     fn after_turn(&self, _engine: &mut Engine, _cancelled: bool) {}
 
     fn answer_approval(&self, engine: &mut Engine, action: ApprovalAction) -> bool {
+        if !engine.chat.acp_permissions.is_empty() {
+            let decision = match action {
+                ApprovalAction::AllowOnce => crate::acp::PermissionDecision::AllowOnce,
+                ApprovalAction::AllowAlways => crate::acp::PermissionDecision::AllowAlways,
+                ApprovalAction::Deny => crate::acp::PermissionDecision::Deny,
+            };
+            engine.answer_acp_permission(decision);
+            return true;
+        }
         engine.answer_builtin_approval(action)
     }
 }

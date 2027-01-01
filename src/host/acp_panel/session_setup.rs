@@ -16,7 +16,7 @@ use super::Engine;
 
 const ACP_SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 
-fn acp_setup_timeout() -> Duration {
+pub(in crate::host) fn acp_setup_timeout() -> Duration {
     std::env::var("WINC_COMPLETE_ACP_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())

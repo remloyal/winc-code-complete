@@ -15,6 +15,7 @@ pub mod page;
 pub mod panel_settings;
 pub mod pictures;
 pub mod rules;
+pub mod routing;
 pub mod session;
 pub mod title;
 pub mod tools;
@@ -564,6 +565,44 @@ pub struct AcpQueuedMessage {
     pub paused: bool,
 }
 
+/// Plugin-initiated delegated ACP task shown in the transcript card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DelegatedAcpTask {
+    pub id: u64,
+    pub agent: String,
+    pub role: Option<String>,
+    pub task: String,
+    /// `running` / `done` / `error` / `cancelled`.
+    pub status: String,
+    /// Accumulated assistant output (also used as the final result for tool calls).
+    pub text: String,
+    pub error: Option<String>,
+}
+
+/// Prepared default-agent turn waiting for a routing suggestion decision.
+#[derive(Debug, Clone)]
+pub struct PendingRoute {
+    pub seq: u64,
+    pub expanded: String,
+    pub context: Vec<crate::chat::session::ContextItem>,
+    pub turn_target: Option<crate::chat::session::ApplyTarget>,
+    pub suggestion: Option<crate::chat::routing::RouteSuggestion>,
+    /// True while an asynchronous decision-model request is in flight.
+    pub evaluating: bool,
+}
+
+/// Runtime handle for an in-flight delegated ACP task (connection and protocol state).
+#[derive(Debug)]
+pub struct DelegatedAcpHandle {
+    pub task_id: u64,
+    pub conn: Arc<crate::acp::Connection>,
+    pub owner: u64,
+    pub session_id: Option<String>,
+    /// Parent tool call id when started from the `delegate_to_acp` tool; `None` for routed turns.
+    pub call_id: Option<String>,
+    pub parent_seq: u64,
+}
+
 /// Per-tab runtime state (everything except the shared conversation store and global UI/workspace
 /// state). `ChatRuntime` derefs to this struct, so existing field access keeps working.
 pub struct TabState {
@@ -656,6 +695,14 @@ pub struct TabState {
     pub acp_subagents: Vec<AcpSubagent>,
     /// Index of the subagent whose log is expanded inline, if any.
     pub acp_subagent_open: Option<usize>,
+    /// Delegated ACP tasks initiated by this tab (tool calls or routing).
+    pub delegated_acp: Vec<DelegatedAcpTask>,
+    /// Runtime handles for in-flight delegated ACP tasks.
+    pub delegated_acp_handles: Vec<DelegatedAcpHandle>,
+    /// Default-agent turn paused for a routing suggestion card.
+    pub pending_route: Option<PendingRoute>,
+    /// Generation for asynchronous routing decisions.
+    pub route_seq: u64,
 }
 
 impl Default for TabState {
@@ -713,6 +760,10 @@ impl Default for TabState {
             acp_send_after_stop: None,
             acp_subagents: Vec::new(),
             acp_subagent_open: None,
+            delegated_acp: Vec::new(),
+            delegated_acp_handles: Vec::new(),
+            pending_route: None,
+            route_seq: 0,
         }
     }
 }
@@ -728,6 +779,7 @@ impl TabState {
         self.acp_permissions.clear();
         self.acp_pref_queue.clear();
         self.pending_apply_target = None;
+        self.pending_route = None;
     }
 
     /// Clears ACP prompt/session-setup bookkeeping kept across turns.
@@ -818,6 +870,8 @@ pub struct ChatRuntime {
     pub mcp_refresh_notice: bool,
     /// Next connection id assigned to a spawned ACP agent process (shared across tabs).
     pub next_acp_conn_id: u64,
+    /// Next id assigned to a plugin-initiated delegated ACP task (shared across tabs).
+    pub next_delegated_acp_id: u64,
     /// Last UI action id/time for duplicate click suppression (shared across tabs).
     pub last_action: Option<(String, Instant)>,
     pub tab: TabState,
@@ -860,6 +914,7 @@ impl Default for ChatRuntime {
             mcp_generation: 0,
             mcp_refresh_notice: false,
             next_acp_conn_id: 0,
+            next_delegated_acp_id: 0,
             last_action: None,
             tab: TabState::default(),
         }

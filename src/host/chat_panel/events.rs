@@ -380,6 +380,25 @@ impl Engine {
                 }
                 self.spawn_title_task(conversation_id, generation, old_title, cfg, key, messages);
             }
+            PendingRpcRequest::RouteDecisionGetSecret { seq, cfg, messages } => {
+                if seq != self.chat.route_seq || self.chat.pending_route.is_none() {
+                    return;
+                }
+                let key = msg
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                    self.route_decision_event(
+                        seq,
+                        Err("No API key configured for the routing decision model.".to_owned()),
+                    );
+                } else {
+                    self.spawn_route_decision_task(seq, cfg, key, messages);
+                }
+            }
             PendingRpcRequest::ChatProfileModelsGetSecret { profile_id, cfg } => {
                 if !self.chat.settings_mode {
                     return;

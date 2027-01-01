@@ -156,6 +156,12 @@ pub(in crate::host) enum PendingRpcRequest {
         cfg: crate::chat::llm::ChatModelConfig,
         messages: Vec<crate::chat::session::ChatMessage>,
     },
+    /// Secret lookup for the optional routing decision model.
+    RouteDecisionGetSecret {
+        seq: u64,
+        cfg: crate::chat::llm::ChatModelConfig,
+        messages: Vec<crate::chat::session::ChatMessage>,
+    },
     /// Secret lookup for fetching a provider profile's model list (settings draft config).
     ChatProfileModelsGetSecret {
         profile_id: String,

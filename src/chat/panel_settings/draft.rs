@@ -8,6 +8,7 @@ use super::{
     profiles::{apply_profile_to_config, default_provider_profiles, normalize_url, ProviderProfile},
     storage::SavedPanelSettings,
 };
+use crate::chat::routing::AcpRoutingConfig;
 
 /// Editable copy of the settings shown on the in-page settings form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub struct SettingsDraft {
     pub terminal_context: bool,
     pub clipboard_context: bool,
     pub always_allow_tools: String,
+    pub routing: AcpRoutingConfig,
 }
 
 impl Default for SettingsDraft {
@@ -97,6 +99,10 @@ impl SettingsDraft {
             terminal_context: config.terminal_context,
             clipboard_context: config.clipboard_context,
             always_allow_tools: format_always_allow_tools(&config.always_allow_tools),
+            routing: saved
+                .and_then(|saved| saved.acp_routing.clone())
+                .unwrap_or_default()
+                .normalized(),
         }
     }
 
@@ -159,6 +165,7 @@ impl SettingsDraft {
         let base_profiles = default_provider_profiles(base);
         let profiles_differ = self.profiles != base_profiles;
         let active = profiles_differ.then(|| self.active_profile.clone());
+        let routing = self.routing.normalized();
         SavedPanelSettings {
             provider: None,
             model: None,
@@ -205,6 +212,7 @@ impl SettingsDraft {
             active_profile: active,
             mcp_disabled: None,
             acp_prefs: None,
+            acp_routing: (routing != AcpRoutingConfig::default()).then_some(routing),
         }
     }
 }

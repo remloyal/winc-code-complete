@@ -30,11 +30,36 @@ impl HostClient {
         mock_log: &PathBuf,
         envs: &[(&str, &str)],
     ) -> Self {
+        Self::spawn_inner(history_path, mock_log, envs, None).await
+    }
+
+    async fn spawn_with_panel_settings(
+        history_path: &PathBuf,
+        mock_log: &PathBuf,
+        envs: &[(&str, &str)],
+        panel_settings: &Value,
+    ) -> Self {
+        Self::spawn_inner(history_path, mock_log, envs, Some(panel_settings)).await
+    }
+
+    async fn spawn_inner(
+        history_path: &PathBuf,
+        mock_log: &PathBuf,
+        envs: &[(&str, &str)],
+        panel_settings: Option<&Value>,
+    ) -> Self {
         let settings_path = history_path.with_extension("panel.json");
         let embeddings_path = history_path.with_extension("embeddings.json");
         let user_mcp_path = history_path.with_file_name("user-mcp.json");
         let agent_data_path = history_path.with_file_name("agent-data");
-        let _ = std::fs::remove_file(&settings_path);
+        if let Some(settings) = panel_settings {
+            let _ = std::fs::write(
+                &settings_path,
+                serde_json::to_string_pretty(settings).unwrap_or_default(),
+            );
+        } else {
+            let _ = std::fs::remove_file(&settings_path);
+        }
         let _ = std::fs::remove_file(&embeddings_path);
         let mut command = Command::new(env!("CARGO_BIN_EXE_winc-complete"));
         command
@@ -6405,6 +6430,216 @@ async fn e2e_acp_queues_attachment_only_followup() {
     })
     .await;
 
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_route_suggestion_delegates_and_routes_permissions() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_route_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let panel_settings = json!({
+        "acp_routing": {
+            "mode": "suggest",
+            "agents": [{
+                "preset": "custom",
+                "label": "Mock Route",
+                "roles": ["review"],
+                "command": command,
+                "enabled": true,
+                "is_default": true
+            }]
+        }
+    });
+    let mut host = HostClient::spawn_with_panel_settings(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_SLOW_MS", "2000")],
+        &panel_settings,
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "builtin"
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "input",
+            "value": "Please review this permission change"
+        }
+    }))
+    .await;
+    let suggestion = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "route_suggest_card").is_some()
+                && find_node(nodes, "route_use").is_some()
+                && find_node(nodes, "route_use_default").is_some()
+                && text.contains("Mock Route")
+                && text.contains("Matches configured role: review")
+                && text.contains("Please review this permission change")
+        })
+        .await;
+    assert!(
+        !fs::read_to_string(&mock_log)
+            .unwrap_or_default()
+            .contains("session/new:"),
+        "suggestion must not spawn the ACP agent before confirmation: {suggestion}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "route_use" }
+    }))
+    .await;
+    let running = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Running · Mock Route")
+                && find_node(&msg["params"]["nodes"], "delegation_card").is_some()
+        })
+        .await;
+    assert!(running.to_string().contains("delegation_task:1"), "{running}");
+    wait_log(&mock_log, &["session/new:", "prompt: Please review this permission change"]).await;
+
+    let approval = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "approval_card").is_some()
+                && msg.to_string().contains("Mock Route · Run test command")
+                && find_node(nodes, "tool_allow").is_some()
+        })
+        .await;
+    assert!(approval.to_string().contains("tool_deny"), "{approval}");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "tool_allow" }
+    }))
+    .await;
+    let done = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Hello from ACP.")
+                && text.contains("Permission outcome: allow_once.")
+                && text.contains("Done · Mock Route")
+                && !text.contains("Running · Mock Route")
+                && find_node(nodes, "tool_allow").is_none()
+        })
+        .await;
+    assert!(done.to_string().contains("delegation_task:1"), "{done}");
+    let log = wait_log(&mock_log, &["allow_once"]).await;
+    assert!(log.contains("permission response") || log.contains("reply"), "{log}");
+
+    // A second routed turn can be stopped, cancelling the delegated ACP process.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "Please review ACP_SLOW long task" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("route_suggest_card")
+            && text.contains("route_use")
+            && text.contains("Please review ACP_SLOW long task")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "route_use" }
+    }))
+    .await;
+    wait_log(&mock_log, &["prompt: Please review ACP_SLOW long task", "slow trigger"]).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "stop" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Stopped.")
+            && text.contains("Cancelled · Mock Route")
+            && !text.contains("Running · Mock Route")
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let status = timeout(Duration::from_secs(5), host.child.wait())

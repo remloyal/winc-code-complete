@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 use tokio::time::{Duration, Instant};
 
 use crate::log_debug;
@@ -19,47 +18,11 @@ impl BackendDriver for AcpDriver {
     }
 
     fn start_turn(&self, engine: &mut Engine, seq: u64) {
-        let mut blocks: Vec<serde_json::Value> = engine
-            .chat
-            .turn_context
-            .iter()
-            .map(|item| {
-                crate::acp::context_resource_block(
-                    &item.label,
-                    &item.code,
-                    engine.workspace_root.as_deref(),
-                )
-            })
-            .collect();
-        if !engine.chat.turn_expanded.trim().is_empty() {
-            blocks.push(json!({ "type": "text", "text": engine.chat.turn_expanded.clone() }));
-        }
-        if let Some(last_user) = engine
-            .chat
-            .session
-            .current()
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "user")
-        {
-            for image in &last_user.images {
-                if image.is_svg() {
-                    blocks.push(json!({
-                        "type": "text",
-                        "text": format!("[SVG image: {}]", image.name)
-                    }));
-                    continue;
-                }
-                match image.acp_block() {
-                    Ok(block) => blocks.push(block),
-                    Err(err) => blocks.push(json!({
-                        "type": "text",
-                        "text": format!("[image unavailable: {} ({err})]", image.name)
-                    })),
-                }
-            }
-        }
+        let blocks = acp_prompt_blocks(
+            engine,
+            &engine.chat.turn_expanded,
+            &engine.chat.turn_context,
+        );
         engine.chat.agent_turn_active = false;
         engine.chat.agent_steps = 0;
         engine.chat.pending_tool_calls.clear();

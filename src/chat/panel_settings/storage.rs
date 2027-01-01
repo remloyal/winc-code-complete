@@ -78,6 +78,9 @@ pub struct SavedPanelSettings {
     /// Remembered ACP config-option values keyed by agent preset and option id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_prefs: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    /// ACP agent routing (mode, candidate agents and decision model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_routing: Option<crate::chat::routing::AcpRoutingConfig>,
 }
 
 impl SavedPanelSettings {
@@ -112,6 +115,7 @@ impl SavedPanelSettings {
             && self.active_profile.is_none()
             && self.mcp_disabled.is_none()
             && self.acp_prefs.is_none()
+            && self.acp_routing.is_none()
     }
 
     pub fn load() -> Option<Self> {

@@ -15,6 +15,7 @@ pub fn needs_approval(name: &str) -> bool {
             | "move_file"
             | "run_editor_command"
             | "send_editor_keys"
+            | "delegate_to_acp"
     )
 }
 
@@ -47,6 +48,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "send_editor_keys"
             | "search_codebase"
             | "spawn_subagent"
+            | "delegate_to_acp"
     )
 }
 
@@ -99,6 +101,21 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         "send_editor_keys" => format!("keys {:?}", clip_preview(&str_arg(args, "keys"), 80)),
         "search_codebase" => format!("codebase {:?}", clip_preview(&str_arg(args, "query"), 120)),
         "spawn_subagent" => format!("subagent {:?}", clip_preview(&str_arg(args, "task"), 120)),
+        "delegate_to_acp" => {
+            let agent = str_arg(args, "agent");
+            let role = str_arg(args, "role");
+            let target = match (agent.trim().is_empty(), role.trim().is_empty()) {
+                (false, false) => format!("{agent} ({role})"),
+                (false, true) => agent,
+                (true, false) => format!("role {role}"),
+                (true, true) => "configured ACP agent".to_owned(),
+            };
+            format!(
+                "{} via {}",
+                clip_preview(&str_arg(args, "task"), 100),
+                clip_preview(&target, 80)
+            )
+        }
         other => other.to_owned(),
     }
 }
@@ -173,6 +190,20 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             "Send keys to the active editor (requires Vim mode): {}",
             str_arg(args, "keys")
         ),
+        "delegate_to_acp" => {
+            let agent = str_arg(args, "agent");
+            let role = str_arg(args, "role");
+            let target = match (agent.trim().is_empty(), role.trim().is_empty()) {
+                (false, false) => format!("{agent} (role: {role})"),
+                (false, true) => agent,
+                (true, false) => format!("configured agent for role `{role}`"),
+                (true, true) => "configured default ACP agent".to_owned(),
+            };
+            format!(
+                "Delegate task to ACP agent: {target}\nRuns an external ACP agent session in this workspace; its final reply is returned to the model.\n--- task\n{}",
+                preview_block(&str_arg(args, "task"), 40, 1400)
+            )
+        }
         _ => serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()),
     }
 }

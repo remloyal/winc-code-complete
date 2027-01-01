@@ -46,6 +46,8 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         acp_queue: &[],
         acp_subagents: &[],
         acp_subagent_open: None,
+        delegated_acp: &[],
+        pending_route: None,
         has_overrides: false,
         api_key_present: false,
         approval_policy: Some("ask"),

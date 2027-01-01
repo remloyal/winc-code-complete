@@ -324,6 +324,22 @@ pub fn tool_schemas() -> Value {
                     "required": ["task"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "delegate_to_acp",
+                "description": "Delegate a self-contained task to a configured external ACP agent (such as Claude, Codex, opencode or pi). Use for complex implementation, review or research tasks when an ACP agent is a better fit. Runs in a separate ACP session and returns its final reply as a tool result. Requires user approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "Complete task description; the delegated agent cannot see this conversation." },
+                        "agent": { "type": "string", "description": "Optional configured ACP agent preset or label (for example claude, codex, opencode, pi)." },
+                        "role": { "type": "string", "description": "Optional role such as coding, review or research; selects an enabled configured agent with that role." }
+                    },
+                    "required": ["task"]
+                }
+            }
         }
     ])
 }
@@ -379,6 +395,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use run_background_command to start long-running processes (dev servers, watchers) without blocking the turn; inspect their output with read_terminal_output by terminal id (defaults to the most recent background terminal).\n\
          - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\
          - Use spawn_subagent for focused read-only research in a separate context when a task can be investigated independently.\n\
+         - When delegate_to_acp is available, use it to delegate complex implementation, review or research tasks to a configured specialized ACP agent; include a self-contained task description because the delegated agent cannot see this conversation.\n\
          - Inspect diagnostics and symbols with get_diagnostics, get_symbols and find_references when debugging.\n\
          - Use fetch_url to read external web pages or HTTP APIs when the user asks about them; never put secrets in URLs.\n\
          - For multi-step work, keep the visible task list updated with update_todo (pending / in_progress / completed).\n\

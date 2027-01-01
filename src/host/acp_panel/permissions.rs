@@ -56,7 +56,17 @@ impl Engine {
             .acp
             .as_ref()
             .and_then(|rt| rt.session_id.as_deref());
-        acp_validate_session(current, &self.chat.acp_subagents, session)?;
+        if let Err(err) = acp_validate_session(current, &self.chat.acp_subagents, session) {
+            let delegated = !session.is_empty()
+                && self
+                    .chat
+                    .delegated_acp_handles
+                    .iter()
+                    .any(|handle| handle.session_id.as_deref() == Some(session));
+            if !delegated {
+                return Err(err);
+            }
+        }
         Ok(session.to_owned())
     }
 
@@ -82,6 +92,19 @@ impl Engine {
         else {
             return;
         };
+        self.acp_request_from(conn, owner, id, method, params);
+    }
+
+    /// Handles a client request from either the tab's main ACP connection or a delegated task
+    /// connection. `owner` tags terminals so each connection is isolated.
+    pub(in crate::host) fn acp_request_from(
+        &mut self,
+        conn: Arc<Connection>,
+        owner: u64,
+        id: Value,
+        method: &str,
+        params: &Value,
+    ) {
         let request_session = if matches!(method, "fs/read_text_file" | "fs/write_text_file")
             || method.starts_with("terminal/")
         {
@@ -110,9 +133,30 @@ impl Engine {
                         .find(|sub| !sub.session_id.is_empty() && sub.session_id == session)
                         .map(crate::chat::AcpSubagent::name)
                 };
+                let delegated_name = if session.is_empty() {
+                    None
+                } else {
+                    self.chat
+                        .delegated_acp_handles
+                        .iter()
+                        .find(|handle| {
+                            handle.owner == owner && handle.session_id.as_deref() == Some(session)
+                        })
+                        .and_then(|handle| {
+                            self.chat
+                                .delegated_acp
+                                .iter()
+                                .find(|task| task.id == handle.task_id)
+                                .map(|task| task.agent.clone())
+                        })
+                };
                 if let Some(rt) = self.chat.acp.as_ref() {
                     if let Some(current) = &rt.session_id {
-                        if !session.is_empty() && current != session && subagent_name.is_none() {
+                        if !session.is_empty()
+                            && current != session
+                            && subagent_name.is_none()
+                            && delegated_name.is_none()
+                        {
                             conn.respond(&id, Ok(json!({ "outcome": { "outcome": "cancelled" } })));
                             return;
                         }
@@ -132,6 +176,8 @@ impl Engine {
                     .or_else(|| tool.kind.clone())
                     .unwrap_or_else(|| "tool".to_owned());
                 if let Some(name) = &subagent_name {
+                    summary = format!("{name} · {summary}");
+                } else if let Some(name) = &delegated_name {
                     summary = format!("{name} · {summary}");
                 }
                 let mut detail = String::new();
@@ -396,7 +442,7 @@ impl Engine {
         self.render_chat_full();
     }
 
-    pub(super) fn acp_cancel_request(&mut self, params: &Value) {
+    pub(in crate::host) fn acp_cancel_request(&mut self, params: &Value) {
         let Some(request_id) = params.get("requestId") else {
             return;
         };

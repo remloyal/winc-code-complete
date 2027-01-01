@@ -25,3 +25,7 @@ pub use profiles::{
     quick_model_choices, ProviderProfile, QuickModelChoice,
 };
 pub use storage::{remove_stored, SavedPanelSettings};
+#[allow(unused_imports)]
+pub use crate::chat::routing::{
+    join_roles, parse_roles, AcpRouteAgent, AcpRoutingConfig, RoutingMode,
+};

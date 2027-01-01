@@ -25,6 +25,12 @@ impl Engine {
             if tools_supported {
                 let mut schemas = tools::tool_schemas();
                 if let Some(array) = schemas.as_array_mut() {
+                    if !self.delegated_acp_available() {
+                        array.retain(|tool| {
+                            tool.pointer("/function/name").and_then(Value::as_str)
+                                != Some("delegate_to_acp")
+                        });
+                    }
                     for tool in &self.chat.mcp_tools {
                         array.push(crate::mcp::tool_schema(tool));
                     }
@@ -172,7 +178,7 @@ impl Engine {
     // Agent tool loop
     // ---------------------------------------------------------------------
 
-    pub(super) fn process_next_tool_call(&mut self) {
+    pub(in crate::host) fn process_next_tool_call(&mut self) {
         if !self.chat.agent_turn_active {
             return;
         }
@@ -330,7 +336,7 @@ impl Engine {
         self.complete_agent_tool_call(&call_id, &text);
     }
 
-    pub(super) fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
+    pub(in crate::host) fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
         let clipped = tools::truncate_output(content, tools::MAX_TOOL_RESULT_CHARS);
         self.chat.session.push_tool_result(call_id, &clipped);
         self.render_chat_full();
@@ -368,6 +374,7 @@ impl Engine {
             "read_terminal_output" => self.execute_read_terminal_output_tool(call, args),
             "fetch_url" => self.execute_fetch_tool(call, args),
             "spawn_subagent" => self.execute_subagent_tool(call, args),
+            "delegate_to_acp" => self.execute_delegated_acp_tool(call, args),
             "update_todo" => self.execute_todo_tool(call, args),
             other => {
                 let name = other.to_owned();

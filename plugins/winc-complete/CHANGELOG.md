@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### ACP routing config and delegated ACP tasks
+- **ACP routing config**: `acp_routing` in panel settings (`AcpRoutingConfig { mode, decision_model, agents }`, default `mode = suggest`) stores a list of configured ACP route agents (preset/label/roles/optional command/init/default/enabled). `Agent & context` settings renders a compact routing section (`set_routing_mode`, `set_routing_model`, per-agent `routing_agent_preset/default/enabled/label/roles/command/init`, `routing_agent_add/remove`) and persists it through `SettingsDraft`/`SavedPanelSettings` while custom model/provider settings stay unchanged. `RoutingMode` supports `manual`, `suggest` (default) and `auto`; decision model may be `active` or an existing provider profile id.
+- **`delegate_to_acp` tool and runtime**: the built-in Agent exposes `delegate_to_acp` only when routing agents are configured; calls require standard approval and run in a dedicated ACP connection/session (`initialize` → `session/new` with MCP fallback and additional dirs → `session/prompt`). Progress shows in `delegation_card`; permission requests join the approval queue with the agent label; fs reads/writes use workspace/privacy rules and staged review; terminal owner isolation is preserved; Stop/tab close cancels the delegated process and pending permissions; the final reply is returned as a tool result.
+- **Routing suggestions and decision model**: default-agent turns matching configured roles (review/coding/research/testing/docs keywords) or evaluated by the optional decision model pause on `route_suggest_card` with **Use <agent>** / **Use default agent**; ACP only starts after confirmation, accepted turns stream into the transcript and finish as a normal assistant reply, and explicit per-tab/session ACP selection remains unchanged. Mock ACP e2e covers routed permission approval, stop cancellation, tool delegation tool-result feedback and decision-model suggestion.
+- Tests: 279 unit + 82 e2e (32 ACP, 20 Agent, 24 Chat, 6 protocol) = 361 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### Unified session backend facade (refactor)
 - Added `src/host/agent_backend/` (`BackendDriver` + stateless `BuiltinDriver`/`AcpDriver` adapters) so turn start, stop/cancel, follow-up queueing, approval answers and post-turn queue handling route through one backend seam; behavior is unchanged and `AgentBackend { Builtin, Acp }` persisted values remain compatible.
 - Consolidated tab turn state cleanup into `TabState::clear_turn_state` / `clear_acp_prompt_state` / `clear_acp_session_state`, reused by error finish, ACP reset and turn discard paths; approval actions now dispatch through the unified backend approval entry.

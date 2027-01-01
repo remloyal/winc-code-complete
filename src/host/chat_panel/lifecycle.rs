@@ -397,6 +397,8 @@ impl Engine {
             acp_queue: &self.chat.acp_queue,
             acp_subagents: &self.chat.acp_subagents,
             acp_subagent_open: self.chat.acp_subagent_open,
+            delegated_acp: &self.chat.delegated_acp,
+            pending_route: self.chat.pending_route.as_ref(),
             has_overrides: self
                 .panel_settings
                 .as_ref()
@@ -605,6 +607,24 @@ impl Engine {
             ("set_always_allow_tools", draft.always_allow_tools.as_str()),
         ] {
             self.set_page_input(id, value);
+        }
+        for (index, agent) in draft.routing.agents.iter().enumerate() {
+            self.set_page_input(
+                &format!("routing_agent_label:{index}"),
+                agent.label.as_deref().unwrap_or(""),
+            );
+            self.set_page_input(
+                &format!("routing_agent_roles:{index}"),
+                &crate::chat::routing::join_roles(&agent.roles),
+            );
+            self.set_page_input(
+                &format!("routing_agent_command:{index}"),
+                agent.command.as_deref().unwrap_or(""),
+            );
+            self.set_page_input(
+                &format!("routing_agent_init:{index}"),
+                agent.init_command.as_deref().unwrap_or(""),
+            );
         }
     }
 

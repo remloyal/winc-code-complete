@@ -20,6 +20,8 @@ use crate::log_debug;
 
 use super::{Engine, PendingRpcEntry, PendingRpcRequest};
 
+pub(in crate::host) use session_setup::acp_setup_timeout;
+
 pub(super) fn cleanup_terminals(owner: u64) {
     terminals::cleanup_terminals(owner);
 }
@@ -35,6 +37,7 @@ impl Engine {
     /// Stops the ACP agent process (if any) and clears ACP state. Called when a conversation is
     /// reset/switched, the mode changes, settings change, the workspace changes, or on exit.
     pub fn chat_reset_acp(&mut self) {
+        self.cancel_delegated_acp_tasks();
         self.chat.clear_turn_state();
         self.chat.clear_acp_prompt_state();
         self.chat.clear_acp_session_state();
@@ -129,7 +132,7 @@ impl Engine {
     }
 
     /// Workspace MCP servers filtered by the transports the agent advertises.
-    fn acp_workspace_mcp_servers_for(
+    pub(in crate::host) fn acp_workspace_mcp_servers_for(
         &self,
         capabilities: &crate::acp::Capabilities,
     ) -> Vec<Value> {
@@ -168,7 +171,7 @@ impl Engine {
     }
 
     /// Extra local workspace folders converted for ACP `additionalDirectories`.
-    fn acp_additional_directories(&self) -> Vec<String> {
+    pub(in crate::host) fn acp_additional_directories(&self) -> Vec<String> {
         self.workspace_folders
             .iter()
             .filter(|folder| folder.is_dir())
