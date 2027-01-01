@@ -683,6 +683,92 @@ impl Engine {
         page::set_acp_view(view);
     }
 
+    /// True when the input starts with a slash command advertised by the active ACP agent.
+    pub(super) fn acp_advertises_command(&self, input: &str) -> bool {
+        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        {
+            return false;
+        }
+        let Some(name) = input
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.strip_prefix('/'))
+        else {
+            return false;
+        };
+        !name.is_empty()
+            && self.chat.acp.as_ref().is_some_and(|rt| {
+                rt.commands
+                    .iter()
+                    .any(|(command, _)| command.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Updates the active mode (and any mirrored mode/thought config option) after an agent
+    /// mode change or `session/set_mode`.
+    fn acp_apply_mode_state(&mut self, mode_id: &str) {
+        let Some(rt) = self.chat.acp.as_mut() else {
+            return;
+        };
+        match &mut rt.modes {
+            Some(modes) => {
+                if !modes.available_modes.iter().any(|mode| mode.id == mode_id) {
+                    modes.available_modes.push(crate::acp::ModeOption {
+                        id: mode_id.to_owned(),
+                        name: mode_id.to_owned(),
+                        description: String::new(),
+                    });
+                }
+                modes.current_mode_id = mode_id.to_owned();
+            }
+            None => {
+                rt.modes = Some(crate::acp::SessionModes {
+                    current_mode_id: mode_id.to_owned(),
+                    available_modes: vec![crate::acp::ModeOption {
+                        id: mode_id.to_owned(),
+                        name: mode_id.to_owned(),
+                        description: String::new(),
+                    }],
+                });
+            }
+        }
+        for option in &mut rt.config_options {
+            let category = option.category.as_deref().unwrap_or("");
+            let is_mode_option = category == "thought_level"
+                || category == "mode"
+                || option.id == "thought_level"
+                || option.id == "mode";
+            if matches!(option.kind, crate::acp::ConfigOptionKind::Select)
+                && is_mode_option
+                && option.options.iter().any(|value| value.value == mode_id)
+            {
+                option.current_value = mode_id.to_owned();
+            }
+        }
+    }
+
+    /// Replaces the ACP config options and mirrors a mode-like option back to `rt.modes`.
+    fn acp_apply_config_options(&mut self, options: Vec<crate::acp::ConfigOption>) {
+        let Some(rt) = self.chat.acp.as_mut() else {
+            return;
+        };
+        rt.config_options = options;
+        let new_mode = rt.config_options.iter().find_map(|option| {
+            let category = option.category.as_deref().unwrap_or("");
+            let is_mode_option = category == "thought_level"
+                || category == "mode"
+                || option.id == "thought_level"
+                || option.id == "mode";
+            (matches!(option.kind, crate::acp::ConfigOptionKind::Select) && is_mode_option)
+                .then(|| option.current_value.clone())
+        });
+        if let (Some(modes), Some(mode_id)) = (rt.modes.as_mut(), new_mode) {
+            if modes.available_modes.iter().any(|mode| mode.id == mode_id) {
+                modes.current_mode_id = mode_id;
+            }
+        }
+    }
+
     /// Applies `winc/change` on the ACP mode / config option selects.
     pub fn acp_handle_change(&mut self, id: &str, value: &Value) -> bool {
         if self.chat.session.streaming {
@@ -1515,10 +1601,9 @@ impl Engine {
                     if let Some(rt) = self.chat.acp.as_mut() {
                         if let Some(modes) = crate::acp::session_modes(&value["modes"]) {
                             rt.modes = Some(modes);
-                        } else if let Some(modes) = &mut rt.modes {
-                            modes.current_mode_id = mode_id;
                         }
                     }
+                    self.acp_apply_mode_state(&mode_id);
                 }
                 Err(err) => self.acp_control_failed("set_mode", &err),
             },
@@ -1526,10 +1611,9 @@ impl Engine {
                 Ok(result) => {
                     let updated = crate::acp::config_options(&result["configOptions"]);
                     if !updated.is_empty() {
-                        if let Some(rt) = self.chat.acp.as_mut() {
-                            rt.config_options = updated;
-                        }
+                        self.acp_apply_config_options(updated);
                     } else if let Some(rt) = self.chat.acp.as_mut() {
+                        let mut mirrored_mode = None;
                         if let Some(option) =
                             rt.config_options.iter_mut().find(|item| item.id == id)
                         {
@@ -1541,8 +1625,21 @@ impl Engine {
                                 crate::acp::ConfigOptionKind::Select => {
                                     if let Some(text) = value.as_str() {
                                         option.current_value = text.to_owned();
+                                        let category = option.category.as_deref().unwrap_or("");
+                                        let is_mode_option = category == "thought_level"
+                                            || category == "mode"
+                                            || option.id == "thought_level"
+                                            || option.id == "mode";
+                                        if is_mode_option {
+                                            mirrored_mode = Some(text.to_owned());
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        if let (Some(modes), Some(mode_id)) = (rt.modes.as_mut(), mirrored_mode) {
+                            if modes.available_modes.iter().any(|mode| mode.id == mode_id) {
+                                modes.current_mode_id = mode_id;
                             }
                         }
                     }
@@ -1906,41 +2003,14 @@ impl Engine {
                 if options.is_empty() {
                     return;
                 }
-                if let Some(rt) = self.chat.acp.as_mut() {
-                    rt.config_options = options;
-                }
+                self.acp_apply_config_options(options);
                 self.sync_acp_view();
                 if self.chat.open {
                     self.render_chat_full();
                 }
             }
             Update::Mode(mode_id) => {
-                if let Some(rt) = self.chat.acp.as_mut() {
-                    match &mut rt.modes {
-                        Some(modes) => {
-                            if modes.available_modes.iter().any(|mode| mode.id == mode_id) {
-                                modes.current_mode_id = mode_id;
-                            } else {
-                                modes.current_mode_id = mode_id.clone();
-                                modes.available_modes.push(crate::acp::ModeOption {
-                                    id: mode_id.clone(),
-                                    name: mode_id,
-                                    description: String::new(),
-                                });
-                            }
-                        }
-                        None => {
-                            rt.modes = Some(crate::acp::SessionModes {
-                                current_mode_id: mode_id.clone(),
-                                available_modes: vec![crate::acp::ModeOption {
-                                    id: mode_id.clone(),
-                                    name: mode_id,
-                                    description: String::new(),
-                                }],
-                            });
-                        }
-                    }
-                }
+                self.acp_apply_mode_state(&mode_id);
                 self.sync_acp_view();
                 if self.chat.open {
                     self.render_chat_full();

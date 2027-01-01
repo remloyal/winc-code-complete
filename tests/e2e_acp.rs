@@ -1109,10 +1109,13 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     let nodes = &done["params"]["nodes"];
     let mode = find_node(nodes, "acp_mode").expect("mode select");
     assert_eq!(mode["value"], 0);
-    assert_eq!(mode["options"], json!(["Ask", "Code"]));
+    assert_eq!(mode["options"], json!(["Mode: Ask", "Mode: Code"]));
     let model = find_node(nodes, "acp_config:model").expect("model config");
     assert_eq!(model["value"], 0);
-    assert_eq!(model["options"], json!(["Mock Model 1", "Mock Model 2"]));
+    assert_eq!(
+        model["options"],
+        json!(["Model: Mock Model 1", "Model: Mock Model 2"])
+    );
     let verbosity = find_node(nodes, "acp_config:verbosity").expect("verbosity config");
     assert_eq!(verbosity["value"], 1, "config_option_update applied");
     let fast = find_node(nodes, "acp_config:fast").expect("boolean config");
@@ -1204,6 +1207,46 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         ],
     )
     .await;
+
+    // Commands advertised by the ACP agent take precedence over colliding local built-ins and
+    // are sent raw, without plugin slash expansion or auto-attached context blocks.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/compact" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/test" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    let log = wait_log(&mock_log, &["prompt: /compact", "prompt: /test"]).await;
+    assert!(
+        log.lines().any(|line| line == "prompt: /compact"),
+        "ACP /compact must be sent raw: {log}"
+    );
+    assert!(
+        log.lines().any(|line| line == "prompt: /test"),
+        "ACP /test must bypass plugin expansion and auto context: {log}"
+    );
+    assert!(
+        !log.contains("Write focused unit tests"),
+        "local /test expansion must be skipped for ACP-owned command: {log}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

@@ -1671,7 +1671,9 @@ pub fn run_mock_agent() {
                             "sessionUpdate": "available_commands_update",
                             "availableCommands": [
                                 { "name": "review", "description": "Review current changes" },
-                                { "name": "test", "description": "Run the test suite" }
+                                { "name": "test", "description": "Run the test suite" },
+                                { "name": "compact", "description": "Compact agent session context" },
+                                { "name": "export", "description": "Export agent session" }
                             ]
                         }),
                     );

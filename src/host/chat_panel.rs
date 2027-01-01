@@ -3864,14 +3864,17 @@ impl Engine {
         if input.is_empty() {
             return;
         }
-        if input.eq_ignore_ascii_case("/clear") {
+        let acp_backend =
+            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+        let acp_command = self.acp_advertises_command(&input);
+        if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
             self.chat.history_mode = false;
             self.set_chat_input("");
             self.render_chat_full();
             return;
         }
-        if input.eq_ignore_ascii_case("/help") {
+        if !acp_command && input.eq_ignore_ascii_case("/help") {
             self.chat.session.show_help = true;
             self.chat.session.draft.clear();
             self.chat.session.last_error = None;
@@ -3882,27 +3885,26 @@ impl Engine {
             self.reveal_chat_node("slash_panel");
             return;
         }
-        let acp_backend =
-            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
-        if !acp_backend && crate::chat::has_mcp_prompt_prefix(&input) {
+        if !acp_command && !acp_backend && crate::chat::has_mcp_prompt_prefix(&input) {
             self.start_mcp_prompt_turn(&input);
             return;
         }
-        if input.eq_ignore_ascii_case("/export html") {
+        if !acp_command && input.eq_ignore_ascii_case("/export html") {
             self.chat.session.draft.clear();
             self.set_chat_input("");
             self.start_chat_export("export_html");
             return;
         }
-        if input.eq_ignore_ascii_case("/export md")
-            || input.eq_ignore_ascii_case("/export markdown")
+        if !acp_command
+            && (input.eq_ignore_ascii_case("/export md")
+                || input.eq_ignore_ascii_case("/export markdown"))
         {
             self.chat.session.draft.clear();
             self.set_chat_input("");
             self.start_chat_export("export");
             return;
         }
-        if input.to_ascii_lowercase().starts_with("/export") {
+        if !acp_command && input.to_ascii_lowercase().starts_with("/export") {
             self.chat.session.notice = Some(match self.locale {
                 UiLocale::En => "Usage: /export md or /export html".to_owned(),
                 UiLocale::Zh => "用法：/export md 或 /export html".to_owned(),
@@ -3910,7 +3912,7 @@ impl Engine {
             self.render_chat_full();
             return;
         }
-        if input.eq_ignore_ascii_case("/compact") {
+        if !acp_command && input.eq_ignore_ascii_case("/compact") {
             let result = self.chat.session.compact_current(2);
             self.chat.history_mode = false;
             self.set_chat_input("");
@@ -3935,9 +3937,10 @@ impl Engine {
             return;
         }
 
-        if mentions::parse_mentions(&input)
-            .iter()
-            .any(|mention| matches!(mention, Mention::Codebase))
+        if !acp_command
+            && mentions::parse_mentions(&input)
+                .iter()
+                .any(|mention| matches!(mention, Mention::Codebase))
         {
             if let Some(pending) = &self.chat.codebase_lookup {
                 if pending.created.elapsed() < Duration::from_secs(20) {
@@ -4329,9 +4332,15 @@ impl Engine {
 
     fn begin_chat_turn(&mut self, input: String, resolved_symbols: Vec<(String, ContextItem)>) {
         self.chat.session.notice = None;
-        self.resolve_mentions(&input, &resolved_symbols);
-        let mention_notice = self.chat.session.notice.take();
-        self.auto_attach_context();
+        let acp_command = self.acp_advertises_command(&input);
+        let mention_notice = if acp_command {
+            None
+        } else {
+            self.resolve_mentions(&input, &resolved_symbols);
+            let notice = self.chat.session.notice.take();
+            self.auto_attach_context();
+            notice
+        };
         let acp_backend =
             self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
         if !acp_backend {
@@ -4377,13 +4386,20 @@ impl Engine {
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
             custom_commands.iter().map(|c| c.name.clone()).collect();
-        let auto_compacted = self.chat.session.auto_compact_if_needed();
+        let auto_compacted = if acp_command {
+            None
+        } else {
+            self.chat.session.auto_compact_if_needed()
+        };
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
-        let Some((expanded, context)) = self
-            .chat
-            .session
-            .prepare_user_turn_with_commands(&input, &custom_commands)
-        else {
+        let prepared = if acp_command {
+            self.chat.session.prepare_user_turn_raw(&input)
+        } else {
+            self.chat
+                .session
+                .prepare_user_turn_with_commands(&input, &custom_commands)
+        };
+        let Some((expanded, context)) = prepared else {
             return;
         };
         if mention_notice.is_some() {

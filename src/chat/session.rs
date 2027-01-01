@@ -694,11 +694,28 @@ impl ChatSession {
         input: &str,
         custom: &[crate::chat::commands::CustomCommand],
     ) -> Option<(String, Vec<ContextItem>)> {
+        self.prepare_user_turn_inner(input, Some(custom))
+    }
+
+    /// Records a user turn without expanding plugin slash commands (used for commands owned by
+    /// an external ACP agent).
+    pub fn prepare_user_turn_raw(&mut self, input: &str) -> Option<(String, Vec<ContextItem>)> {
+        self.prepare_user_turn_inner(input, None)
+    }
+
+    fn prepare_user_turn_inner(
+        &mut self,
+        input: &str,
+        custom: Option<&[crate::chat::commands::CustomCommand]>,
+    ) -> Option<(String, Vec<ContextItem>)> {
         let raw = input.trim();
         if raw.is_empty() || self.streaming {
             return None;
         }
-        let expanded = crate::chat::commands::expand_slash_command(raw, custom);
+        let expanded = match custom {
+            Some(custom) => crate::chat::commands::expand_slash_command(raw, custom),
+            None => raw.to_owned(),
+        };
         let context = std::mem::take(&mut self.attached);
         let images = std::mem::take(&mut self.attached_images);
         let mut user_message = ChatMessage::new("user", expanded.clone());
