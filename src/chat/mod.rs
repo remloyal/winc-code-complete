@@ -367,6 +367,8 @@ pub struct TabState {
     pub acp_plans: Vec<(String, Vec<(String, String)>)>,
     /// Latest experimental ACP context compaction state.
     pub acp_compaction: Option<AcpCompactionState>,
+    /// Prewarm sequence currently trying a deferred `session/load` fallback.
+    pub acp_deferred_load_seq: Option<u64>,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -420,6 +422,7 @@ impl Default for TabState {
             todo_items: Vec::new(),
             acp_plans: Vec::new(),
             acp_compaction: None,
+            acp_deferred_load_seq: None,
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,

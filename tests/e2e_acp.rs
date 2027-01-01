@@ -3691,3 +3691,190 @@ async fn e2e_acp_searchable_session_picker_loads_selected() {
     assert!(status.success(), "plugin exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_acp_reopened_conversation_loads_when_resume_unsupported() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_load_fallback_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_NO_RESUME", "1")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "first message" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Hello from ACP.")
+            && msg.to_string().contains("Done.")
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    // Closing the last tab creates a fresh conversation (session/new #2). Reopening the
+    // archived conversation must fall back to session/load because resume is unsupported.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_close:1" }
+    }))
+    .await;
+    wait_log_count(&mock_log, "session/new:", 2).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "conv:1" }
+    }))
+    .await;
+    let loaded = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "send").is_some()
+                && find_node(nodes, "stop").is_none()
+                && text.contains("ACP session loaded.")
+                && text.contains("Previous question")
+                && text.contains("Replayed session.")
+        })
+        .await;
+    let chat_root = find_node(&loaded["params"]["nodes"], "chat_root")
+        .map(|node| node.to_string())
+        .unwrap_or_default();
+    assert!(
+        !chat_root.contains("first message"),
+        "session/load replay should replace local message history: {chat_root}"
+    );
+    assert!(
+        chat_root.contains("Previous question") && chat_root.contains("Replayed session."),
+        "replayed history missing: {chat_root}"
+    );
+    let log = wait_log(&mock_log, &["session/load:", "mock-session-1"]).await;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("session/load:"))
+            .count(),
+        1,
+        "expected one deferred session/load: {log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("session/new:"))
+            .count(),
+        2,
+        "deferred session/load must not create an extra session/new: {log}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "second message" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("second message")
+            && msg.to_string().contains("Replayed session.")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    let log = wait_log(&mock_log, &["prompt: second message"]).await;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("session/new:"))
+            .count(),
+        2,
+        "prompt after deferred load must use the loaded session: {log}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}

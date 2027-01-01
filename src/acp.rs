@@ -1867,6 +1867,13 @@ pub enum AcpEvent {
         capabilities: Capabilities,
         auth_methods: Vec<AuthMethod>,
     },
+    /// The agent supports `session/load` but not `session/resume` for a persisted session.
+    /// The engine clears local history, backs it up, and performs the load request itself.
+    DeferredLoad {
+        seq: u64,
+        session_id: String,
+        cwd: String,
+    },
     SessionReady {
         seq: u64,
         session_id: String,
@@ -2040,6 +2047,14 @@ pub fn run_mock_agent() {
     let terminal_auth = std::env::var("WINC_ACP_MOCK_TERMINAL_AUTH")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let no_resume = std::env::var("WINC_ACP_MOCK_NO_RESUME")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let resume_capability = if no_resume {
+        Value::Null
+    } else {
+        json!({})
+    };
     let auth_marker = std::env::var_os("WINC_ACP_MOCK_AUTH_FILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("winc-complete-acp-mock-auth"));
@@ -2078,7 +2093,7 @@ pub fn run_mock_agent() {
                             "loadSession": true,
                 "sessionCapabilities": {
                     "list": {},
-                    "resume": {},
+                    "resume": resume_capability,
                     "close": {},
                     "delete": {},
                     "fork": {},

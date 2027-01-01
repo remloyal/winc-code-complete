@@ -664,6 +664,7 @@ impl Engine {
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
+        self.chat.acp_deferred_load_seq = None;
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
@@ -1211,6 +1212,92 @@ impl Engine {
         true
     }
 
+    /// Starts a deferred `session/load` for a persisted conversation whose agent supports
+    /// `session/load` but not `session/resume`. Local history is backed up before replay and
+    /// restored on failure or when the agent replays no messages.
+    fn acp_start_deferred_load(&mut self, seq: u64, session_id: String, cwd: String) {
+        let Some((conn, capabilities)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.conn.clone(), rt.capabilities.clone()))
+        else {
+            return;
+        };
+        if !capabilities.load {
+            log_warn!("deferred session/load requested but agent does not advertise loadSession");
+            self.chat.session.set_current_acp_session_id(None);
+            self.chat.acp_prewarm_seq = Some(seq);
+            if !self.spawn_acp_session_setup(seq, None) {
+                self.chat.acp_prewarm_seq = None;
+            }
+            return;
+        }
+        let mcp_servers = self.acp_workspace_mcp_servers();
+        let additional_directories = if capabilities.additional_directories {
+            self.acp_additional_directories()
+        } else {
+            Vec::new()
+        };
+        let previous_messages = self.chat.session.current().messages.clone();
+        let previous_summary = self.chat.session.current().summary.clone();
+        {
+            let conversation = self.chat.session.current_mut();
+            conversation.messages.clear();
+            conversation.summary = None;
+        }
+        self.chat.session.last_error = None;
+        self.chat.session.notice = Some(self.acp_text(
+            "Restoring ACP session from saved conversation…",
+            "正在从已保存对话恢复 ACP 会话…",
+        ));
+        self.chat.todo_items.clear();
+        self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
+                session_id: rt.session_id.clone(),
+                modes: rt.modes.clone(),
+                config_options: rt.config_options.clone(),
+                commands: rt.commands.clone(),
+                usage: rt.usage.clone(),
+                thought: rt.thought.clone(),
+                messages: previous_messages,
+                summary: previous_summary,
+            });
+            rt.session_id = Some(session_id.clone());
+            rt.modes = None;
+            rt.config_options.clear();
+            rt.usage = None;
+            rt.thought.clear();
+        }
+        self.chat.acp_deferred_load_seq = Some(seq);
+        self.chat.acp_prewarm_seq = Some(seq);
+        self.sync_acp_view();
+        let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
+        let kind = crate::acp::ControlKind::Load {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+        };
+        std::thread::spawn(move || {
+            let result = crate::acp::session_load_with_dirs(
+                &conn,
+                &session_id,
+                &cwd,
+                &mcp_servers,
+                &additional_directories,
+            );
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
+                event: AcpEvent::ControlDone { kind, result },
+            });
+        });
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
     /// Calls experimental `session/fork` when the agent advertises the capability.
     #[allow(dead_code)]
     pub fn acp_fork_session(&mut self, session_id: String, cwd: String) -> bool {
@@ -1498,6 +1585,26 @@ impl Engine {
                         auth_methods: auth_methods.clone(),
                     },
                 });
+                if blocks.is_none() && !capabilities.resume && capabilities.load {
+                    if let Some(candidate) = resume_candidate
+                        .as_ref()
+                        .filter(|candidate| !candidate.session_id.trim().is_empty())
+                    {
+                        log_debug!(
+                            "acp deferred session/load start session={}",
+                            candidate.session_id
+                        );
+                        let _ = worker_tx.send(WorkerEvent::Acp {
+                            tab_id: thread_tab_id,
+                            event: AcpEvent::DeferredLoad {
+                                seq,
+                                session_id: candidate.session_id.clone(),
+                                cwd: thread_cwd.clone(),
+                            },
+                        });
+                        return;
+                    }
+                }
                 acp_session_and_prompt(
                     thread_conn,
                     worker_tx,
@@ -1544,6 +1651,27 @@ impl Engine {
                 .acp_resume_candidate
                 .take()
                 .or_else(|| self.stored_resume_candidate());
+            if blocks.is_none() && !capabilities.resume && capabilities.load {
+                if let Some(candidate) = resume
+                    .as_ref()
+                    .filter(|candidate| !candidate.session_id.trim().is_empty())
+                {
+                    log_debug!(
+                        "acp deferred session/load start session={} (reused connection)",
+                        candidate.session_id
+                    );
+                    self.chat.acp_prewarm_seq = Some(seq);
+                    let _ = self.worker_tx.send(WorkerEvent::Acp {
+                        tab_id,
+                        event: AcpEvent::DeferredLoad {
+                            seq,
+                            session_id: candidate.session_id.clone(),
+                            cwd,
+                        },
+                    });
+                    return true;
+                }
+            }
             std::thread::spawn(move || {
                 acp_session_and_prompt(
                     conn,
@@ -1602,6 +1730,13 @@ impl Engine {
     pub(super) fn start_acp_prompt(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
         self.chat.acp_prompt_blocks = Some(blocks.clone());
         self.chat.acp_auth_retry = None;
+        if self.chat.acp_prewarm_seq.is_some() {
+            self.chat.acp_pending_prompt = Some((seq, blocks));
+            self.chat.session.notice =
+                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
+            self.render_chat_full();
+            return true;
+        }
         if self
             .chat
             .acp
@@ -1616,13 +1751,6 @@ impl Engine {
                 self.acp_text("No ACP session is available.", "当前没有可用的 ACP 会话。");
             self.finish_chat_error(message);
             return false;
-        }
-        if self.chat.acp_prewarm_seq.is_some() {
-            self.chat.acp_pending_prompt = Some((seq, blocks));
-            self.chat.session.notice =
-                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
-            self.render_chat_full();
-            return true;
         }
         self.spawn_acp_session_setup(seq, Some(blocks))
     }
@@ -1646,6 +1774,24 @@ impl Engine {
                             self.render_chat_full();
                         }
                     }
+                }
+            }
+            AcpEvent::DeferredLoad {
+                seq,
+                session_id,
+                cwd,
+            } => {
+                if self.chat.acp_prewarm_seq != Some(seq) {
+                    return;
+                }
+                if self.chat.acp_pending_prompt.is_some() {
+                    log_debug!("acp deferred session/load skipped: prompt already queued");
+                    self.chat.session.set_current_acp_session_id(None);
+                    if !self.spawn_acp_session_setup(seq, None) {
+                        self.chat.acp_prewarm_seq = None;
+                    }
+                } else {
+                    self.acp_start_deferred_load(seq, session_id, cwd);
                 }
             }
             AcpEvent::SessionReady {
@@ -1970,7 +2116,70 @@ impl Engine {
             },
             ControlKind::List { .. } => {}
             ControlKind::Load { session_id, .. } => {
+                let deferred_seq = self.chat.acp_deferred_load_seq.take();
+                let pending = if deferred_seq.is_some() {
+                    self.chat.acp_pending_prompt.take()
+                } else {
+                    None
+                };
+                let fallback_messages = if deferred_seq.is_some() {
+                    self.chat
+                        .acp
+                        .as_ref()
+                        .and_then(|rt| rt.reopen_backup.as_ref())
+                        .and_then(|backup| {
+                            (!backup.messages.is_empty())
+                                .then(|| (backup.messages.clone(), backup.summary.clone()))
+                        })
+                } else {
+                    None
+                };
+                let ok = result.is_ok();
                 self.acp_reopen_done(session_id, result, true);
+                if let Some(seq) = deferred_seq {
+                    if ok {
+                        if self.chat.session.current().messages.is_empty() {
+                            if let Some((messages, summary)) = fallback_messages {
+                                let conversation = self.chat.session.current_mut();
+                                conversation.messages = messages;
+                                conversation.summary = summary;
+                                self.chat.session.save();
+                            }
+                        }
+                        if let Some((pseq, pblocks)) = pending {
+                            self.chat.stream_seq = pseq;
+                            self.chat.session.begin_stream();
+                            self.chat.acp_prompt_blocks = Some(pblocks.clone());
+                            self.chat.session.notice = None;
+                            if self.send_acp_prompt_on_session(pseq, pblocks) {
+                                if self.chat.open {
+                                    self.render_chat_full();
+                                }
+                            } else {
+                                let message = self.acp_text(
+                                    "No ACP session is available.",
+                                    "当前没有可用的 ACP 会话。",
+                                );
+                                self.finish_chat_error(message);
+                            }
+                        }
+                    } else {
+                        // A stored session can no longer be loaded (for example the agent
+                        // deleted it). Start a fresh session instead of retrying load forever.
+                        self.chat.session.set_current_acp_session_id(None);
+                        self.chat.acp_prewarm_seq = Some(seq);
+                        self.chat.acp_resume_candidate = None;
+                        if let Some((pseq, pblocks)) = pending {
+                            self.chat.stream_seq = pseq;
+                            self.chat.session.begin_stream();
+                            self.chat.acp_prompt_blocks = Some(pblocks.clone());
+                            self.chat.acp_pending_prompt = Some((pseq, pblocks));
+                        }
+                        if !self.spawn_acp_session_setup(seq, None) {
+                            self.chat.acp_prewarm_seq = None;
+                        }
+                    }
+                }
             }
             ControlKind::Resume { session_id, .. } => {
                 self.acp_reopen_done(session_id, result, false);
@@ -2117,6 +2326,7 @@ impl Engine {
                     let conv = self.chat.session.current_mut();
                     conv.messages = messages;
                     conv.summary = restored_summary.flatten();
+                    self.chat.session.save();
                 }
                 self.acp_control_failed(if load { "load" } else { "resume" }, &err);
             }
@@ -2139,6 +2349,7 @@ impl Engine {
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
+        self.chat.acp_deferred_load_seq = None;
         self.chat.acp_resume_candidate = None;
         self.acp_clear_turn_state();
     }

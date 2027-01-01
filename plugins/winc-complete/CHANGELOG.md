@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Deferred `session/load` fallback for load-only ACP agents
+- **Reopen stored sessions on load-only agents**: when reopening a conversation with a persisted `acp_session_id` and the agent advertises `loadSession` but not `session/resume` (for example pi-acp), the worker now emits `AcpEvent::DeferredLoad` instead of creating a fresh session. The engine clears only the local message history (saving a backup of messages/summary and runtime state), sends `session/load` with the current MCP servers and supported `additionalDirectories`, and lets replay updates rebuild the transcript. If the agent replays no messages, the backed-up local history is restored; if the load fails, the stored session id is cleared and a fresh `session/new` is started on the same connection. Prompts sent while a restore is in progress are queued behind prewarm (`start_acp_prompt` now checks prewarm before an already-set `session_id`), then sent on the restored session. The mock agent mimics load-only agents with `WINC_ACP_MOCK_NO_RESUME=1`.
+- No version number change for this commit (version stays 0.0.20).
+- Tests: 209 unit + 66 e2e (18 ACP, 18 Agent, 24 Chat, 6 protocol) = 275 passing.
+
 ### ACP multi-root `additionalDirectories` support
 - **Forward Winc workspace folders**: `winc/initialize` and `winc/foldersChanged` now populate `Engine.workspace_folders` from Winc's local extra folders (`{path, remote}` or plain strings; remote folders are skipped and duplicates removed). `winc/workspaceChanged` now also reads the top-level `place(root)` path, and `winc/foldersChanged` no longer overwrites the main workspace root with the first extra folder.
 - **ACP `additionalDirectories`**: `Capabilities` parses `sessionCapabilities.additionalDirectories`; when the agent advertises it, extra local workspace folders are sent as `additionalDirectories` on `session/new`, `session/resume`, `session/load` and `session/fork` (omitted when empty or unsupported). New param builders (`session_*_params_with_dirs`) and `session_*_with_dirs` helpers keep the existing parameter shapes when there are no extra folders.
