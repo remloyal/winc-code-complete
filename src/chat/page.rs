@@ -920,31 +920,37 @@ fn backend_labels(locale: UiLocale) -> Vec<String> {
 }
 
 fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
-    let labels: &[&str] = match locale {
-        UiLocale::En => &["Claude", "Codex", "Gemini", "Cline", "Qwen", "Custom"],
-        UiLocale::Zh => &["Claude", "Codex", "Gemini", "Cline", "Qwen", "自定义"],
-    };
-    labels.iter().map(|s| (*s).to_owned()).collect()
+    ACP_AGENT_VALUES
+        .iter()
+        .map(|preset| acp_agent_label(preset, locale))
+        .collect()
 }
 
-/// Display name for one ACP preset, shared by the `+` menu and switch notices.
+/// Display name for one ACP preset, shared by the `+` menu and settings select.
 pub fn acp_agent_label(preset: &str, locale: UiLocale) -> String {
-    let normalized = preset.trim().to_ascii_lowercase();
+    let normalized = crate::config::normalize_acp_agent_preset(preset);
     let name = match normalized.as_str() {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "gemini" => "Gemini CLI",
+        "copilot" => "GitHub Copilot",
+        "cursor" => "Cursor",
+        "opencode" => "OpenCode",
+        "pi" => "pi",
         "cline" => "Cline",
         "qwen" => "Qwen Code",
+        "kimi" => "Kimi Code",
+        "goose" => "goose",
+        "amp" => "Amp",
+        "auggie" => "Auggie CLI",
+        "kilo" => "Kilo",
+        "antigravity" => "Google Antigravity",
         "custom" => match locale {
             UiLocale::En => "Custom ACP",
             UiLocale::Zh => "自定义 ACP",
         },
         other if !other.is_empty() => other,
-        _ => match locale {
-            UiLocale::En => "ACP agent",
-            UiLocale::Zh => "ACP agent",
-        },
+        _ => "ACP agent",
     };
     name.to_owned()
 }
@@ -4393,8 +4399,18 @@ mod tests {
         assert!(labels.contains(&"Claude Code"));
         assert!(labels.contains(&"Codex"));
         assert!(labels.contains(&"Gemini CLI"));
+        assert!(labels.contains(&"GitHub Copilot"));
+        assert!(labels.contains(&"Cursor"));
+        assert!(labels.contains(&"OpenCode"));
+        assert!(labels.contains(&"pi"));
         assert!(labels.contains(&"Cline"));
         assert!(labels.contains(&"Qwen Code"));
+        assert!(labels.contains(&"Kimi Code"));
+        assert!(labels.contains(&"goose"));
+        assert!(labels.contains(&"Amp"));
+        assert!(labels.contains(&"Auggie CLI"));
+        assert!(labels.contains(&"Kilo"));
+        assert!(labels.contains(&"Google Antigravity"));
         assert!(labels.contains(&"Custom ACP"));
         assert!(labels.contains(&"New ACP conversation"));
         assert!(labels.contains(&"Refresh ACP sessions"));
@@ -4449,10 +4465,13 @@ mod tests {
 
         // Agent choices are available even when the backend view is absent.
         let plain = new_menu_items(None, UiLocale::Zh);
-        assert_eq!(plain.len(), 8);
+        assert_eq!(plain.len(), 18);
         assert_eq!(plain[0].label, "新建聊天");
         assert!(plain.iter().any(|item| item.label == "内置 Agent"));
         assert!(plain.iter().any(|item| item.label == "Claude Code"));
+        assert!(plain.iter().any(|item| item.label == "OpenCode"));
+        assert!(plain.iter().any(|item| item.label == "pi"));
+        assert!(plain.iter().any(|item| item.label == "Kimi Code"));
         assert!(plain.iter().any(|item| item.label == "自定义 ACP"));
     }
 

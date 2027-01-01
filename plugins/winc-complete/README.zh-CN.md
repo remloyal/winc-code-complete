@@ -133,9 +133,9 @@ globs: ["src/**/*.rs", "tests/**"]
 
 将 `agentBackend` 设为 `acp` 后，Agent 模式会通过外部 [Agent Client Protocol](https://agentclientprotocol.com) v1 Agent 运行，而不是内置工具循环（Chat 模式与 FIM 补全不变）。面板顶部会显示 `ACP · <agent>`。
 
-- 用 `acpAgent` 选择预设：`claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`codex`（`npx -y @agentclientprotocol/codex-acp`）、`gemini`（`npx -y @google/gemini-cli --acp`）、`cline`（`npx -y cline --acp`）、`qwen`（`npx -y @qwen-code/qwen-code --acp`）；或选 `custom` 并在 `acpCommand` 填写自定义命令行（如 `my-agent --acp`）。预设需要 `PATH` 中有 `npx`；Agent 自行完成模型登录，不使用插件密钥。
+- 用 `acpAgent` 选择预设（兼容注册表 id/别名，如 `pi-acp`、`opencode-v2`、`kimi-code`、`antigravity-acp`、`github-copilot-cli`）：`claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`codex`（`npx -y @agentclientprotocol/codex-acp`）、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`；或选 `custom` 并在 `acpCommand` 填写自定义命令行（如 `my-agent --acp`）。若 `PATH` 中已安装对应 CLI 会优先直接启动（如 `opencode acp`、`kimi acp`、`agy acp --process-per-session`），npm 分发的预设回退到 `npx -y …`（`opencode-ai`、`pi-acp`、`@github/copilot`、`@moonshot-ai/kimi-code`、`@augmentcode/auggie`、`@kilocode/cli`）；`cursor` 使用 `cursor-agent acp`，`goose` 使用 `goose acp`，`amp` 使用 `amp-acp`。Agent 自行完成模型登录，不使用插件密钥。
 - Agent 进程在首次 Agent 提问时启动，同一会话跨轮复用；在新建/清空、切换对话或模式、设置变更、工作区切换、Agent 退出或点击停止（发送 `session/cancel`）时重置。
-- 右上角 **＋** 菜单可直接切换到 ACP 预设（Claude Code、Codex、Gemini CLI、Cline、Qwen Code、自定义 ACP）或切回内置 Agent，无需进入设置；并管理 ACP 会话：**新建 ACP 对话**、刷新 `session/list`（分页时提供 **加载更多 ACP 会话**）、加载/恢复已存会话、关闭/删除当前会话，以及 Agent 声明认证方式时的 `authenticate` 登录。工作区 `.winc-complete/mcp.json`（回退 `.mcp.json`）配置的 MCP 服务器会作为 `mcpServers` 随 `session/new`/`session/load`/`session/resume` 转发。`usage_update` 在面板底部显示为 `ACP 用量：used / size Token（pct%）`（含可选费用）。
+- 右上角 **＋** 菜单可直接切换到 ACP 预设（Claude Code、Codex、Gemini CLI、GitHub Copilot、Cursor、OpenCode、pi、Cline、Qwen Code、Kimi Code、goose、Amp、Auggie CLI、Kilo、Google Antigravity、自定义 ACP）或切回内置 Agent，无需进入设置；并管理 ACP 会话：**新建 ACP 对话**、刷新 `session/list`（分页时提供 **加载更多 ACP 会话**）、加载/恢复已存会话、关闭/删除当前会话，以及 Agent 声明认证方式时的 `authenticate` 登录。工作区 `.winc-complete/mcp.json`（回退 `.mcp.json`）配置的 MCP 服务器会作为 `mcpServers` 随 `session/new`/`session/load`/`session/resume` 转发。`usage_update` 在面板底部显示为 `ACP 用量：used / size Token（pct%）`（含可选费用）。
 - 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、`session/load`/`resume` 回放的 `user_message_chunk` 用户消息、工具调用（`tool_call`、`tool_call_update`）、计划、模式/配置选项（`session/set_mode`、`session/set_config_option`）、用量更新与可用命令。认证相关错误会显示 `ACP agent 需要登录认证——请点击右上角 + → ACP 登录认证。`；登录成功后会保留原提示词并自动重试一次上一条因认证失败的消息（提示显示 `— 正在重试上一条消息…`）。
 - `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
 - `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。客户端终端能力已支持（`terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill`、`terminal/release`，通过 `terminal: true` 声明），cwd 限制在工作区内、带输出字节上限并在重置/停止时清理；其他客户端方法返回 `method not found`。`$/cancel_request` 会关闭待处理权限卡片并回复 `cancelled`。
@@ -182,7 +182,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `autoContext` | `true` | 发送消息且未手动附加上下文时，自动附带当前编辑器选区（或当前文件） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
 | `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
-| `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`cline`、`qwen`、`custom` |
+| `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`、`custom`（支持注册表别名） |
 | `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 | `embeddingModel` | `""` | 可选的嵌入模型，用于 `@codebase` 语义检索与 FIM 语义上下文（留空关闭） |
 | `embeddingBaseUrl` | `""` | 可选嵌入端点 Base URL 覆盖 |

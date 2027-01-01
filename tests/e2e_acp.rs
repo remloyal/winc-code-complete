@@ -599,8 +599,21 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
     assert!(menu_index(&first, "Claude Code").is_some(), "{first}");
     assert!(menu_index(&first, "Codex").is_some(), "{first}");
     assert!(menu_index(&first, "Gemini CLI").is_some(), "{first}");
+    assert!(menu_index(&first, "GitHub Copilot").is_some(), "{first}");
+    assert!(menu_index(&first, "Cursor").is_some(), "{first}");
+    assert!(menu_index(&first, "OpenCode").is_some(), "{first}");
+    assert!(menu_index(&first, "pi").is_some(), "{first}");
     assert!(menu_index(&first, "Cline").is_some(), "{first}");
     assert!(menu_index(&first, "Qwen Code").is_some(), "{first}");
+    assert!(menu_index(&first, "Kimi Code").is_some(), "{first}");
+    assert!(menu_index(&first, "goose").is_some(), "{first}");
+    assert!(menu_index(&first, "Amp").is_some(), "{first}");
+    assert!(menu_index(&first, "Auggie CLI").is_some(), "{first}");
+    assert!(menu_index(&first, "Kilo").is_some(), "{first}");
+    assert!(
+        menu_index(&first, "Google Antigravity").is_some(),
+        "{first}"
+    );
     assert!(menu_index(&first, "Custom ACP").is_some(), "{first}");
     let options = find_node(&first["params"]["nodes"], "new_menu").unwrap()["options"]
         .as_array()
@@ -646,8 +659,41 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .unwrap();
     assert!(builtin_option.get("note").is_none(), "{codex}");
 
+    // Pick one of the registry-style presets (OpenCode) directly from the menu.
+    let opencode_index = menu_index(&codex, "OpenCode").expect("OpenCode menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": opencode_index }
+    }))
+    .await;
+    let opencode = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Switched to ACP agent: OpenCode")
+                && msg.to_string().contains("ACP · opencode")
+        })
+        .await;
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["agent_backend"], "acp", "{saved}");
+    assert_eq!(saved["acp_agent"], "opencode", "{saved}");
+    let opencode_options = find_node(&opencode["params"]["nodes"], "new_menu").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let opencode_option = opencode_options
+        .iter()
+        .find(|option| option["label"] == "OpenCode")
+        .unwrap();
+    assert_eq!(opencode_option["note"], "current", "{opencode}");
+    let codex_option = opencode_options
+        .iter()
+        .find(|option| option["label"] == "Codex")
+        .unwrap();
+    assert!(codex_option.get("note").is_none(), "{opencode}");
+
     // Switch to the configured custom ACP agent and immediately run a prompt.
-    let custom_index = menu_index(&codex, "Custom ACP").expect("Custom ACP menu item");
+    let custom_index = menu_index(&opencode, "Custom ACP").expect("Custom ACP menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",

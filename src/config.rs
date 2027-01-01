@@ -187,16 +187,78 @@ impl AgentBackend {
     }
 }
 
-/// Built-in ACP agent presets.
-pub fn acp_preset_command(preset: &str) -> Option<&'static str> {
-    match preset {
-        "claude" => Some("npx -y @agentclientprotocol/claude-agent-acp"),
-        "codex" => Some("npx -y @agentclientprotocol/codex-acp"),
-        "gemini" => Some("npx -y @google/gemini-cli --acp"),
-        "cline" => Some("npx -y cline --acp"),
-        "qwen" => Some("npx -y @qwen-code/qwen-code --acp"),
-        _ => None,
+/// Maps ACP registry ids / common aliases to the canonical preset keys used by the panel.
+pub fn normalize_acp_agent_preset(value: &str) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "claude" | "claude-acp" | "claude-code" | "claude-code-acp" => "claude",
+        "codex" | "codex-acp" => "codex",
+        "gemini" | "gemini-cli" => "gemini",
+        "copilot" | "github-copilot" | "github-copilot-cli" => "copilot",
+        "cursor" | "cursor-agent" => "cursor",
+        "opencode" | "opencode-v2" | "opencode-ai" => "opencode",
+        "pi" | "pi-acp" => "pi",
+        "cline" => "cline",
+        "qwen" | "qwen-code" => "qwen",
+        "kimi" | "kimi-code" => "kimi",
+        "goose" => "goose",
+        "amp" | "amp-acp" => "amp",
+        "auggie" | "augment" => "auggie",
+        "kilo" | "kilocode" => "kilo",
+        "antigravity" | "antigravity-acp" | "agy" | "google-antigravity" => "antigravity",
+        "custom" => "custom",
+        _ => return normalized,
     }
+    .to_owned()
+}
+
+fn program_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        if dir.join(name).is_file() {
+            return true;
+        }
+        cfg!(windows)
+            && ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|ext| dir.join(format!("{name}.{ext}")).is_file())
+    })
+}
+
+fn acp_preset_command_for(preset: &str, has_program: &dyn Fn(&str) -> bool) -> Option<String> {
+    let choose = |local_program: &str, local: &str, fallback: &str| -> String {
+        if has_program(local_program) {
+            local.to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    };
+    let command = match preset {
+        "claude" => "npx -y @agentclientprotocol/claude-agent-acp".to_owned(),
+        "codex" => "npx -y @agentclientprotocol/codex-acp".to_owned(),
+        "gemini" => choose("gemini", "gemini --acp", "npx -y @google/gemini-cli --acp"),
+        "copilot" => choose("copilot", "copilot --acp", "npx -y @github/copilot --acp"),
+        "cursor" => "cursor-agent acp".to_owned(),
+        "opencode" => choose("opencode", "opencode acp", "npx -y opencode-ai acp"),
+        "pi" => choose("pi-acp", "pi-acp", "npx -y pi-acp"),
+        "cline" => choose("cline", "cline --acp", "npx -y cline --acp"),
+        "qwen" => choose("qwen", "qwen --acp", "npx -y @qwen-code/qwen-code --acp"),
+        "kimi" => choose("kimi", "kimi acp", "npx -y @moonshot-ai/kimi-code acp"),
+        "goose" => "goose acp".to_owned(),
+        "amp" => "amp-acp".to_owned(),
+        "auggie" => choose("auggie", "auggie --acp", "npx -y @augmentcode/auggie --acp"),
+        "kilo" => choose("kilo", "kilo acp", "npx -y @kilocode/cli acp"),
+        "antigravity" => "agy acp --process-per-session".to_owned(),
+        _ => return None,
+    };
+    Some(command)
+}
+
+/// Built-in ACP agent presets. Prefers an installed CLI on `PATH` when one exists.
+pub fn acp_preset_command(preset: &str) -> Option<String> {
+    acp_preset_command_for(preset, &program_on_path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +292,7 @@ pub struct PluginConfig {
     pub approval_policy: ApprovalPolicy,
     /// Agent mode backend: built-in tool loop or external ACP agent.
     pub agent_backend: AgentBackend,
-    /// ACP agent preset (`custom`, `claude`, `codex`, `gemini`, `cline`, `qwen`).
+    /// ACP agent preset (`custom`, `claude`, `codex`, `gemini`, `opencode`, `pi`, ...).
     pub acp_agent: String,
     /// Custom ACP agent command line when `acp_agent` is `custom`.
     pub acp_command: String,
@@ -412,7 +474,7 @@ impl PluginConfig {
             cfg.agent_backend = AgentBackend::parse(v);
         }
         if let Some(v) = obj.get("acpAgent").and_then(Value::as_str) {
-            let preset = v.trim().to_ascii_lowercase();
+            let preset = normalize_acp_agent_preset(v);
             if !preset.is_empty() {
                 cfg.acp_agent = preset;
             }
@@ -513,7 +575,7 @@ impl PluginConfig {
             let command = self.acp_command.trim();
             (!command.is_empty()).then(|| command.to_owned())
         } else {
-            acp_preset_command(&self.acp_agent).map(str::to_owned)
+            acp_preset_command(&self.acp_agent)
         }
     }
 
@@ -825,6 +887,73 @@ mod tests {
         );
         assert!(PluginConfig::default().auto_context);
         assert!(!PluginConfig::from_settings(&json!({ "autoContext": false })).auto_context);
+    }
+
+    #[test]
+    fn resolves_registry_acp_presets_and_aliases() {
+        let none = |_: &str| false;
+        assert_eq!(
+            acp_preset_command_for("opencode", &none).as_deref(),
+            Some("npx -y opencode-ai acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("opencode", &|program| program == "opencode").as_deref(),
+            Some("opencode acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("pi", &none).as_deref(),
+            Some("npx -y pi-acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("pi", &|program| program == "pi-acp").as_deref(),
+            Some("pi-acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("kimi", &|program| program == "kimi").as_deref(),
+            Some("kimi acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("kimi", &none).as_deref(),
+            Some("npx -y @moonshot-ai/kimi-code acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("copilot", &none).as_deref(),
+            Some("npx -y @github/copilot --acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("cursor", &none).as_deref(),
+            Some("cursor-agent acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("goose", &none).as_deref(),
+            Some("goose acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("amp", &none).as_deref(),
+            Some("amp-acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("auggie", &none).as_deref(),
+            Some("npx -y @augmentcode/auggie --acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("kilo", &|program| program == "kilo").as_deref(),
+            Some("kilo acp")
+        );
+        assert_eq!(
+            acp_preset_command_for("antigravity", &none).as_deref(),
+            Some("agy acp --process-per-session")
+        );
+        assert!(acp_preset_command_for("missing", &none).is_none());
+
+        assert_eq!(normalize_acp_agent_preset("pi-acp"), "pi");
+        assert_eq!(normalize_acp_agent_preset("opencode-v2"), "opencode");
+        assert_eq!(normalize_acp_agent_preset("kimi-code"), "kimi");
+        assert_eq!(normalize_acp_agent_preset("antigravity-acp"), "antigravity");
+        assert_eq!(normalize_acp_agent_preset("github-copilot-cli"), "copilot");
+        let parsed = PluginConfig::from_settings(&json!({ "acpAgent": "opencode-v2" }));
+        assert_eq!(parsed.acp_agent, "opencode");
+        assert_eq!(parsed.acp_label(), "opencode");
     }
 
     #[test]

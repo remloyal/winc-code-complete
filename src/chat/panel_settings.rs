@@ -10,14 +10,31 @@ use serde::{Deserialize, Serialize};
 use crate::chat::llm::ModelInfo;
 pub use crate::config::{format_always_allow_tools, parse_always_allow_tools};
 use crate::config::{
-    normalize_always_allow_list, AgentBackend, ApprovalPolicy, ContextSize, MultilineMode,
-    PluginConfig, Provider,
+    normalize_acp_agent_preset, normalize_always_allow_list, AgentBackend, ApprovalPolicy,
+    ContextSize, MultilineMode, PluginConfig, Provider,
 };
 
 pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
 pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
 pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
-pub const ACP_AGENT_VALUES: &[&str] = &["claude", "codex", "gemini", "cline", "qwen", "custom"];
+pub const ACP_AGENT_VALUES: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "copilot",
+    "cursor",
+    "opencode",
+    "pi",
+    "cline",
+    "qwen",
+    "kimi",
+    "goose",
+    "amp",
+    "auggie",
+    "kilo",
+    "antigravity",
+    "custom",
+];
 
 /// One reasoning effort option: UI tier and the value sent to the provider API.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -562,7 +579,7 @@ impl SavedPanelSettings {
             config.agent_backend = AgentBackend::parse(value);
         }
         if let Some(value) = &self.acp_agent {
-            config.acp_agent = value.trim().to_ascii_lowercase();
+            config.acp_agent = normalize_acp_agent_preset(value);
         }
         if let Some(value) = &self.acp_command {
             config.acp_command = value.trim().to_owned();
@@ -764,7 +781,7 @@ impl SettingsDraft {
             approval_policy: approval_policy_name(config.approval_policy).to_owned(),
             auto_context: config.auto_context,
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
-            acp_agent: config.acp_agent.clone(),
+            acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
             context_size: config.context_size.as_str().to_owned(),
             template: config.template.clone(),
@@ -789,7 +806,7 @@ impl SettingsDraft {
         config.approval_policy = ApprovalPolicy::parse(&self.approval_policy);
         config.auto_context = self.auto_context;
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
-        config.acp_agent = self.acp_agent.trim().to_ascii_lowercase();
+        config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
         config.context_size = ContextSize::parse(&self.context_size);
         config.template = normalize_template(&self.template);
@@ -849,7 +866,11 @@ impl SettingsDraft {
             auto_context: (self.auto_context != base.auto_context).then_some(self.auto_context),
             agent_backend: (self.agent_backend != agent_backend_name(base.agent_backend))
                 .then(|| self.agent_backend.clone()),
-            acp_agent: (self.acp_agent != base.acp_agent).then(|| self.acp_agent.clone()),
+            acp_agent: {
+                let agent = normalize_acp_agent_preset(&self.acp_agent);
+                let base_agent = normalize_acp_agent_preset(&base.acp_agent);
+                (agent != base_agent).then_some(agent)
+            },
             acp_command: diff_str(&self.acp_command, &base.acp_command),
             context_size: (context_size != base.context_size)
                 .then(|| context_size.as_str().to_owned()),
