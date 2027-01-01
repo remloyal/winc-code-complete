@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    normalize_acp_agent_preset, normalize_always_allow_list, AgentBackend, ApprovalPolicy,
-    ContextSize, MultilineMode, PluginConfig, Provider,
+    normalize_acp_agent_preset, normalize_always_allow_list, AgentBackend, AgentEngine,
+    ApprovalPolicy, ContextSize, MultilineMode, PluginConfig, Provider,
 };
 
 use super::{
@@ -37,6 +37,8 @@ pub struct SavedPanelSettings {
     pub concise_chat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_engine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +97,7 @@ impl SavedPanelSettings {
             && self.auto_title.is_none()
             && self.concise_chat.is_none()
             && self.agent_backend.is_none()
+            && self.agent_engine.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
             && self.acp_init_command.is_none()
@@ -173,6 +176,9 @@ impl SavedPanelSettings {
         }
         if let Some(value) = &self.agent_backend {
             config.agent_backend = AgentBackend::parse(value);
+        }
+        if let Some(value) = &self.agent_engine {
+            config.agent_engine = AgentEngine::parse(value);
         }
         if let Some(value) = &self.acp_agent {
             config.acp_agent = normalize_acp_agent_preset(value);

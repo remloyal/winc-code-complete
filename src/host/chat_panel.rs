@@ -64,6 +64,7 @@ mod lifecycle;
 mod mcp;
 mod profiles;
 mod review;
+mod rig;
 mod settings;
 mod turn;
 

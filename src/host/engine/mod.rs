@@ -143,6 +143,13 @@ pub(in crate::host) enum PendingRpcRequest {
         messages: Vec<crate::chat::session::ChatMessage>,
         tools: Option<Value>,
     },
+    /// Secret lookup for a rig-agent default turn.
+    RigGetSecret {
+        seq: u64,
+        cfg: crate::chat::llm::ChatModelConfig,
+        messages: Vec<crate::chat::session::ChatMessage>,
+        tools: Option<Value>,
+    },
     /// Secret lookup for the in-page connection test (uses the settings draft config).
     ChatTestGetSecret {
         seq: u64,

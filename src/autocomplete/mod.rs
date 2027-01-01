@@ -47,6 +47,16 @@ pub enum WorkerEvent {
         seq: u64,
         result: Result<crate::chat::llm::ChatTurnResult, FimError>,
     },
+    /// One rig-agent model turn requested tool calls; the Engine executes them and sends each
+    /// result back through `tool_tx`.
+    RigToolCalls {
+        tab_id: u64,
+        seq: u64,
+        calls: Vec<crate::chat::session::ToolCall>,
+        content: String,
+        usage: Option<crate::autocomplete::generate::TokenUsage>,
+        tool_tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    },
     ChatTest {
         tab_id: u64,
         seq: u64,

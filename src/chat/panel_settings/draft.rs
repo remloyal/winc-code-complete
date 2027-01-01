@@ -1,10 +1,11 @@
 use crate::config::{
     format_always_allow_tools, normalize_acp_agent_preset, normalize_always_allow_list,
-    parse_always_allow_tools, AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig,
+    parse_always_allow_tools, AgentBackend, AgentEngine, ApprovalPolicy, ContextSize,
+    MultilineMode, PluginConfig,
 };
 
 use super::{
-    model::{agent_backend_name, approval_policy_name},
+    model::{agent_backend_name, agent_engine_name, approval_policy_name},
     profiles::{apply_profile_to_config, default_provider_profiles, normalize_url, ProviderProfile},
     storage::SavedPanelSettings,
 };
@@ -21,6 +22,7 @@ pub struct SettingsDraft {
     pub auto_title: bool,
     pub concise_chat: bool,
     pub agent_backend: String,
+    pub agent_engine: String,
     pub acp_agent: String,
     pub acp_command: String,
     pub acp_init_command: String,
@@ -83,6 +85,7 @@ impl SettingsDraft {
             auto_title: config.auto_title,
             concise_chat: config.concise_chat,
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
+            agent_engine: agent_engine_name(config.agent_engine).to_owned(),
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
             acp_init_command: config.acp_init_command.clone(),
@@ -115,6 +118,7 @@ impl SettingsDraft {
         config.auto_title = self.auto_title;
         config.concise_chat = self.concise_chat;
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
+        config.agent_engine = AgentEngine::parse(&self.agent_engine);
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
         config.acp_init_command = self.acp_init_command.trim().to_owned();
@@ -179,6 +183,8 @@ impl SettingsDraft {
             concise_chat: (self.concise_chat != base.concise_chat).then_some(self.concise_chat),
             agent_backend: (self.agent_backend != agent_backend_name(base.agent_backend))
                 .then(|| self.agent_backend.clone()),
+            agent_engine: (self.agent_engine != agent_engine_name(base.agent_engine))
+                .then(|| self.agent_engine.clone()),
             acp_agent: {
                 let agent = normalize_acp_agent_preset(&self.acp_agent);
                 let base_agent = normalize_acp_agent_preset(&base.acp_agent);

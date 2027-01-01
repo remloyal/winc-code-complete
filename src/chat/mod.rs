@@ -603,6 +603,14 @@ pub struct DelegatedAcpHandle {
     pub parent_seq: u64,
 }
 
+/// Bridge between the Engine tool loop and an in-flight rig-agent worker batch.
+pub struct RigTurnState {
+    /// Tool call ids in the current rig batch whose results have not been returned yet.
+    pub pending_calls: HashSet<String>,
+    /// Channel back to the rig worker waiting for this batch's tool results.
+    pub tool_tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+}
+
 /// Per-tab runtime state (everything except the shared conversation store and global UI/workspace
 /// state). `ChatRuntime` derefs to this struct, so existing field access keeps working.
 pub struct TabState {
@@ -645,6 +653,8 @@ pub struct TabState {
     /// Call ids of parallel read-only tool workers currently in flight.
     pub agent_in_flight: HashSet<String>,
     pub pending_approval: Option<PendingApproval>,
+    /// Active rig-agent tool batch bridge (None for built-in/ACP turns).
+    pub rig_turn: Option<RigTurnState>,
     /// Tools the user chose to always allow for this conversation/panel session.
     pub agent_always_allow: HashSet<String>,
     pub edited_paths: Vec<EditedFile>,
@@ -733,6 +743,7 @@ impl Default for TabState {
             pending_tool_calls: VecDeque::new(),
             agent_in_flight: HashSet::new(),
             pending_approval: None,
+            rig_turn: None,
             agent_always_allow: HashSet::new(),
             edited_paths: Vec::new(),
             turn_context: Vec::new(),
@@ -776,6 +787,7 @@ impl TabState {
         self.pending_tool_calls.clear();
         self.agent_in_flight.clear();
         self.pending_approval = None;
+        self.rig_turn = None;
         self.acp_permissions.clear();
         self.acp_pref_queue.clear();
         self.pending_apply_target = None;

@@ -234,6 +234,26 @@ use std::fs;
     }
 
     #[test]
+    fn agent_engine_override_roundtrip() {
+        let base = PluginConfig::default();
+        let mut draft = SettingsDraft::from_config(&base);
+        let other = if draft.agent_engine == "rig" {
+            "builtin"
+        } else {
+            "rig"
+        };
+        draft.agent_engine = other.into();
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(overrides.agent_engine.as_deref(), Some(other));
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.agent_engine.as_str(), other);
+        let text = serde_json::to_string(&overrides).unwrap();
+        let parsed: SavedPanelSettings = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.agent_engine.as_deref(), Some(other));
+    }
+
+    #[test]
     fn diff_overrides_only_changed_fields_and_apply() {
         let base = PluginConfig::default();
         let mut draft = SettingsDraft::from_config(&base);

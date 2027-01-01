@@ -8,9 +8,11 @@
 mod acp;
 mod builtin;
 mod delegation;
+mod rig;
 mod routing;
 
 pub(in crate::host) use delegation::cleanup_delegated_tab_state;
+pub(in crate::host) use rig::{run_rig_turn, tool_defs_from_schemas as rig_tool_defs, RigTurnInput};
 
 use super::Engine;
 use serde_json::{json, Value};
@@ -95,14 +97,41 @@ pub(in crate::host) trait BackendDriver {
     fn answer_approval(&self, engine: &mut Engine, action: ApprovalAction) -> bool;
 }
 
+/// Whether the default Chat/built-in Agent path uses the rig-agent loop.
+pub(in crate::host) fn rig_engine_enabled(engine: &Engine) -> bool {
+    match std::env::var("WINC_COMPLETE_AGENT_ENGINE") {
+        Ok(value) if value.trim().eq_ignore_ascii_case("rig") => return true,
+        Ok(value) if value.trim().eq_ignore_ascii_case("builtin") => return false,
+        _ => {}
+    }
+    engine.config.agent_engine == crate::config::AgentEngine::Rig
+}
+
 /// Resolves the active driver. Chat mode is always served by the built-in model path even when
 /// the persisted Agent backend is ACP.
 pub(in crate::host) fn active_driver(engine: &Engine) -> Box<dyn BackendDriver> {
     if engine.chat.agent_mode && engine.active_acp_backend() {
         Box::new(acp::AcpDriver)
+    } else if rig_engine_enabled(engine) {
+        Box::new(rig::RigDriver)
     } else {
         Box::new(builtin::BuiltinDriver)
     }
+}
+
+/// Shared approval path for the default built-in/rig backends: delegated ACP permissions first,
+/// then the built-in tool approval card.
+pub(super) fn answer_default_approval(engine: &mut Engine, action: ApprovalAction) -> bool {
+    if !engine.chat.acp_permissions.is_empty() {
+        let decision = match action {
+            ApprovalAction::AllowOnce => crate::acp::PermissionDecision::AllowOnce,
+            ApprovalAction::AllowAlways => crate::acp::PermissionDecision::AllowAlways,
+            ApprovalAction::Deny => crate::acp::PermissionDecision::Deny,
+        };
+        engine.answer_acp_permission(decision);
+        return true;
+    }
+    engine.answer_builtin_approval(action)
 }
 
 fn turn_was_active(engine: &Engine) -> bool {

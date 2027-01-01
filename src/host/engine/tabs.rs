@@ -666,6 +666,7 @@ impl Engine {
         crate::host::agent_backend::cleanup_delegated_tab_state(&mut tab.tab);
         tab.tab.acp_permissions.clear();
         tab.tab.acp_pref_queue.clear();
+        tab.tab.rig_turn = None;
         tab.tab.acp_resume_candidate = None;
         tab.tab.acp_prompt_blocks = None;
         tab.tab.acp_auth_retry = None;
@@ -733,6 +734,7 @@ impl Engine {
         self.chat.pending_approval = None;
         self.chat.agent_in_flight.clear();
         self.chat.pending_tool_calls.clear();
+        self.chat.rig_turn = None;
         let mut ids: Vec<u64> = self
             .chat
             .background_terminals

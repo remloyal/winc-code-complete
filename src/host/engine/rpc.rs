@@ -71,6 +71,18 @@ impl Engine {
                     engine.chat_worker_event(seq, None, Some(mapped));
                 });
             }
+            WorkerEvent::RigToolCalls {
+                tab_id,
+                seq,
+                calls,
+                content,
+                usage,
+                tool_tx,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_rig_tool_calls_event(seq, calls, content, usage, tool_tx);
+                });
+            }
             WorkerEvent::ChatTest {
                 tab_id,
                 seq,
@@ -482,6 +494,7 @@ impl Engine {
         if matches!(
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
+                | PendingRpcRequest::RigGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
                 | PendingRpcRequest::ChatTitleGetSecret { .. }
                 | PendingRpcRequest::RouteDecisionGetSecret { .. }
@@ -613,6 +626,7 @@ impl Engine {
             }
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
+            | PendingRpcRequest::RigGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
             | PendingRpcRequest::ChatTitleGetSecret { .. }
             | PendingRpcRequest::RouteDecisionGetSecret { .. }

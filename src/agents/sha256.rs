@@ -114,8 +114,9 @@ impl Sha256 {
 
     fn compress(&mut self) {
         let mut words = [0u32; 64];
-        for (index, bytes) in self.block.chunks_exact(4).enumerate() {
-            words[index] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let (chunks, _) = self.block.as_chunks::<4>();
+        for (index, bytes) in chunks.iter().enumerate() {
+            words[index] = u32::from_be_bytes(*bytes);
         }
         for index in 16..64 {
             let s0 = words[index - 15].rotate_right(7)

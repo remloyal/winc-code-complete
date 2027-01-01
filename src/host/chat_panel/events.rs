@@ -309,6 +309,35 @@ impl Engine {
                     }
                 }
             }
+            PendingRpcRequest::RigGetSecret {
+                seq,
+                cfg,
+                messages,
+                tools,
+            } => {
+                if seq == self.chat.stream_seq && self.chat.session.streaming {
+                    let key = msg
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                        let err = match self.locale {
+                            UiLocale::En => {
+                                "No API key configured for the chat model (set it in plugin settings)"
+                                    .to_owned()
+                            }
+                            UiLocale::Zh => {
+                                "聊天模型未配置 API Key（请在插件设置中填写）".to_owned()
+                            }
+                        };
+                        self.finish_chat_error(err);
+                    } else {
+                        self.spawn_rig_task(seq, cfg, key, messages, tools);
+                    }
+                }
+            }
             PendingRpcRequest::AgentSubagentGetSecret {
                 call_id,
                 cfg,

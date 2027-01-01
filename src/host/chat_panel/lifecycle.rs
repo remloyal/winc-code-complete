@@ -79,6 +79,7 @@ impl Engine {
                     self.chat.pending_tool_calls.clear();
                     self.chat.agent_in_flight.clear();
                     self.chat.pending_approval = None;
+                    self.chat.rig_turn = None;
                     self.render_chat_full();
                     if ok {
                         self.maybe_start_title_generation(conv_id);
@@ -114,6 +115,7 @@ impl Engine {
         } else {
             self.chat.pending_apply_target = None;
         }
+        self.chat.rig_turn = None;
         self.render_chat_full();
         if ok {
             self.maybe_start_title_generation(conv_id);

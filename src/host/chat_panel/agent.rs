@@ -2,8 +2,12 @@ use super::*;
 use crate::host::agent_backend::ApprovalAction;
 
 impl Engine {
-    pub(in crate::host) fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
-        self.chat.stream_model = Some(cfg.model.clone());
+    /// Builds the system prompt, history window, and tool schemas shared by built-in and rig
+    /// model requests.
+    pub(in crate::host) fn prepare_chat_model_messages(
+        &self,
+        cfg: &ChatModelConfig,
+    ) -> (Vec<ChatMessage>, Option<Value>) {
         let base_system = if self.chat.agent_mode {
             tools::agent_system_prompt(self.workspace_root.as_deref())
         } else {
@@ -57,6 +61,12 @@ impl Engine {
             let budget = window.saturating_sub(reserve).max(512) as usize;
             crate::chat::session::trim_messages_to_budget(&mut messages, budget);
         }
+        (messages, tools)
+    }
+
+    pub(in crate::host) fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
+        self.chat.stream_model = Some(cfg.model.clone());
+        let (messages, tools) = self.prepare_chat_model_messages(&cfg);
         match cfg.api_key_secret.clone() {
             Some(key_name) => {
                 let id = self.alloc_id();
@@ -185,6 +195,10 @@ impl Engine {
         loop {
             let Some(call) = self.chat.pending_tool_calls.front().cloned() else {
                 if !self.chat.agent_in_flight.is_empty() {
+                    return;
+                }
+                if self.chat.rig_turn.is_some() {
+                    // The rig worker resumes with the next model step once it has every result.
                     return;
                 }
                 if self.chat.agent_steps >= tools::MAX_AGENT_STEPS {
@@ -339,6 +353,7 @@ impl Engine {
     pub(in crate::host) fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
         let clipped = tools::truncate_output(content, tools::MAX_TOOL_RESULT_CHARS);
         self.chat.session.push_tool_result(call_id, &clipped);
+        self.rig_bridge_tool_result(call_id, &clipped);
         self.render_chat_full();
     }
 

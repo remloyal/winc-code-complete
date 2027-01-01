@@ -57,6 +57,14 @@ pub(super) fn backend_labels(locale: UiLocale) -> Vec<String> {
     labels.iter().map(|s| (*s).to_owned()).collect()
 }
 
+pub(super) fn engine_labels(locale: UiLocale) -> Vec<String> {
+    let labels: &[&str] = match locale {
+        UiLocale::En => &["Built-in loop (fallback)", "rig-agent"],
+        UiLocale::Zh => &["内置循环（回退）", "rig-agent"],
+    };
+    labels.iter().map(|s| (*s).to_owned()).collect()
+}
+
 pub(super) fn acp_agent_labels(locale: UiLocale) -> Vec<String> {
     ACP_AGENT_VALUES
         .iter()

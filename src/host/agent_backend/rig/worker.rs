@@ -1,0 +1,261 @@
+//! Background rig-agent turn loop.
+//!
+//! The rig `AgentRun` state machine owns turn/tool orchestration and validation; the provider
+//! call still goes through `ChatClient` (preserving Winc wire/streaming behavior) and tool
+//! execution is delegated back to the Engine main thread over `WorkerEvent::RigToolCalls`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rig_agent::completion::PromptError;
+use rig_agent::run::{
+    prepare_request, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome,
+    PendingToolCall, RunSpec, UnhandledInvalidToolCall,
+};
+use rig_agent::AgentRun;
+use rig_core::completion::{ProviderCapabilities, ToolDefinition};
+use rig_core::tool::{ToolOutput, ToolResult};
+use tokio::sync::mpsc;
+
+use crate::autocomplete::generate::{FimError, TokenUsage};
+use crate::autocomplete::WorkerEvent;
+use crate::chat::llm::{ChatClient, ChatModelConfig, ChatTurnResult};
+use crate::chat::session::{ChatMessage, ToolCall};
+use crate::chat::tools;
+
+use super::convert;
+
+pub(in crate::host) struct RigTurnInput {
+    pub client: ChatClient,
+    pub cfg: ChatModelConfig,
+    pub api_key: String,
+    pub seq: u64,
+    pub tab_id: u64,
+    pub tx: mpsc::UnboundedSender<WorkerEvent>,
+    pub messages: Vec<ChatMessage>,
+    pub tool_defs: Vec<Arc<ToolDefinition>>,
+    pub agent_mode: bool,
+    pub reasoning_effort: Option<String>,
+}
+
+pub(in crate::host) async fn run_rig_turn(input: RigTurnInput) {
+    let RigTurnInput {
+        client,
+        cfg,
+        api_key,
+        seq,
+        tab_id,
+        tx,
+        messages,
+        tool_defs,
+        agent_mode,
+        reasoning_effort,
+    } = input;
+    let result = drive_rig_turn(
+        &client,
+        &cfg,
+        &api_key,
+        seq,
+        tab_id,
+        &tx,
+        &messages,
+        &tool_defs,
+        agent_mode,
+        reasoning_effort.as_deref(),
+    )
+    .await;
+    let _ = tx.send(WorkerEvent::ChatDone {
+        tab_id,
+        seq,
+        result,
+    });
+}
+
+fn rig_error(err: PromptError) -> FimError {
+    FimError::Network(match err {
+        PromptError::Provider(error) => error.to_string(),
+        other => other.to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_rig_turn(
+    client: &ChatClient,
+    cfg: &ChatModelConfig,
+    api_key: &str,
+    seq: u64,
+    tab_id: u64,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+    messages: &[ChatMessage],
+    tool_defs: &[Arc<ToolDefinition>],
+    agent_mode: bool,
+    reasoning_effort: Option<&str>,
+) -> Result<ChatTurnResult, FimError> {
+    let mut converted = convert::messages_to_rig(messages);
+    let Some(prompt) = converted.pop() else {
+        return Err(FimError::Network(
+            "rig: conversation has no prompt message".to_owned(),
+        ));
+    };
+    let spec = RunSpec {
+        max_turns: Some(if agent_mode {
+            tools::MAX_AGENT_STEPS.max(1) as usize
+        } else {
+            1
+        }),
+        max_invalid_tool_call_retries: 2,
+        unhandled_invalid_tool_call: UnhandledInvalidToolCall::Ignore,
+        ..RunSpec::new()
+    };
+    let mut run = AgentRun::from_spec(&spec, Arc::unwrap_or_clone(prompt), Some(converted));
+    let capabilities = ProviderCapabilities::new();
+    let mut last_usage: Option<TokenUsage> = None;
+    let mut last_content = String::new();
+
+    loop {
+        let step = match run.next_step() {
+            Ok(step) => step,
+            Err(PromptError::MaxTurns { max_turns, .. }) => {
+                return Ok(ChatTurnResult {
+                    content: format!(
+                        "Stopped: reached the maximum of {max_turns} agent steps."
+                    ),
+                    tool_calls: Vec::new(),
+                    usage: last_usage,
+                });
+            }
+            Err(err) => return Err(rig_error(err)),
+        };
+        match step {
+            AgentRunStep::Done(response) => {
+                return Ok(ChatTurnResult {
+                    content: response.output(),
+                    tool_calls: Vec::new(),
+                    usage: last_usage,
+                });
+            }
+            AgentRunStep::CallModel {
+                prompt,
+                history,
+                turn,
+            } => {
+                let prepared = prepare_request(
+                    &spec,
+                    &capabilities,
+                    prompt,
+                    &history,
+                    tool_defs.to_vec(),
+                    run.output_tool_name(),
+                    None,
+                )
+                .map_err(|err| FimError::Network(format!("rig prepare: {err}")))?;
+                run.advertise_tools(turn, prepared.request.tools.clone());
+                run.set_previous_model(format!("{}:{}", cfg.provider.as_str(), cfg.model).into());
+                let (chat_messages, tools_json) = convert::request_to_chat(&prepared.request);
+                let turn_result = client
+                    .chat_stream(
+                        cfg,
+                        api_key,
+                        &chat_messages,
+                        tools_json.as_ref(),
+                        reasoning_effort,
+                        |delta| {
+                            let _ = tx.send(WorkerEvent::ChatDelta {
+                                tab_id,
+                                seq,
+                                text: delta.to_owned(),
+                            });
+                        },
+                    )
+                    .await?;
+                last_usage = turn_result.usage.clone();
+                last_content = turn_result.content.clone();
+                let response = convert::turn_to_response(&turn_result, cfg);
+                let mut outcome = run
+                    .model_response(ModelTurn::from_response(response, prepared.policy))
+                    .map_err(rig_error)?;
+                loop {
+                    match outcome {
+                        ModelTurnOutcome::Continue { .. } | ModelTurnOutcome::TurnRetried => break,
+                        ModelTurnOutcome::NeedsResolution(context) => {
+                            let feedback = format!(
+                                "Unknown or unavailable tool `{}`. Use only the provided tools.",
+                                context.tool_name
+                            );
+                            outcome = run
+                                .resolve_invalid_tool_call(InvalidToolCallAction::retry(feedback))
+                                .map_err(rig_error)?;
+                        }
+                    }
+                }
+            }
+            AgentRunStep::CallTools { calls } => {
+                if calls.is_empty() {
+                    continue;
+                }
+                let mut descriptors = Vec::with_capacity(calls.len());
+                for pending in &calls {
+                    let descriptor = match pending {
+                        PendingToolCall::Execute(call) => ToolCall {
+                            id: call.id().to_string(),
+                            name: call.name().as_str().to_owned(),
+                            arguments: serde_json::to_string(&call.arguments())
+                                .unwrap_or_else(|_| "{}".to_owned()),
+                        },
+                        PendingToolCall::Malformed(call) => ToolCall {
+                            id: call.id().to_string(),
+                            name: call.name().as_str().to_owned(),
+                            arguments: call.raw_arguments().to_owned(),
+                        },
+                        _ => continue,
+                    };
+                    descriptors.push(descriptor);
+                }
+                if descriptors.is_empty() {
+                    continue;
+                }
+                let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<(String, String)>();
+                let _ = tx.send(WorkerEvent::RigToolCalls {
+                    tab_id,
+                    seq,
+                    calls: descriptors.clone(),
+                    content: std::mem::take(&mut last_content),
+                    usage: last_usage.take(),
+                    tool_tx,
+                });
+                let mut results: HashMap<String, String> = HashMap::new();
+                while results.len() < descriptors.len() {
+                    match tool_rx.recv().await {
+                        Some((id, text)) => {
+                            results.insert(id, text);
+                        }
+                        None => {
+                            return Err(FimError::Network(
+                                "rig: tool execution was cancelled".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                let mut answers = Vec::with_capacity(calls.len());
+                for pending in calls {
+                    match pending {
+                        PendingToolCall::Execute(call) => {
+                            let id = call.id().to_string();
+                            let text = results.remove(&id).unwrap_or_default();
+                            answers.push(call.answer(ToolResult::success(ToolOutput::text(text))));
+                        }
+                        PendingToolCall::Malformed(call) => {
+                            let id = call.id().to_string();
+                            let reason = results
+                                .remove(&id)
+                                .unwrap_or_else(|| "Invalid tool arguments.".to_owned());
+                            answers.push(call.answer(Some(InvalidToolCallAction::skip(reason))));
+                        }
+                        _ => {}
+                    }
+                }
+                run.answer_all(answers).map_err(rig_error)?;
+            }
+        }
+    }
+}

@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AgentBackend, ApprovalPolicy};
+use crate::config::{AgentBackend, AgentEngine, ApprovalPolicy};
 
 pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
 pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
 pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
+pub const ENGINE_VALUES: &[&str] = &["builtin", "rig"];
 pub const ACP_AGENT_VALUES: &[&str] = &[
     "claude",
     "codex",
@@ -220,6 +221,10 @@ pub fn agent_backend_name(backend: AgentBackend) -> &'static str {
         AgentBackend::Builtin => "builtin",
         AgentBackend::Acp => "acp",
     }
+}
+
+pub fn agent_engine_name(engine: AgentEngine) -> &'static str {
+    engine.as_str()
 }
 
 pub fn value_index(values: &[&str], value: &str) -> usize {

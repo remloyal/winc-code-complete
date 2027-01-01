@@ -487,7 +487,10 @@ fn trim_preserves_delimiter_balance(full: &str, cut: usize) -> bool {
     }
     for quote in ['"', '`'] {
         let full_count = count_unescaped(full, quote);
-        if full_count > 0 && full_count % 2 == 0 && count_unescaped(remaining, quote) % 2 == 1 {
+        if full_count > 0
+            && full_count.is_multiple_of(2)
+            && !count_unescaped(remaining, quote).is_multiple_of(2)
+        {
             return false;
         }
     }

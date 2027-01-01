@@ -215,6 +215,13 @@ impl Engine {
                     self.chat.settings_draft.agent_backend = v.to_owned();
                 }
             }
+            "set_agent_engine" => {
+                if let Some(v) = index.and_then(|i| {
+                    crate::chat::panel_settings::ENGINE_VALUES.get(i).copied()
+                }) {
+                    self.chat.settings_draft.agent_engine = v.to_owned();
+                }
+            }
             "set_acp_agent" => {
                 if let Some(v) = index.and_then(|i| ACP_AGENT_VALUES.get(i).copied()) {
                     self.chat.settings_draft.acp_agent = v.to_owned();

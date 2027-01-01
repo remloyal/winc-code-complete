@@ -69,6 +69,9 @@ Write tests alongside each new function.
 
 Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Agent mode the chat model can call tools (requires a model with tool-calling support, e.g. `deepseek-chat`/`deepseek-flash`):
 
+Default Chat and Built-in Agent turns are orchestrated by the **rig-agent** loop (`agentEngine`, default `rig`), while provider HTTP/streaming, tools, approvals, MCP, staged writes, context and history remain on the plugin engine; set `agentEngine` to `builtin` (or `WINC_COMPLETE_AGENT_ENGINE=builtin`) to use the original fallback loop. External ACP sessions (`agentBackend=acp`) are unaffected.
+
+
 | Tool | Approval | Description |
 | --- | --- | --- |
 | `read_file` | auto | Read numbered lines (optional `start_line`/`end_line`); prefers the open editor buffer |
@@ -192,6 +195,7 @@ All non-secret settings below are edited from the chat panel **gear** settings v
 | `autoTitle` | `true` | Generate a short conversation title with the chat model after the first assistant reply (small extra request, manual renames kept; ACP chats use normal title behavior) |
 | `approvalPolicy` | `ask` | Agent approvals: `ask` every time, `edits` auto-approve file edits, `auto` auto-approve everything including commands |
 | `agentBackend` | `builtin` | Agent backend: `builtin` tool-calling loop or `acp` external ACP agent |
+| `agentEngine` | `rig` | Loop engine for Chat and Built-in Agent: `rig` (rig-agent `AgentRun`) or `builtin` (original fallback loop); override with `WINC_COMPLETE_AGENT_ENGINE` |
 | `acpAgent` | `claude` | ACP preset when `agentBackend=acp`: `claude`, `codex`, `gemini`, `copilot`, `cursor`, `opencode`, `pi`, `cline`, `qwen`, `kimi`, `goose`, `amp`, `auggie`, `kilo`, `antigravity`, `mi`, `custom` (registry aliases accepted) |
 | `acpCommand` | `""` | Custom ACP agent command line used when `acpAgent=custom` (overrides the preset) |
 | `acpInitCommand` | `""` | Optional shell command(s) run before starting any ACP agent (e.g. `fnm use 26`, `source ~/.nvm/nvm.sh && nvm use 22`); supports `{command}` for the agent command and auto-initializes the `fnm` environment for `fnm use …` |

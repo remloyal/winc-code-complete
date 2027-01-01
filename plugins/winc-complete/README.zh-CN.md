@@ -70,6 +70,9 @@ globs: ["src/**/*.rs", "tests/**"]
 
 点击对话面板顶部的 **`模式：Chat`** 切换到 **`模式：Agent`**。Agent 模式下模型可以调用工具（需要支持工具调用的模型，如 `deepseek-chat`/`deepseek-flash`）：
 
+默认 Chat 与内置 Agent 回合由 **rig-agent** 循环编排（`agentEngine`，默认 `rig`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责；将 `agentEngine` 设为 `builtin`（或设置 `WINC_COMPLETE_AGENT_ENGINE=builtin`）可切回原内置回退循环。外部 ACP 会话（`agentBackend=acp`）不受影响。
+
+
 | 工具 | 审批 | 说明 |
 | --- | --- | --- |
 | `read_file` | 自动 | 读取带行号的文本（可选 `start_line`/`end_line`）；优先读取编辑器中的未保存内容 |
@@ -193,6 +196,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `autoTitle` | `true` | 首条助手回复后用对话模型自动生成简短会话标题（一次很小的额外请求；保留手动重命名；ACP 对话保持原行为） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
 | `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
+| `agentEngine` | `rig` | Chat 与内置 Agent 的循环引擎：`rig`（rig-agent `AgentRun`）或 `builtin`（原内置回退循环）；可用 `WINC_COMPLETE_AGENT_ENGINE` 覆盖 |
 | `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`、`mi`、`custom`（支持注册表别名） |
 | `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 | `acpInitCommand` | `""` | 启动任意 ACP Agent 前执行的 Shell 指令（如 `fnm use 26`、`source ~/.nvm/nvm.sh && nvm use 22`）；支持 `{command}` 占位，`fnm use …` 会自动加载 fnm 环境 |
