@@ -494,6 +494,21 @@ pub struct ToolReport {
     pub target: Option<String>,
 }
 
+/// What a session reports about one of its subagent child sessions (`subagent_update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentReport {
+    pub session: String,
+    /// Outer `None` = field omitted; inner `None` = explicit null.
+    pub title: Option<Option<String>>,
+    pub description: Option<Option<String>>,
+    pub cwd: Option<Option<String>>,
+    /// Whether the client may cancel the child session alone.
+    pub cancel: Option<bool>,
+    /// Work state (`in_progress`/`pending`/`completed`/`cancelled`/`failed`/`unknown`)
+    /// and optional error message.
+    pub work: Option<(String, Option<String>)>,
+}
+
 /// Agent capabilities reported by `initialize`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
@@ -973,6 +988,16 @@ pub enum Update {
         title: Option<String>,
         updated: Option<String>,
     },
+    /// `subagent_update`: a child session in which a subagent works.
+    Subagent(SubagentReport),
+    /// `session_message` / `session_message_chunk`: a message between sessions.
+    Directed {
+        id: String,
+        sender: Option<String>,
+        recipient: Option<String>,
+        text: String,
+        more: bool,
+    },
     Ignored,
 }
 
@@ -1088,8 +1113,77 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
 }
 
 /// Reads the content text of a message chunk (plain string, text block, resource, or image).
-fn chunk_text(update: &Value) -> Option<String> {
+pub fn chunk_text(update: &Value) -> Option<String> {
     update.get("content").and_then(content_value_text)
+}
+
+fn optional_string_field(update: &Value, key: &str) -> Option<Option<String>> {
+    update.get(key).map(|value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn subagent_report(update: &Value) -> Option<SubagentReport> {
+    let work = update.get("state").map(|state| {
+        let status = match (
+            state.get("state").and_then(Value::as_str),
+            state.get("stopReason").and_then(Value::as_str),
+        ) {
+            (Some("running"), _) => "in_progress",
+            (Some("requires_action"), _) => "pending",
+            (Some("idle"), Some("end_turn")) => "completed",
+            (Some("idle"), Some("cancelled")) => "cancelled",
+            (Some("idle"), Some("error" | "refusal" | "max_tokens" | "max_turn_requests")) => {
+                "failed"
+            }
+            _ => "unknown",
+        };
+        let error = state
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned);
+        (status.to_owned(), error)
+    });
+    Some(SubagentReport {
+        session: update.get("sessionId").and_then(Value::as_str)?.to_owned(),
+        title: optional_string_field(update, "title"),
+        description: optional_string_field(update, "description"),
+        cwd: optional_string_field(update, "cwd"),
+        cancel: update
+            .get("capabilities")
+            .map(|capabilities| capabilities.get("cancel").is_some_and(Value::is_object)),
+        work,
+    })
+}
+
+fn directed(update: &Value, more: bool) -> Option<Update> {
+    let content = update.get("content")?;
+    let parts = content
+        .as_array()
+        .map_or(std::slice::from_ref(content), Vec::as_slice);
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+    Some(Update::Directed {
+        id: update.get("messageId").and_then(Value::as_str)?.to_owned(),
+        sender: update
+            .get("senderSessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        recipient: update
+            .get("recipientSessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        text: texts.join("\n"),
+        more,
+    })
 }
 
 /// Reads `entries` of a legacy `plan` update or `plan_update` items payload.
@@ -1288,6 +1382,11 @@ pub fn update(update: &Value) -> Update {
                 .filter(|updated| !updated.is_empty())
                 .map(str::to_owned),
         },
+        Some("subagent_update") => {
+            subagent_report(update).map_or(Update::Ignored, Update::Subagent)
+        }
+        Some("session_message") => directed(update, false).unwrap_or(Update::Ignored),
+        Some("session_message_chunk") => directed(update, true).unwrap_or(Update::Ignored),
         _ => Update::Ignored,
     }
 }
@@ -2075,6 +2174,9 @@ pub fn run_mock_agent() {
     let mut model_current = String::from("mock-model-1");
     let mut verbosity_current = String::from("low");
     let mut fast_current = false;
+    let mut subagent_session: Option<String> = None;
+    let mut subagent_active = false;
+    let mut subagent_count: u64 = 0;
     let mut authenticated = std::env::var("WINC_ACP_MOCK_AUTH_REQUIRED")
         .map(|value| value != "1" && !value.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
@@ -2514,6 +2616,117 @@ pub fn run_mock_agent() {
                         }),
                     );
                 }
+                if prompt.contains("ACP_SUBAGENT") {
+                    subagent_count += 1;
+                    let child = format!("mock-subagent-{subagent_count}");
+                    subagent_session = Some(child.clone());
+                    subagent_active = true;
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "subagent_update",
+                            "sessionId": child,
+                            "title": "Research helper",
+                            "description": "Inspects repository",
+                            "cwd": cwd,
+                            "capabilities": { "cancel": {} },
+                            "state": { "state": "running" }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &child,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "sub-msg-a",
+                            "content": { "type": "text", "text": "Inspecting files." }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &child,
+                        json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "messageId": "sub-thought-a",
+                            "content": { "type": "text", "text": "Looking for entry points." }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &child,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "sub-tool-1",
+                            "title": "Read repository",
+                            "kind": "read",
+                            "status": "in_progress"
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &child,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "sub-tool-1",
+                            "title": "Read repository",
+                            "kind": "read",
+                            "status": "completed",
+                            "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }]
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &child,
+                        json!({
+                            "sessionUpdate": "session_message",
+                            "messageId": "sub-answer-1",
+                            "senderSessionId": child,
+                            "recipientSessionId": session,
+                            "content": { "type": "text", "text": "Found 3 files." }
+                        }),
+                    );
+                    if prompt.contains("ACP_SUBAGENT_PERMISSION") {
+                        let rid = next_id;
+                        next_id += 1;
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": child,
+                                    "toolCall": {
+                                        "toolCallId": "sub-call-perm",
+                                        "title": "Run subagent command",
+                                        "kind": "execute",
+                                        "status": "pending",
+                                        "rawInput": { "command": "cargo test" }
+                                    },
+                                    "options": [
+                                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                    ]
+                                }
+                            }),
+                        );
+                        let response = wait_reply(&mut reader, rid, &log);
+                        log(&format!("subagent permission response: {response}"));
+                    }
+                    if !prompt.contains("ACP_SUBAGENT_HOLD") {
+                        subagent_active = false;
+                        update(
+                            &mut out,
+                            &session,
+                            json!({
+                                "sessionUpdate": "subagent_update",
+                                "sessionId": child,
+                                "state": { "state": "idle", "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                }
                 if prompt.contains("ACP_SLOW") {
                     log("slow trigger");
                     thread::sleep(Duration::from_millis(400));
@@ -2731,7 +2944,20 @@ pub fn run_mock_agent() {
                 reply(&mut out, &id, json!({ "stopReason": "end_turn" }));
             }
             "session/cancel" => {
-                log("session/cancel");
+                log(&format!("session/cancel: {params}"));
+                let target = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                if subagent_active && subagent_session.as_deref() == Some(target) {
+                    subagent_active = false;
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "subagent_update",
+                            "sessionId": target,
+                            "state": { "state": "idle", "stopReason": "cancelled" }
+                        }),
+                    );
+                }
             }
             other => {
                 log(&format!("unsupported: {other}"));
@@ -2753,6 +2979,78 @@ pub fn run_mock_agent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_subagent_and_directed_updates() {
+        let Update::Subagent(report) = update(&json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": "Worker",
+            "description": "Does work",
+            "cwd": "/tmp",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        })) else {
+            panic!("expected subagent update");
+        };
+        assert_eq!(report.session, "child-1");
+        assert_eq!(report.title, Some(Some("Worker".into())));
+        assert_eq!(report.description, Some(Some("Does work".into())));
+        assert_eq!(report.cwd, Some(Some("/tmp".into())));
+        assert_eq!(report.cancel, Some(true));
+        assert_eq!(report.work, Some(("in_progress".into(), None)));
+
+        let Update::Subagent(failed) = update(&json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": null,
+            "state": {
+                "state": "idle",
+                "stopReason": "error",
+                "error": { "message": "boom" }
+            }
+        })) else {
+            panic!("expected failed subagent update");
+        };
+        assert_eq!(failed.title, Some(None));
+        assert_eq!(failed.work, Some(("failed".into(), Some("boom".into()))));
+
+        let Update::Directed {
+            id,
+            sender,
+            recipient,
+            text,
+            more,
+        } = update(&json!({
+            "sessionUpdate": "session_message",
+            "messageId": "m1",
+            "senderSessionId": "child-1",
+            "recipientSessionId": "parent-1",
+            "content": { "type": "text", "text": "Found 3 files." }
+        }))
+        else {
+            panic!("expected directed message");
+        };
+        assert_eq!(id, "m1");
+        assert_eq!(sender.as_deref(), Some("child-1"));
+        assert_eq!(recipient.as_deref(), Some("parent-1"));
+        assert_eq!(text, "Found 3 files.");
+        assert!(!more);
+
+        let Update::Directed { more, text, .. } = update(&json!({
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "m1",
+            "content": [
+                { "type": "text", "text": "part 1" },
+                { "type": "text", "text": "part 2" }
+            ]
+        }))
+        else {
+            panic!("expected directed chunk");
+        };
+        assert!(more);
+        assert_eq!(text, "part 1\npart 2");
+    }
 
     #[test]
     fn parses_updates_and_permission_requests() {

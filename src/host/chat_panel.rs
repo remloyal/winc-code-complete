@@ -1712,6 +1712,14 @@ impl Engine {
                     if let Ok(item_id) = rest.parse::<u64>() {
                         self.acp_queue_send_now(item_id);
                     }
+                } else if let Some(rest) = id.strip_prefix("acp_subagent_toggle:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.acp_subagent_toggle(index);
+                    }
+                } else if let Some(rest) = id.strip_prefix("acp_subagent_stop:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.acp_subagent_stop(index);
+                    }
                 } else if let Some(idx_str) = id.strip_prefix("mention:") {
                     if let Ok(index) = idx_str.parse::<usize>() {
                         self.apply_mention_suggestion(index);
@@ -4341,6 +4349,8 @@ impl Engine {
             acp_option_picker: self.chat.acp_option_picker.as_ref(),
             acp_session_picker: self.chat.acp_session_picker.as_ref(),
             acp_queue: &self.chat.acp_queue,
+            acp_subagents: &self.chat.acp_subagents,
+            acp_subagent_open: self.chat.acp_subagent_open,
             has_overrides: self
                 .panel_settings
                 .as_ref()
@@ -4412,6 +4422,8 @@ impl Engine {
             self.chat.acp_compaction.as_ref(),
             &self.chat.background_terminals,
             &self.chat.background_terminal_exits,
+            &self.chat.acp_subagents,
+            self.chat.acp_subagent_open,
             &label,
             &pricing_overrides,
         );

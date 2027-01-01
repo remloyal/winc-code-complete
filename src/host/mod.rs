@@ -1373,6 +1373,8 @@ impl Engine {
             tab.tab.todo_items.clear();
             tab.tab.acp_plans.clear();
             tab.tab.acp_compaction = None;
+            tab.tab.acp_subagents.clear();
+            tab.tab.acp_subagent_open = None;
             tab.tab.acp_deferred_load_seq = None;
             tab.tab.stream_seq = tab.tab.stream_seq.wrapping_add(1);
             tab.tab.agent_turn_active = false;

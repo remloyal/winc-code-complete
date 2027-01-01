@@ -93,9 +93,210 @@ pub struct AcpResumeCandidate {
 pub struct AcpPermission {
     pub request_id: Value,
     pub conn: Arc<crate::acp::Connection>,
+    /// Session that requested permission (the main session or a subagent child session).
+    pub session_id: Option<String>,
     pub summary: String,
     pub detail: String,
     pub options: Vec<crate::acp::PermissionOption>,
+}
+
+/// One entry collected from a subagent child session for its inline card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSubagentEntry {
+    Message {
+        id: Option<String>,
+        text: String,
+    },
+    Thought {
+        id: Option<String>,
+        text: String,
+    },
+    Tool {
+        id: String,
+        title: String,
+        status: String,
+    },
+    /// A message sent by the subagent to its parent session.
+    Answer {
+        id: String,
+        text: String,
+    },
+    /// A message another session sent to the subagent.
+    Received {
+        id: String,
+        text: String,
+    },
+}
+
+/// A child session in which an ACP subagent works (`subagent_update`).
+#[derive(Debug, Clone, Default)]
+pub struct AcpSubagent {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// `in_progress` / `pending` / `completed` / `cancelled` / `failed` / `unknown`.
+    pub status: String,
+    pub error: Option<String>,
+    pub can_cancel: bool,
+    pub entries: Vec<AcpSubagentEntry>,
+}
+
+impl AcpSubagent {
+    pub fn name(&self) -> String {
+        [&self.title, &self.description]
+            .into_iter()
+            .flatten()
+            .find_map(|name| name.lines().map(str::trim).find(|line| !line.is_empty()))
+            .unwrap_or("Subagent")
+            .to_owned()
+    }
+
+    pub fn active(&self) -> bool {
+        matches!(self.status.as_str(), "in_progress" | "pending")
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.can_cancel && self.active()
+    }
+
+    pub fn latest_step(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            AcpSubagentEntry::Tool { title, status, .. } => Some(if status.is_empty() {
+                title.clone()
+            } else {
+                format!("{title} · {status}")
+            }),
+            AcpSubagentEntry::Message { text, .. } | AcpSubagentEntry::Thought { text, .. } => {
+                let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+                Some(line.to_owned())
+            }
+            AcpSubagentEntry::Answer { text, .. } | AcpSubagentEntry::Received { text, .. } => {
+                let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+                Some(line.to_owned())
+            }
+        })
+    }
+
+    fn merge_entry(&mut self, id: Option<String>, text: &str, thought: bool) {
+        if let Some(id) = &id {
+            let existing = self.entries.iter_mut().rev().find_map(|entry| match entry {
+                AcpSubagentEntry::Message {
+                    id: Some(entry_id),
+                    text,
+                } if !thought && entry_id == id => Some(text),
+                AcpSubagentEntry::Thought {
+                    id: Some(entry_id),
+                    text,
+                } if thought && entry_id == id => Some(text),
+                _ => None,
+            });
+            if let Some(existing) = existing {
+                existing.push_str(text);
+                return;
+            }
+        } else {
+            let existing = self.entries.last_mut().and_then(|entry| match entry {
+                AcpSubagentEntry::Message { id: None, text } if !thought => Some(text),
+                AcpSubagentEntry::Thought { id: None, text } if thought => Some(text),
+                _ => None,
+            });
+            if let Some(existing) = existing {
+                existing.push_str(text);
+                return;
+            }
+        }
+        if thought {
+            self.entries.push(AcpSubagentEntry::Thought {
+                id,
+                text: text.to_owned(),
+            });
+        } else {
+            self.entries.push(AcpSubagentEntry::Message {
+                id,
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    pub fn push_message(&mut self, id: Option<String>, text: &str) {
+        self.merge_entry(id, text, false);
+    }
+
+    pub fn push_thought(&mut self, id: Option<String>, text: &str) {
+        self.merge_entry(id, text, true);
+    }
+
+    pub fn push_tool(&mut self, report: &crate::acp::ToolReport) {
+        if report.id.is_empty() {
+            return;
+        }
+        let title = report
+            .title
+            .clone()
+            .or_else(|| report.target.clone())
+            .or_else(|| report.kind.clone())
+            .unwrap_or_else(|| "tool".to_owned());
+        let status = report.status.clone().unwrap_or_default();
+        if let Some(AcpSubagentEntry::Tool {
+            title: existing_title,
+            status: existing_status,
+            ..
+        }) = self.entries.iter_mut().find(|entry| {
+            matches!(entry, AcpSubagentEntry::Tool { id, .. } if *id == report.id)
+        }) {
+            if report.title.is_some() || report.target.is_some() || report.kind.is_some() {
+                *existing_title = title;
+            }
+            if !status.is_empty() {
+                *existing_status = status;
+            }
+            return;
+        }
+        self.entries.push(AcpSubagentEntry::Tool {
+            id: report.id.clone(),
+            title,
+            status,
+        });
+    }
+
+    pub fn push_directed(&mut self, id: &str, text: &str, more: bool, from_child: bool) {
+        let existing = self.entries.iter_mut().find_map(|entry| match (entry, from_child) {
+            (
+                AcpSubagentEntry::Answer {
+                    id: entry_id,
+                    text,
+                },
+                true,
+            )
+            | (
+                AcpSubagentEntry::Received {
+                    id: entry_id,
+                    text,
+                },
+                false,
+            ) if entry_id == id => Some(text),
+            _ => None,
+        });
+        if let Some(existing) = existing {
+            if !more {
+                existing.clear();
+            }
+            existing.push_str(text);
+            return;
+        }
+        let entry = if from_child {
+            AcpSubagentEntry::Answer {
+                id: id.to_owned(),
+                text: text.to_owned(),
+            }
+        } else {
+            AcpSubagentEntry::Received {
+                id: id.to_owned(),
+                text: text.to_owned(),
+            }
+        };
+        self.entries.push(entry);
+    }
 }
 
 /// A workspace file modified by the agent in the current session (awaiting keep/reject).
@@ -401,6 +602,10 @@ pub struct TabState {
     pub acp_queue_next_id: u64,
     /// Queued message to send once the current ACP turn has been cancelled.
     pub acp_send_after_stop: Option<u64>,
+    /// Child sessions started by the active ACP agent.
+    pub acp_subagents: Vec<AcpSubagent>,
+    /// Index of the subagent whose log is expanded inline, if any.
+    pub acp_subagent_open: Option<usize>,
 }
 
 impl Default for TabState {
@@ -450,6 +655,8 @@ impl Default for TabState {
             acp_queue: Vec::new(),
             acp_queue_next_id: 0,
             acp_send_after_stop: None,
+            acp_subagents: Vec::new(),
+            acp_subagent_open: None,
         }
     }
 }
@@ -550,5 +757,66 @@ impl ChatRuntime {
     /// Most recently started background terminal id.
     pub fn latest_background_terminal(&self) -> Option<u64> {
         self.background_terminals.last().map(|(id, _)| *id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_merges_messages_thoughts_tools_and_directed_updates() {
+        let mut sub = AcpSubagent::default();
+        sub.push_message(Some("m1".into()), "hello");
+        sub.push_message(Some("m1".into()), " world");
+        assert_eq!(
+            sub.entries,
+            vec![AcpSubagentEntry::Message {
+                id: Some("m1".into()),
+                text: "hello world".into()
+            }]
+        );
+        sub.push_thought(Some("t1".into()), "think");
+        sub.push_thought(Some("t1".into()), " more");
+        assert_eq!(
+            sub.entries.last(),
+            Some(&AcpSubagentEntry::Thought {
+                id: Some("t1".into()),
+                text: "think more".into()
+            })
+        );
+        sub.push_tool(&crate::acp::ToolReport {
+            id: "tool-1".into(),
+            title: Some("Read".into()),
+            status: Some("in_progress".into()),
+            ..Default::default()
+        });
+        sub.push_tool(&crate::acp::ToolReport {
+            id: "tool-1".into(),
+            title: Some("Read".into()),
+            status: Some("completed".into()),
+            ..Default::default()
+        });
+        assert!(
+            sub.entries.iter().any(|entry| matches!(
+                entry,
+                AcpSubagentEntry::Tool { status, .. } if status == "completed"
+            )),
+            "{:?}",
+            sub.entries
+        );
+        assert!(!sub.entries.iter().any(|entry| matches!(
+            entry,
+            AcpSubagentEntry::Tool { status, .. } if status == "in_progress"
+        )));
+        sub.push_directed("a1", "part", false, true);
+        sub.push_directed("a1", " two", true, true);
+        assert_eq!(
+            sub.entries.last(),
+            Some(&AcpSubagentEntry::Answer {
+                id: "a1".into(),
+                text: "part two".into()
+            })
+        );
     }
 }
