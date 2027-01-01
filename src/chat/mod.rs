@@ -525,35 +525,6 @@ impl ModelPickerState {
     }
 }
 
-/// One registry or custom ACP agent shown in the settings Agent registry section.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentCatalogEntry {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub version: String,
-    /// Source kind: `binary`, `npm`, `custom` or `unknown`.
-    pub source_kind: String,
-    /// Source detail (archive URL, npm package or custom command).
-    pub source_detail: String,
-    /// Command line preview used by install confirmation.
-    pub command: String,
-    /// Readiness key: `cached`, `on_path`, `downloads`, `needs_node`, `unsupported`.
-    pub readiness: String,
-    pub custom: bool,
-}
-
-/// Editable custom agent form draft shown in settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CustomAgentDraft {
-    /// Existing custom agent id when editing, `None` when adding.
-    pub editing_id: Option<String>,
-    pub name: String,
-    pub command: String,
-    /// One argument per line.
-    pub args: String,
-}
-
 /// One follow-up message queued while an ACP turn is running.
 #[derive(Debug, Clone)]
 pub struct AcpQueuedMessage {
@@ -818,12 +789,35 @@ impl TabState {
     }
 }
 
-/// State of a user-triggered MCP server check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpCheckState {
-    Running,
-    Ok(Vec<String>),
-    Failed(String),
+/// Page tabs in the in-page settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Model,
+    Completion,
+    Agent,
+    Diagnostics,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::Model, Self::Completion, Self::Agent, Self::Diagnostics];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Model => 0,
+            Self::Completion => 1,
+            Self::Agent => 2,
+            Self::Diagnostics => 3,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    pub fn is_diagnostics(self) -> bool {
+        self == Self::Diagnostics
+    }
 }
 
 pub struct ChatRuntime {
@@ -832,8 +826,8 @@ pub struct ChatRuntime {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
-    /// Active category tab in the in-page settings view (0..=5).
-    pub settings_tab: usize,
+    /// Active category tab in the in-page settings view.
+    pub settings_tab: SettingsTab,
     /// Cached log file tail shown in the settings Logs tab.
     pub log_view: Option<String>,
     /// Fetched model candidate picker open over the settings view.
@@ -846,22 +840,6 @@ pub struct ChatRuntime {
     pub pending_models_profile: Option<String>,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
-    /// Registry/custom ACP agents available beyond the built-in presets.
-    pub agent_catalog: Vec<AgentCatalogEntry>,
-    /// True while an agent registry refresh is running.
-    pub agents_loading: bool,
-    /// Last registry refresh or install error shown in the Agent registry section.
-    pub agents_error: Option<String>,
-    /// Catalog agent id waiting for install confirmation.
-    pub agents_install_confirm: Option<String>,
-    /// Catalog agent id currently installing/updating.
-    pub agents_installing: Option<String>,
-    /// Latest install progress message.
-    pub agents_install_progress: Option<String>,
-    /// Custom agent add/edit form draft.
-    pub custom_agent_draft: Option<CustomAgentDraft>,
-    /// Last custom agent CRUD error shown in the Agent registry section.
-    pub custom_agents_error: Option<String>,
     /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
     pub mcp_tools: Vec<crate::mcp::McpTool>,
     /// MCP prompt templates advertised by connected servers (server name, prompt).
@@ -873,10 +851,6 @@ pub struct ChatRuntime {
     pub mcp_failed: Vec<(String, String)>,
     /// Names of MCP servers switched off in the MCP settings section.
     pub mcp_disabled: Vec<String>,
-    /// Server whose detail row is expanded in the MCP settings section.
-    pub mcp_open_server: Option<String>,
-    /// Per-server results of the Check button.
-    pub mcp_checks: HashMap<String, McpCheckState>,
     pub mcp_generation: u64,
     /// True when the last `refresh_mcp` was requested by the user (show completion notice).
     pub mcp_refresh_notice: bool,
@@ -899,7 +873,7 @@ impl Default for ChatRuntime {
             settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
                 &crate::config::PluginConfig::default(),
             ),
-            settings_tab: 0,
+            settings_tab: SettingsTab::default(),
             log_view: None,
             model_picker: None,
             acp_option_picker: None,
@@ -907,22 +881,12 @@ impl Default for ChatRuntime {
             pending_models_profile: None,
             connection_test: None,
             connection_test_seq: 0,
-            agent_catalog: Vec::new(),
-            agents_loading: false,
-            agents_error: None,
-            agents_install_confirm: None,
-            agents_installing: None,
-            agents_install_progress: None,
-            custom_agent_draft: None,
-            custom_agents_error: None,
             mcp_tools: Vec::new(),
             mcp_prompts: Vec::new(),
             mcp_connections: Vec::new(),
             mcp_configs: Vec::new(),
             mcp_failed: Vec::new(),
             mcp_disabled: Vec::new(),
-            mcp_open_server: None,
-            mcp_checks: HashMap::new(),
             mcp_generation: 0,
             mcp_refresh_notice: false,
             next_acp_conn_id: 0,

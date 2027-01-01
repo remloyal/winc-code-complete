@@ -141,7 +141,6 @@ impl Engine {
                 prompts,
                 failed,
             } => self.chat_mcp_ready(generation, configs, connections, tools, prompts, failed),
-            WorkerEvent::McpCheck { name, result } => self.chat_mcp_check_event(name, result),
             WorkerEvent::McpCall {
                 tab_id,
                 call_id,
@@ -254,18 +253,6 @@ impl Engine {
                 self.with_tab_event(tab_id, true, |engine| {
                     engine.delegated_acp_done(task_id, result);
                 });
-            }
-            WorkerEvent::AgentRegistryRefreshed { result } => {
-                self.agent_registry_event(result);
-            }
-            WorkerEvent::AgentInstallProgress {
-                agent_id,
-                progress,
-            } => {
-                self.agent_install_progress_event(&agent_id, &progress);
-            }
-            WorkerEvent::AgentInstallDone { agent_id, result } => {
-                self.agent_install_done_event(&agent_id, result);
             }
             WorkerEvent::Partial {
                 seq,

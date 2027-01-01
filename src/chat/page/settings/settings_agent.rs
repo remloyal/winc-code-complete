@@ -6,7 +6,6 @@ use crate::chat::panel_settings::{
 use crate::chat::routing::join_roles;
 
 use super::settings_labels::*;
-use super::settings_agent_registry::build_agent_registry_section;
 
 pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, locale: UiLocale) -> Vec<Value> {
     // 4. Agent & context
@@ -113,7 +112,6 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
         ));
         agent.push(build_acp_routing_section(draft, locale));
     }
-    agent.push(build_agent_registry_section(opts, draft, locale));
     agent.push(field_group(
         match locale {
             UiLocale::En => "Approval policy",
@@ -206,33 +204,6 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                     server.tools, server.prompts
                 ),
             };
-            let checking = server.status == "checking";
-            let check_label = match (checking, locale) {
-                (true, UiLocale::En) => "Checking…",
-                (true, UiLocale::Zh) => "检查中…",
-                (false, UiLocale::En) => "Check",
-                (false, UiLocale::Zh) => "检查",
-            };
-            let mut check = button(
-                &format!("mcp_check:{index}"),
-                check_label,
-                false,
-                true,
-                true,
-                match locale {
-                    UiLocale::En => "Connect to this MCP server and list its tools",
-                    UiLocale::Zh => "连接该 MCP 服务器并列出其工具",
-                },
-            );
-            if checking {
-                check["disabled"] = json!(true);
-            }
-            let detail_label = match (server.open, locale) {
-                (true, UiLocale::En) => "Hide",
-                (true, UiLocale::Zh) => "收起",
-                (false, UiLocale::En) => "Details",
-                (false, UiLocale::Zh) => "详情",
-            };
             let header = vec![
                 json!({
                     "type": "checkbox",
@@ -249,64 +220,28 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                 }),
                 muted_text(&counts),
                 json!({ "type": "box", "grow": true, "children": [] }),
-                check,
-                button(
-                    &format!("mcp_detail:{index}"),
-                    detail_label,
-                    false,
-                    true,
-                    true,
-                    detail_label,
-                ),
             ];
+            let mut children = vec![
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": header
+                }),
+                muted_text(&format!(
+                    "{} · {}",
+                    server.transport,
+                    clip_chars(&server.endpoint, 140)
+                )),
+            ];
+            if server.status == "failed" && !server.detail.is_empty() {
+                children.push(error_text(&clip_chars(&server.detail, 1000)));
+            }
             mcp_rows.push(json!({
                 "type": "box",
                 "gap": 2,
-                "children": [
-                    json!({
-                        "type": "box",
-                        "direction": "row",
-                        "gap": 4,
-                        "children": header
-                    }),
-                    muted_text(&format!(
-                        "{} · {}",
-                        server.transport,
-                        clip_chars(&server.endpoint, 140)
-                    ))
-                ]
+                "children": children
             }));
-            if server.open {
-                let mut details = Vec::new();
-                if server.builtin {
-                    details.push(muted_text(match locale {
-                        UiLocale::En => {
-                            "Built-in read-only workspace server (forwarded to ACP agents as `winc`)."
-                        }
-                        UiLocale::Zh => {
-                            "内置只读工作区服务器（以 `winc` 名称转发给 ACP Agent）。"
-                        }
-                    }));
-                }
-                if !server.detail.is_empty() {
-                    if matches!(server.status.as_str(), "failed" | "check_failed") {
-                        details.push(error_text(&clip_chars(&server.detail, 1000)));
-                    } else {
-                        details.push(muted_text(&clip_chars(&server.detail, 1000)));
-                    }
-                }
-                if details.is_empty() {
-                    details.push(muted_text(match locale {
-                        UiLocale::En => "No details.",
-                        UiLocale::Zh => "暂无详情。",
-                    }));
-                }
-                mcp_rows.push(json!({
-                    "type": "box",
-                    "gap": 2,
-                    "children": details
-                }));
-            }
         }
     }
     mcp_rows.push(json!({
@@ -326,20 +261,6 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                 match locale {
                     UiLocale::En => "Reconnect workspace MCP servers and reload tools/prompts (editing mcp.json also auto-refreshes)",
                     UiLocale::Zh => "重新连接工作区 MCP 服务器并重新加载工具/提示词（修改 mcp.json 也会自动刷新）",
-                },
-            ),
-            button(
-                "mcp_check_all",
-                match locale {
-                    UiLocale::En => "Check all",
-                    UiLocale::Zh => "检查全部",
-                },
-                false,
-                true,
-                false,
-                match locale {
-                    UiLocale::En => "Connect to every enabled MCP server and report its tools or error",
-                    UiLocale::Zh => "逐个连接所有已启用的 MCP 服务器并报告工具或错误",
                 },
             ),
             button(

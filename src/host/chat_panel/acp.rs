@@ -386,7 +386,10 @@ impl Engine {
     }
 
     pub(super) fn launch_acp_terminal_auth(&mut self, method: &crate::acp::AuthMethod) {
-        let launch = match self.acp_terminal_auth_launch(&method.args, &method.env) {
+        let launch = match self
+            .active_acp_config()
+            .acp_terminal_auth_launch(&method.args, &method.env)
+        {
             Ok(launch) => launch,
             Err(err) => {
                 log_warn!("acp terminal auth launch failed ({}): {}", method.id, err);

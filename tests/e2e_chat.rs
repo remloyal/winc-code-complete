@@ -1652,7 +1652,7 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -1751,7 +1751,7 @@ async fn e2e_chat_settings_page_save_reset_and_policy_toolbar() {
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -3910,6 +3910,8 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         "set_disabled_languages",
         "set_terminal_context",
         "set_clipboard_context",
+        "set_embedding_model",
+        "set_embedding_base_url",
     ] {
         assert!(fim_text.contains(id), "missing {id}: {fim_text}");
     }
@@ -3933,35 +3935,6 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         ("set_debounce_ms", "120"),
         ("set_candidates", "3"),
         ("set_disabled_languages", "markdown, plaintext, toml"),
-    ] {
-        host.send(json!({
-            "jsonrpc": "2.0",
-            "method": "winc/input",
-            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
-        }))
-        .await;
-    }
-
-    // Tab 2: embeddings.
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
-    }))
-    .await;
-    let embed_tab = host
-        .wait_for(|msg| {
-            msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && msg.to_string().contains("Embeddings")
-        })
-        .await;
-    let embed_text = embed_tab.to_string();
-    assert!(embed_text.contains("set_embedding_model"), "{embed_text}");
-    assert!(
-        embed_text.contains("set_embedding_base_url"),
-        "{embed_text}"
-    );
-    for (id, value) in [
         ("set_embedding_model", "text-embed"),
         ("set_embedding_base_url", "http://127.0.0.1:9/v1"),
     ] {
@@ -3973,11 +3946,11 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         .await;
     }
 
-    // Tab 3: Agent & context.
+    // Tab 2: Agent & context (includes routing, MCP and project rules).
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
     }))
     .await;
     let agent_tab = host
@@ -3993,6 +3966,7 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         "set_always_allow_tools",
         "set_auto_context",
         "set_context_window",
+        "set_rules_file",
     ] {
         assert!(agent_text.contains(id), "missing {id}: {agent_text}");
     }
@@ -4008,19 +3982,6 @@ async fn e2e_chat_mention_suggestions_and_full_page_settings() {
         .await;
     }
 
-    // Tab 4: project rules.
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:4" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Project rules")
-            && msg.to_string().contains("set_rules_file")
-    })
-    .await;
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",

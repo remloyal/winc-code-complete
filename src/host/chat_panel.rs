@@ -54,7 +54,6 @@ enum DirectPatchAction {
 mod acp;
 mod actions;
 mod agent;
-mod agent_catalog;
 mod agent_tools;
 mod context;
 mod events;

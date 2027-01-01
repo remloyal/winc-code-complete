@@ -373,6 +373,7 @@ pub fn connect_servers_report(
 }
 
 /// Connects one server fresh to check whether it works and return its tool names.
+#[allow(dead_code)]
 pub fn check_server(config: &McpServerConfig, cwd: &Path) -> Result<Vec<String>, String> {
     let (connection, tools) = reconnect(config, cwd)?;
     let names: Vec<String> = tools.into_iter().map(|tool| tool.original_name).collect();

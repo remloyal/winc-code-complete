@@ -154,11 +154,9 @@ pub struct McpServerView {
     pub transport: String,
     pub endpoint: String,
     pub enabled: bool,
-    pub builtin: bool,
-    /// `connected` / `failed` / `disabled` / `checking` / `ok` / `check_failed` / `not_connected`.
+    /// `connected` / `failed` / `disabled` / `not_connected`.
     pub status: String,
     pub detail: String,
-    pub open: bool,
 }
 
 
@@ -239,8 +237,8 @@ pub struct ChatViewOptions<'a> {
     pub tab_close_confirm: Option<&'a str>,
     pub edited_paths: &'a [EditedFile],
     pub settings_draft: Option<&'a SettingsDraft>,
-    /// Active category tab in the in-page settings view (0..=5).
-    pub settings_tab: usize,
+    /// Active category tab in the in-page settings view.
+    pub settings_tab: crate::chat::SettingsTab,
     /// Open session tabs shown at the top of the chat view.
     pub session_tabs: &'a [SessionTabView],
     /// Persistent log file path shown in the Logs tab.
@@ -287,15 +285,6 @@ pub struct ChatViewOptions<'a> {
     pub background_terminal_exits: &'a HashMap<u64, String>,
     /// Connected MCP servers and their tool/prompt counts (settings view).
     pub mcp_servers: &'a [McpServerView],
-    /// Registry/custom ACP agents available beyond the built-in presets.
-    pub agent_catalog: &'a [crate::chat::AgentCatalogEntry],
-    pub agents_loading: bool,
-    pub agents_error: Option<&'a str>,
-    pub agents_install_confirm: Option<&'a str>,
-    pub agents_installing: Option<&'a str>,
-    pub agents_install_progress: Option<&'a str>,
-    pub custom_agent_draft: Option<&'a crate::chat::CustomAgentDraft>,
-    pub custom_agents_error: Option<&'a str>,
     /// Optional per-model pricing overrides loaded from `.winc-complete/pricing.json`.
     pub pricing_overrides: &'a HashMap<String, ModelPrice>,
     /// Header/menu snapshot for the ACP backend.

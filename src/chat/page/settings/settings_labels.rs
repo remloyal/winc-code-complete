@@ -10,12 +10,6 @@ pub(super) fn mcp_status_label(status: &str, locale: UiLocale) -> &'static str {
         ("failed", UiLocale::Zh) => "连接失败",
         ("disabled", UiLocale::En) => "Disabled",
         ("disabled", UiLocale::Zh) => "已禁用",
-        ("checking", UiLocale::En) => "Checking…",
-        ("checking", UiLocale::Zh) => "检查中…",
-        ("ok", UiLocale::En) => "Check passed",
-        ("ok", UiLocale::Zh) => "检查通过",
-        ("check_failed", UiLocale::En) => "Check failed",
-        ("check_failed", UiLocale::Zh) => "检查失败",
         (_, UiLocale::En) => "Not connected",
         (_, UiLocale::Zh) => "未连接",
     }
@@ -118,24 +112,15 @@ pub(super) fn settings_section(title: &str, body: Vec<Value>) -> Value {
     })
 }
 
-pub(super) fn settings_tab_titles(locale: UiLocale) -> [&'static str; 6] {
+pub(super) fn settings_tab_titles(locale: UiLocale) -> [&'static str; 4] {
     match locale {
         UiLocale::En => [
             "Model & service",
             "Inline completion",
-            "Embeddings",
             "Agent & context",
-            "Project rules",
-            "Logs",
+            "Diagnostics",
         ],
-        UiLocale::Zh => [
-            "模型与服务",
-            "行内补全",
-            "嵌入检索",
-            "Agent 与上下文",
-            "项目规则",
-            "日志",
-        ],
+        UiLocale::Zh => ["模型与服务", "行内补全", "Agent 与上下文", "诊断"],
     }
 }
 

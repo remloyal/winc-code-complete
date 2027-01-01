@@ -342,7 +342,7 @@ impl Engine {
         let mcp_servers = self.mcp_server_views();
         let acp_agent_mode =
             self.chat.agent_mode && self.active_acp_backend();
-        let logs_tab = self.chat.settings_mode && self.chat.settings_tab == 5;
+        let logs_tab = self.chat.settings_mode && self.chat.settings_tab.is_diagnostics();
         if logs_tab && self.chat.log_view.is_none() {
             self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
         }
@@ -417,14 +417,6 @@ impl Engine {
             background_terminals: &self.chat.background_terminals,
             background_terminal_exits: &self.chat.background_terminal_exits,
             mcp_servers: &mcp_servers,
-            agent_catalog: &self.chat.agent_catalog,
-            agents_loading: self.chat.agents_loading,
-            agents_error: self.chat.agents_error.as_deref(),
-            agents_install_confirm: self.chat.agents_install_confirm.as_deref(),
-            agents_installing: self.chat.agents_installing.as_deref(),
-            agents_install_progress: self.chat.agents_install_progress.as_deref(),
-            custom_agent_draft: self.chat.custom_agent_draft.as_ref(),
-            custom_agents_error: self.chat.custom_agents_error.as_deref(),
             pricing_overrides: &pricing_overrides,
             acp_menu: Some(&acp_menu),
             workspace_root: self.workspace_root.as_deref(),
@@ -589,11 +581,6 @@ impl Engine {
                     &crate::chat::panel_settings::format_tag_list(&model.supported_parameters),
                 );
             }
-        }
-        if let Some(custom) = &self.chat.custom_agent_draft {
-            self.set_page_input("acp_custom_name", &custom.name);
-            self.set_page_input("acp_custom_command", &custom.command);
-            self.set_page_input("acp_custom_args", &custom.args);
         }
         for (id, value) in [
             ("set_rules_file", draft.rules_file.as_str()),

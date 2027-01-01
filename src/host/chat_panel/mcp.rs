@@ -257,8 +257,6 @@ impl Engine {
         entries
             .into_iter()
             .map(|(name, config)| {
-                let builtin = name == crate::workspace_mcp::SERVER_NAME
-                    && !self.chat.mcp_configs.iter().any(|c| c.name == name);
                 let enabled = !self.chat.mcp_disabled.iter().any(|off| off == &name);
                 let connected = self
                     .chat
@@ -283,15 +281,8 @@ impl Engine {
                     .iter()
                     .find(|(server, _)| server == &name)
                     .map(|(_, error)| error.clone());
-                let check = self.chat.mcp_checks.get(&name);
                 let (status, detail) = if !enabled {
                     ("disabled".to_owned(), String::new())
-                } else if matches!(check, Some(crate::chat::McpCheckState::Running)) {
-                    ("checking".to_owned(), String::new())
-                } else if let Some(crate::chat::McpCheckState::Ok(tools)) = check {
-                    ("ok".to_owned(), tools.join(", "))
-                } else if let Some(crate::chat::McpCheckState::Failed(error)) = check {
-                    ("check_failed".to_owned(), error.clone())
                 } else if let Some(error) = failed {
                     ("failed".to_owned(), error)
                 } else if connected {
@@ -318,28 +309,11 @@ impl Engine {
                     transport,
                     endpoint,
                     enabled,
-                    builtin,
                     status,
                     detail,
-                    open: self.chat.mcp_open_server.as_deref() == Some(name.as_str()),
                 }
             })
             .collect()
-    }
-
-    pub(in crate::host) fn chat_mcp_check_event(
-        &mut self,
-        name: String,
-        result: Result<Vec<String>, String>,
-    ) {
-        let state = match result {
-            Ok(tools) => crate::chat::McpCheckState::Ok(tools),
-            Err(error) => crate::chat::McpCheckState::Failed(error),
-        };
-        self.chat.mcp_checks.insert(name, state);
-        if self.chat.open {
-            self.render_chat_full();
-        }
     }
 
     pub(super) fn persist_mcp_disabled(&mut self) {
@@ -369,7 +343,6 @@ impl Engine {
         if !enabled {
             self.chat.mcp_disabled.push(name.clone());
         }
-        self.chat.mcp_checks.remove(&name);
         self.persist_mcp_disabled();
         self.chat.session.notice = Some(match self.locale {
             UiLocale::En => format!(
@@ -391,50 +364,6 @@ impl Engine {
         }
         self.refresh_mcp();
         self.render_chat_full();
-    }
-
-    pub(super) fn spawn_mcp_check(&mut self, name: String, config: crate::mcp::McpServerConfig) {
-        self.chat
-            .mcp_checks
-            .insert(name.clone(), crate::chat::McpCheckState::Running);
-        let root = self
-            .workspace_root
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let tx = self.worker_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = crate::mcp::check_server(&config, &root);
-            let _ = tx.send(WorkerEvent::McpCheck { name, result });
-        });
-    }
-
-    pub(super) fn mcp_check_server(&mut self, index: usize) {
-        let entries = self.mcp_entries();
-        let Some((name, Some(config))) = entries.get(index) else {
-            return;
-        };
-        let (name, config) = (name.clone(), config.clone());
-        self.spawn_mcp_check(name, config);
-        self.render_chat_full();
-    }
-
-    pub(super) fn mcp_check_all(&mut self) {
-        let entries = self.mcp_entries();
-        let disabled = self.chat.mcp_disabled.clone();
-        let mut checks = Vec::new();
-        for (name, config) in entries {
-            let Some(config) = config else { continue };
-            if disabled.iter().any(|off| off == &name) {
-                continue;
-            }
-            checks.push((name, config));
-        }
-        for (name, config) in checks {
-            self.spawn_mcp_check(name, config);
-        }
-        if self.chat.open {
-            self.render_chat_full();
-        }
     }
 
     pub(super) fn mcp_edit_config(&mut self) {
@@ -511,7 +440,6 @@ impl Engine {
         let prompt_count = prompts.len();
         self.chat.mcp_configs = configs;
         self.chat.mcp_failed = failed;
-        self.chat.mcp_checks.clear();
         self.chat.mcp_connections = connections;
         self.chat.mcp_tools = tools;
         self.chat.mcp_prompts = prompts;

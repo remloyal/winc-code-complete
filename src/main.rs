@@ -1,5 +1,4 @@
 mod acp;
-mod agents;
 mod autocomplete;
 mod chat;
 mod config;

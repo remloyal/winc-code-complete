@@ -1576,7 +1576,7 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:2" }
     }))
     .await;
     let settings = host
@@ -1594,63 +1594,8 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
         settings.to_string().contains("mcp_edit_config"),
         "{settings}"
     );
-
-    // Built-in `winc` server details and its live check spawn the plugin's --mcp-workspace mode.
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "mcp_detail:0" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        let text = msg.to_string();
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("Built-in read-only workspace server")
-            && text.contains("mcp_check:0")
-    })
-    .await;
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "mcp_check:0" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        let text = msg.to_string();
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("Check passed")
-            && text.contains("read_file")
-            && text.contains("list_workspace_folders")
-    })
-    .await;
-
-    // Checking a workspace server reports its tools in the details row.
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "mcp_detail:1" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        let text = msg.to_string();
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("Hide")
-            && text.contains("mcp_check:1")
-    })
-    .await;
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 42, "id": "mcp_check:1" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        let text = msg.to_string();
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("Check passed")
-            && text.contains("echo")
-    })
-    .await;
+    assert!(!settings.to_string().contains("mcp_check"), "{settings}");
+    assert!(!settings.to_string().contains("mcp_detail"), "{settings}");
 
     // Per-server switches disable/re-enable a server and refresh connections.
     host.send(json!({

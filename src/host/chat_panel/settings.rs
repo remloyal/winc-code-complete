@@ -34,9 +34,6 @@ impl Engine {
             }
             return;
         }
-        if self.apply_agent_registry_input(id, value) {
-            return;
-        }
         if self.apply_profile_input(id, value) {
             self.chat.connection_test = None;
             return;
@@ -379,8 +376,6 @@ impl Engine {
                 self.clear_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.mcp_disabled.clear();
-                self.chat.mcp_checks.clear();
-                self.chat.mcp_open_server = None;
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                 self.chat.model_picker = None;
@@ -599,9 +594,7 @@ impl Engine {
                     self.focus_chat_input();
                     return;
                 }
-                let agent_label = self
-                    .catalog_agent_label(&agent_eff)
-                    .unwrap_or_else(|| page::acp_agent_label(&agent_eff, self.locale));
+                let agent_label = page::acp_agent_label(&agent_eff, self.locale);
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => format!("Switched to ACP agent: {agent_label}"),
                     UiLocale::Zh => format!("已切换 ACP agent：{agent_label}"),
@@ -609,7 +602,7 @@ impl Engine {
                 let acp_config = self.active_acp_config();
                 if agent_eff == "custom" && acp_config.acp_command_line().is_none() {
                     self.chat.settings_mode = true;
-                    self.chat.settings_tab = 3;
+                    self.chat.settings_tab = crate::chat::SettingsTab::Agent;
                     self.chat.settings_draft = SettingsDraft::from_config_with_saved(
                         &self.config,
                         self.panel_settings.as_ref(),
@@ -639,7 +632,7 @@ impl Engine {
     pub(super) fn open_model_settings(&mut self) {
         self.chat.settings_mode = true;
         self.chat.history_mode = false;
-        self.chat.settings_tab = 0;
+        self.chat.settings_tab = crate::chat::SettingsTab::Model;
         self.chat.settings_draft =
             SettingsDraft::from_config_with_saved(&self.config, self.panel_settings.as_ref());
         self.chat.connection_test = None;

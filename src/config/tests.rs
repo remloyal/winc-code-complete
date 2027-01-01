@@ -353,6 +353,13 @@ use serde_json::json;
         assert_eq!(normalize_acp_agent_preset("kimi-code"), "kimi");
         assert_eq!(normalize_acp_agent_preset("antigravity-acp"), "antigravity");
         assert_eq!(normalize_acp_agent_preset("github-copilot-cli"), "copilot");
+        assert_eq!(normalize_acp_agent_preset("custom:legacy-agent"), "custom");
+        let legacy = PluginConfig::from_settings(&json!({
+            "acpAgent": "custom:legacy-agent",
+            "acpCommand": "my-agent --acp"
+        }));
+        assert_eq!(legacy.acp_agent, "custom");
+        assert_eq!(legacy.acp_command_line().as_deref(), Some("my-agent --acp"));
         let parsed = PluginConfig::from_settings(&json!({ "acpAgent": "opencode-v2" }));
         assert_eq!(parsed.acp_agent, "opencode");
         assert_eq!(parsed.acp_label(), "opencode");

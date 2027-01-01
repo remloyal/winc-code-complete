@@ -674,7 +674,7 @@ use std::fs;
         assert_eq!(normalized.decision_model, None);
 
         let custom = AcpRouteAgent::new("Custom:MyAgent");
-        assert_eq!(custom.preset, "custom:MyAgent");
+        assert_eq!(custom.preset, "custom");
         assert!(custom.matches("custom:MyAgent"));
     }
 

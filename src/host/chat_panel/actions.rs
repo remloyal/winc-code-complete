@@ -362,13 +362,6 @@ impl Engine {
         if dedupe && self.chat_action_recent(id) {
             return;
         }
-        if (id.starts_with("acp_agent_")
-            || id.starts_with("acp_agents_")
-            || id.starts_with("acp_custom_"))
-            && self.handle_agent_catalog_action(id)
-        {
-            return;
-        }
         if matches!(
             id,
             "clear" | "history" | "settings" | "new" | "session_tab_new"
@@ -446,13 +439,10 @@ impl Engine {
                     self.chat.settings_mode = false;
                     self.chat.log_view = None;
                     self.chat.session.notice = None;
-                    self.chat.custom_agent_draft = None;
-                    self.chat.custom_agents_error = None;
-                    self.chat.agents_install_confirm = None;
                 } else {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
-                    self.chat.settings_tab = 0;
+                    self.chat.settings_tab = crate::chat::SettingsTab::Model;
                     self.chat.log_view = None;
                     self.chat.settings_draft = SettingsDraft::from_config_with_saved(
                         &self.config,
@@ -462,9 +452,6 @@ impl Engine {
                     self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                     self.chat.session.notice = None;
                     self.chat.session.last_error = None;
-                    self.chat.custom_agent_draft = None;
-                    self.chat.custom_agents_error = None;
-                    self.chat.agents_install_confirm = None;
                 }
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
@@ -476,9 +463,6 @@ impl Engine {
                 self.chat.log_view = None;
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
-                self.chat.custom_agent_draft = None;
-                self.chat.custom_agents_error = None;
-                self.chat.agents_install_confirm = None;
                 self.chat.session.notice = None;
                 self.render_chat_full();
             }
@@ -550,7 +534,6 @@ impl Engine {
                 });
                 self.render_chat_full();
             }
-            "mcp_check_all" => self.mcp_check_all(),
             "mcp_edit_config" => self.mcp_edit_config(),
             "mode" => {
                 if busy {
@@ -636,24 +619,6 @@ impl Engine {
                                 self.sync_settings_inputs();
                             }
                         }
-                    }
-                } else if let Some(rest) = id.strip_prefix("mcp_detail:") {
-                    if let Ok(index) = rest.parse::<usize>() {
-                        let entries = self.mcp_entries();
-                        if let Some((name, _)) = entries.get(index) {
-                            self.chat.mcp_open_server = if self.chat.mcp_open_server.as_deref()
-                                == Some(name.as_str())
-                            {
-                                None
-                            } else {
-                                Some(name.clone())
-                            };
-                            self.render_chat_full();
-                        }
-                    }
-                } else if let Some(rest) = id.strip_prefix("mcp_check:") {
-                    if let Ok(index) = rest.parse::<usize>() {
-                        self.mcp_check_server(index);
                     }
                 } else if id == "route_use" {
                     self.route_accept_suggestion(true);
@@ -815,9 +780,13 @@ impl Engine {
                 } else if id == "acp_session_more" {
                     self.load_more_acp_sessions();
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
-                    if let Ok(tab) = tab_str.parse::<usize>() {
-                        self.chat.settings_tab = tab.min(5);
-                        if self.chat.settings_tab == 5 {
+                    if let Some(tab) = tab_str
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(crate::chat::SettingsTab::from_index)
+                    {
+                        self.chat.settings_tab = tab;
+                        if tab.is_diagnostics() {
                             self.chat.log_view =
                                 Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
                         }

@@ -1,7 +1,6 @@
 use super::*;
 
 mod settings_agent;
-mod settings_agent_registry;
 mod settings_completion;
 pub(super) mod settings_labels;
 mod settings_model;
@@ -12,6 +11,7 @@ use self::settings_completion::{build_completion_tab, build_embeddings_tab};
 use self::settings_labels::{settings_section, settings_tab_titles};
 use self::settings_model::build_model_tab;
 use self::settings_project::{build_logs_tab, build_rules_tab};
+use crate::chat::SettingsTab;
 
 pub(super) fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
     let locale = opts.locale;
@@ -85,16 +85,22 @@ pub(super) fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> V
 
     let tab_titles = settings_tab_titles(locale);
     let model = build_model_tab(opts, draft, locale);
-    let fim = build_completion_tab(draft, locale);
-    let embeddings = build_embeddings_tab(draft, locale);
-    let agent = build_agent_tab(opts, draft, locale);
-    let rules = build_rules_tab(draft, locale);
+    let mut fim = build_completion_tab(draft, locale);
+    fim.push(muted_text(match locale {
+        UiLocale::En => "Embeddings & semantic search",
+        UiLocale::Zh => "嵌入检索与语义搜索",
+    }));
+    fim.extend(build_embeddings_tab(draft, locale));
+    let mut agent = build_agent_tab(opts, draft, locale);
+    agent.extend(build_rules_tab(draft, locale));
     let logs = build_logs_tab(opts, locale);
 
-    let active_tab = opts.settings_tab.min(tab_titles.len() - 1);
+    let active_tab = opts.settings_tab;
     let mut tab_buttons = Vec::new();
-    for (index, title) in tab_titles.iter().enumerate() {
-        let active = index == active_tab;
+    for tab in SettingsTab::ALL {
+        let index = tab.index();
+        let title = tab_titles[index];
+        let active = tab == active_tab;
         tab_buttons.push(button(
             &format!("settings_tab:{index}"),
             title,
@@ -114,14 +120,12 @@ pub(super) fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> V
     let sections = [
         (tab_titles[0], model),
         (tab_titles[1], fim),
-        (tab_titles[2], embeddings),
-        (tab_titles[3], agent),
-        (tab_titles[4], rules),
-        (tab_titles[5], logs),
+        (tab_titles[2], agent),
+        (tab_titles[3], logs),
     ];
     let (title, body) = sections
         .into_iter()
-        .nth(active_tab)
+        .nth(active_tab.index())
         .unwrap_or_else(|| (tab_titles[0], Vec::new()));
     children.push(settings_section(title, body));
 

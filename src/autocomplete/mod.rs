@@ -90,10 +90,6 @@ pub enum WorkerEvent {
         prompts: Vec<(String, crate::mcp::McpPrompt)>,
         failed: Vec<(String, String)>,
     },
-    McpCheck {
-        name: String,
-        result: Result<Vec<String>, String>,
-    },
     McpCall {
         tab_id: u64,
         call_id: String,
@@ -164,19 +160,5 @@ pub enum WorkerEvent {
         tab_id: u64,
         task_id: u64,
         result: Result<String, String>,
-    },
-    /// User-triggered agent registry refresh finished.
-    AgentRegistryRefreshed {
-        result: Result<(), String>,
-    },
-    /// Progress while installing or updating a registry agent.
-    AgentInstallProgress {
-        agent_id: String,
-        progress: crate::agents::Progress,
-    },
-    /// Registry agent installation/update finished.
-    AgentInstallDone {
-        agent_id: String,
-        result: Result<(), String>,
     },
 }

@@ -79,9 +79,10 @@ impl Provider {
 /// Maps ACP registry ids / common aliases to the canonical preset keys used by the panel.
 pub fn normalize_acp_agent_preset(value: &str) -> String {
     let trimmed = value.trim();
-    if let Some((prefix, suffix)) = trimmed.split_once(':') {
+    if let Some((prefix, _)) = trimmed.split_once(':') {
         if prefix.eq_ignore_ascii_case("custom") {
-            return format!("custom:{}", suffix.trim());
+            // Legacy `custom:<id>` agents fall back to the plain custom preset + acpCommand.
+            return "custom".to_owned();
         }
     }
     let normalized = trimmed.to_ascii_lowercase();

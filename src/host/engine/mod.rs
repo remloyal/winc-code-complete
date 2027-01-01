@@ -436,8 +436,6 @@ pub struct Engine {
 
     pub(in crate::host) config: PluginConfig,
     pub(in crate::host) raw_settings: Value,
-    /// Registry/custom ACP agent manager (cached list, readiness, installs, custom agents).
-    pub(in crate::host) agents: std::sync::Arc<crate::agents::Agents>,
     /// In-page chat settings overrides (stored in the plugin's user data directory).
     pub(in crate::host) panel_settings: Option<SavedPanelSettings>,
     pub(in crate::host) api_key_setting: Option<String>,
