@@ -512,6 +512,80 @@ fn filter_acp_mcp_servers(
         .collect()
 }
 
+/// Applies remembered config-option values for this agent on a freshly created/resumed session.
+/// Session mode (category `mode`) is intentionally not remembered across chats.
+fn apply_remembered_acp_options(
+    conn: &Connection,
+    session_id: &str,
+    options: &mut Vec<crate::acp::ConfigOption>,
+    prefs: &[(String, String)],
+) {
+    let ids: Vec<String> = options
+        .iter()
+        .filter(|option| option.category.as_deref() != Some("mode"))
+        .map(|option| option.id.clone())
+        .collect();
+    for id in ids {
+        let Some(wanted) = prefs.iter().find(|(known, _)| known == &id).map(|(_, value)| value) else {
+            continue;
+        };
+        let Some(option) = options.iter().find(|option| option.id == id).cloned() else {
+            continue;
+        };
+        let value = match option.kind {
+            crate::acp::ConfigOptionKind::Boolean => {
+                let Ok(flag) = wanted.parse::<bool>() else {
+                    continue;
+                };
+                if option.boolean_value == flag {
+                    continue;
+                }
+                Value::Bool(flag)
+            }
+            crate::acp::ConfigOptionKind::Select => {
+                if option.current_value == *wanted
+                    || !option.options.iter().any(|choice| choice.value == *wanted)
+                {
+                    continue;
+                }
+                Value::String(wanted.clone())
+            }
+        };
+        match crate::acp::session_set_config_option(conn, session_id, &id, &value) {
+            Ok(result) => {
+                let updated = crate::acp::config_options(&result["configOptions"]);
+                if !updated.is_empty() {
+                    *options = updated;
+                } else if let Some(option) = options.iter_mut().find(|option| option.id == id) {
+                    match option.kind {
+                        crate::acp::ConfigOptionKind::Boolean => {
+                            option.boolean_value = value.as_bool().unwrap_or(false);
+                            option.current_value = option.boolean_value.to_string();
+                        }
+                        crate::acp::ConfigOptionKind::Select => {
+                            if let Some(text) = value.as_str() {
+                                option.current_value = text.to_owned();
+                            }
+                        }
+                    }
+                }
+                crate::log_debug!(
+                    "acp remembered option {}={} applied to {}",
+                    id,
+                    wanted,
+                    session_id
+                );
+            }
+            Err(err) => crate::log_debug!(
+                "acp remembered option {}={} could not be applied: {}",
+                id,
+                wanted,
+                err.message
+            ),
+        }
+    }
+}
+
 /// Creates a session on an initialized connection and optionally sends a prompt.
 #[allow(clippy::too_many_arguments)]
 fn acp_session_and_prompt(
@@ -526,6 +600,7 @@ fn acp_session_and_prompt(
     capabilities: crate::acp::Capabilities,
     auth_methods: Vec<crate::acp::AuthMethod>,
     resume: Option<crate::chat::AcpResumeCandidate>,
+    prefs: Vec<(String, String)>,
 ) {
     let auth_methods = if auth_methods.is_empty() {
         resume
@@ -593,7 +668,7 @@ fn acp_session_and_prompt(
                 }
             }
         }
-        let (session_id, modes, config_options) = if let Some(resumed) = resumed {
+        let (session_id, modes, mut config_options) = if let Some(resumed) = resumed {
             resumed
         } else {
             crate::log_debug!(
@@ -625,6 +700,7 @@ fn acp_session_and_prompt(
             );
             (session_id, modes, config_options)
         };
+        apply_remembered_acp_options(&conn, &session_id, &mut config_options, &prefs);
         let _ = worker_tx.send(WorkerEvent::Acp {
             tab_id,
             event: AcpEvent::SessionReady {
@@ -1487,6 +1563,7 @@ impl Engine {
     /// Starts the ACP connection / session setup and optionally sends the first prompt.
     fn spawn_acp_session_setup(&mut self, seq: u64, blocks: Option<Vec<Value>>) -> bool {
         let is_prompt = blocks.is_some();
+        let prefs = self.acp_prefs_for_active_agent();
         let acp_config = self.active_acp_config();
         let Some(command) = acp_config.acp_command_line() else {
             let message = self.acp_text(
@@ -1666,6 +1743,7 @@ impl Engine {
                     capabilities,
                     auth_methods,
                     resume_candidate,
+                    prefs.clone(),
                 );
             });
         } else {
@@ -1734,6 +1812,7 @@ impl Engine {
                     capabilities,
                     auth_methods,
                     resume,
+                    prefs,
                 );
             });
         }
@@ -2135,6 +2214,20 @@ impl Engine {
                                 modes.current_mode_id = mode_id;
                             }
                         }
+                    }
+                    let remembered = self
+                        .chat
+                        .acp
+                        .as_ref()
+                        .and_then(|rt| rt.config_options.iter().find(|option| option.id == id))
+                        .filter(|option| option.category.as_deref() != Some("mode"))
+                        .map(|_| match &value {
+                            Value::Bool(flag) => flag.to_string(),
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        });
+                    if let Some(text) = remembered {
+                        self.remember_acp_option(&id, &text);
                     }
                 }
                 Err(err) => self.acp_control_failed("set_config_option", &err),

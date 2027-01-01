@@ -483,6 +483,8 @@ pub struct ChatViewOptions<'a> {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub agent_mode: bool,
+    /// Hide thoughts and tool calls in the main chat transcript.
+    pub concise_chat: bool,
     pub pending_approval: Option<(&'a str, &'a str)>,
     pub edited_paths: &'a [EditedFile],
     pub settings_draft: Option<&'a SettingsDraft>,
@@ -742,6 +744,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             session,
             opts.locale,
             opts.agent_mode,
+            opts.concise_chat,
             opts.pending_approval,
             opts.edited_paths,
             opts.todo_items,
@@ -2375,6 +2378,19 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
             UiLocale::Zh => "对话首次回复后调用对话模型生成简短标题（会产生一次很小的额外请求；手动重命名不会被覆盖）",
         }
     }));
+    agent.push(json!({
+        "type": "checkbox",
+        "id": "set_concise_chat",
+        "label": match locale {
+            UiLocale::En => "Concise chat (hide thoughts and tool calls in the transcript)",
+            UiLocale::Zh => "简洁对话（隐藏思考过程与工具调用卡片）",
+        },
+        "value": draft.concise_chat,
+        "tooltip": match locale {
+            UiLocale::En => "Show only user messages, assistant replies and approval cards; thoughts, tool calls and tool results stay hidden",
+            UiLocale::Zh => "只显示用户消息、助手回复和审批卡片；隐藏思考过程、工具调用与工具结果",
+        }
+    }));
     let mut mcp_rows = Vec::new();
     if opts.mcp_servers.is_empty() {
         mcp_rows.push(muted_text(match locale {
@@ -3179,6 +3195,7 @@ fn build_chat(
     session: &ChatSession,
     locale: UiLocale,
     agent_mode: bool,
+    concise_chat: bool,
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
@@ -3409,6 +3426,9 @@ fn build_chat(
                 }));
             }
             "tool" => {
+                if concise_chat {
+                    continue;
+                }
                 let name = msg
                     .tool_call_id
                     .as_deref()
@@ -3421,6 +3441,9 @@ fn build_chat(
                 children.push(json!({ "type": "box", "gap": 4, "children": tool_nodes }));
             }
             _ => {
+                if concise_chat && msg.content.trim().is_empty() && !msg.tool_calls.is_empty() {
+                    continue;
+                }
                 let mut header = vec![muted_text("Winc Complete")];
                 if msg.tool_calls.is_empty() && !msg.content.trim().is_empty() {
                     header.push(button(
@@ -3490,8 +3513,10 @@ fn build_chat(
                         inner.push(muted_text(&line));
                     }
                 }
-                for call in &msg.tool_calls {
-                    inner.push(tool_call_card(call));
+                if !concise_chat {
+                    for call in &msg.tool_calls {
+                        inner.push(tool_call_card(call));
+                    }
                 }
                 if msg.tool_calls.is_empty() && extract_first_code_block(&msg.content).is_some() {
                     let apply_label = match locale {
@@ -3516,7 +3541,7 @@ fn build_chat(
         }
     }
 
-    if agent_mode {
+    if agent_mode && !concise_chat {
         if let Some(view) = acp_view() {
             let thought = view.thought.trim();
             if !thought.is_empty() {
@@ -3733,6 +3758,7 @@ pub fn chat_root_node(
     session: &ChatSession,
     locale: UiLocale,
     agent_mode: bool,
+    concise_chat: bool,
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
@@ -3748,6 +3774,7 @@ pub fn chat_root_node(
         session,
         locale,
         agent_mode,
+        concise_chat,
         pending_approval,
         edited_paths,
         todo_items,
@@ -5797,6 +5824,7 @@ mod tests {
             history_mode: false,
             settings_mode: false,
             agent_mode: false,
+            concise_chat: false,
             pending_approval: None,
             edited_paths: &[],
             settings_draft: None,
@@ -7284,5 +7312,40 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    #[test]
+    fn concise_chat_hides_thoughts_tool_calls_and_results() {
+        let mut session = sample_session();
+        session.current_mut().messages.push(ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call-hidden".into(),
+                name: "hidden tool name".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        session
+            .current_mut()
+            .messages
+            .push(ChatMessage::tool_result("call-hidden", "hidden tool result"));
+        session
+            .current_mut()
+            .messages
+            .push(ChatMessage::new("assistant", "Visible assistant answer."));
+        set_acp_view(Some(AcpView {
+            thought: "secret thought text".into(),
+            ..Default::default()
+        }));
+        let mut opts = base_opts("model", UiLocale::En);
+        opts.agent_mode = true;
+        opts.concise_chat = true;
+        let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+        assert!(text.contains("Visible assistant answer."), "{text}");
+        assert!(!text.contains("hidden tool name"), "{text}");
+        assert!(!text.contains("hidden tool result"), "{text}");
+        assert!(!text.contains("secret thought text"), "{text}");
+        assert!(!text.contains("acp_thought"), "{text}");
+        set_acp_view(None);
     }
 }

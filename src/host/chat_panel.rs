@@ -2097,6 +2097,9 @@ impl Engine {
             "set_auto_title" => {
                 self.chat.settings_draft.auto_title = value.as_bool().unwrap_or(false);
             }
+            "set_concise_chat" => {
+                self.chat.settings_draft.concise_chat = value.as_bool().unwrap_or(false);
+            }
             "set_terminal_context" => {
                 self.chat.settings_draft.terminal_context = value.as_bool().unwrap_or(false);
             }
@@ -4093,7 +4096,7 @@ impl Engine {
 
     fn save_panel_settings(&mut self) {
         let base = self.base_winc_config();
-        let overrides = self.with_mcp_disabled(self.chat.settings_draft.to_overrides(&base));
+        let overrides = self.with_preserved_prefs(self.chat.settings_draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -4363,7 +4366,7 @@ impl Engine {
         let backend_eff = crate::config::AgentBackend::parse(backend);
         let agent_eff = crate::config::normalize_acp_agent_preset(&draft.acp_agent);
         let base = self.base_winc_config();
-        let overrides = self.with_mcp_disabled(draft.to_overrides(&base));
+        let overrides = self.with_preserved_prefs(draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -4471,7 +4474,7 @@ impl Engine {
         }
         draft.active_profile = choice.profile_id.clone();
         let base = self.base_winc_config();
-        let overrides = self.with_mcp_disabled(draft.to_overrides(&base));
+        let overrides = self.with_preserved_prefs(draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -4593,6 +4596,7 @@ impl Engine {
             history_mode: self.chat.history_mode,
             settings_mode: self.chat.settings_mode,
             agent_mode: self.chat.agent_mode,
+            concise_chat: self.config.concise_chat,
             pending_approval: pending,
             edited_paths: &self.chat.edited_paths,
             settings_draft,
@@ -4673,6 +4677,7 @@ impl Engine {
             &self.chat.session,
             self.locale,
             self.chat.agent_mode,
+            self.config.concise_chat,
             pending,
             &self.chat.edited_paths,
             &self.chat.todo_items,
@@ -6425,13 +6430,46 @@ impl Engine {
         }
     }
 
-    fn with_mcp_disabled(
+    fn with_preserved_prefs(
         &self,
         mut overrides: crate::chat::panel_settings::SavedPanelSettings,
     ) -> crate::chat::panel_settings::SavedPanelSettings {
         overrides.mcp_disabled =
             (!self.chat.mcp_disabled.is_empty()).then(|| self.chat.mcp_disabled.clone());
+        overrides.acp_prefs = self
+            .panel_settings
+            .as_ref()
+            .and_then(|saved| saved.acp_prefs.clone());
         overrides
+    }
+
+    pub(super) fn acp_prefs_for_active_agent(&self) -> Vec<(String, String)> {
+        let agent = self.active_acp_agent();
+        self.panel_settings
+            .as_ref()
+            .and_then(|saved| saved.acp_prefs.as_ref())
+            .and_then(|prefs| prefs.get(&agent))
+            .map(|options| {
+                options
+                    .iter()
+                    .map(|(id, value)| (id.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn remember_acp_option(&mut self, id: &str, value: &str) {
+        let agent = self.active_acp_agent();
+        let mut saved = self.panel_settings.clone().unwrap_or_default();
+        let prefs = saved.acp_prefs.get_or_insert_with(std::collections::BTreeMap::new);
+        prefs
+            .entry(agent)
+            .or_default()
+            .insert(id.to_owned(), value.to_owned());
+        match saved.save() {
+            Ok(()) => self.panel_settings = Some(saved),
+            Err(err) => crate::log_warn!("could not save ACP option preference: {}", err),
+        }
     }
 
     fn persist_mcp_disabled(&mut self) {

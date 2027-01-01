@@ -5182,3 +5182,141 @@ async fn e2e_builtin_winc_workspace_mcp_server_process() {
     assert!(status.success(), "builtin mcp server exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_acp_remembers_model_and_boolean_options_per_agent_but_not_mode() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_prefs_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_mode", "value": 1 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        find_node(&msg["params"]["nodes"], "acp_mode")
+            .is_some_and(|node| node["value"] == 1)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_config:model", "value": 1 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        find_node(&msg["params"]["nodes"], "acp_config:model")
+            .is_some_and(|node| node["value"] == 1)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_config:fast", "value": true }
+    }))
+    .await;
+    let menu = host.wait_for(|msg| {
+        find_node(&msg["params"]["nodes"], "acp_config:fast")
+            .is_some_and(|node| node["value"] == true)
+    })
+    .await;
+    let settings_path = history_path.with_extension("panel.json");
+    let saved = fs::read_to_string(&settings_path).unwrap_or_default();
+    assert!(saved.contains("acp_prefs"), "{saved}");
+    assert!(saved.contains("mock-model-2"), "{saved}");
+    assert!(saved.contains("fast"), "{saved}");
+
+    let index = menu_index(&menu, "New ACP conversation").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    wait_log_count(&mock_log, "session/new:", 2).await;
+    wait_log_count(&mock_log, "\"value\":\"mock-model-2\"", 2).await;
+    wait_log_count(&mock_log, "\"configId\":\"fast\"", 2).await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "acp_config:model")
+                .is_some_and(|node| node["value"] == 1)
+            && find_node(nodes, "acp_config:fast")
+                .is_some_and(|node| node["value"] == true)
+            && find_node(nodes, "acp_mode")
+                .is_some_and(|node| node["value"] == 0)
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}

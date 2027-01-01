@@ -416,6 +416,8 @@ pub struct PluginConfig {
     pub auto_context: bool,
     /// Generate a short conversation title with the chat model after the first reply.
     pub auto_title: bool,
+    /// Hide thoughts and tool calls in the main chat transcript.
+    pub concise_chat: bool,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
     /// Agent mode backend: built-in tool loop or external ACP agent.
@@ -468,6 +470,7 @@ impl Default for PluginConfig {
             rules_file: String::new(),
             auto_context: true,
             auto_title: true,
+            concise_chat: false,
             approval_policy: ApprovalPolicy::Ask,
             agent_backend: AgentBackend::Builtin,
             acp_agent: "claude".to_owned(),
@@ -601,6 +604,9 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("autoTitle").and_then(Value::as_bool) {
             cfg.auto_title = v;
+        }
+        if let Some(v) = obj.get("conciseChat").and_then(Value::as_bool) {
+            cfg.concise_chat = v;
         }
         if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
             cfg.approval_policy = ApprovalPolicy::parse(v);

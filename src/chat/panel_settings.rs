@@ -2,6 +2,7 @@
 //! under the plugin's user data directory and laid over the Winc plugin settings. Only fields
 //! that differ from the Winc settings are persisted, so unrelated Winc settings keep working.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -465,6 +466,8 @@ pub struct SavedPanelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_title: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub concise_chat: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
@@ -504,6 +507,9 @@ pub struct SavedPanelSettings {
     pub active_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_disabled: Option<Vec<String>>,
+    /// Remembered ACP config-option values keyed by agent preset and option id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_prefs: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl SavedPanelSettings {
@@ -516,6 +522,7 @@ impl SavedPanelSettings {
             && self.approval_policy.is_none()
             && self.auto_context.is_none()
             && self.auto_title.is_none()
+            && self.concise_chat.is_none()
             && self.agent_backend.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
@@ -536,6 +543,7 @@ impl SavedPanelSettings {
             && self.provider_profiles.is_none()
             && self.active_profile.is_none()
             && self.mcp_disabled.is_none()
+            && self.acp_prefs.is_none()
     }
 
     pub fn load() -> Option<Self> {
@@ -587,6 +595,9 @@ impl SavedPanelSettings {
         }
         if let Some(value) = self.auto_title {
             config.auto_title = value;
+        }
+        if let Some(value) = self.concise_chat {
+            config.concise_chat = value;
         }
         if let Some(value) = &self.agent_backend {
             config.agent_backend = AgentBackend::parse(value);
@@ -739,6 +750,7 @@ pub struct SettingsDraft {
     pub approval_policy: String,
     pub auto_context: bool,
     pub auto_title: bool,
+    pub concise_chat: bool,
     pub agent_backend: String,
     pub acp_agent: String,
     pub acp_command: String,
@@ -799,6 +811,7 @@ impl SettingsDraft {
             approval_policy: approval_policy_name(config.approval_policy).to_owned(),
             auto_context: config.auto_context,
             auto_title: config.auto_title,
+            concise_chat: config.concise_chat,
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
@@ -826,6 +839,7 @@ impl SettingsDraft {
         config.approval_policy = ApprovalPolicy::parse(&self.approval_policy);
         config.auto_context = self.auto_context;
         config.auto_title = self.auto_title;
+        config.concise_chat = self.concise_chat;
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
@@ -887,6 +901,7 @@ impl SettingsDraft {
                 .then(|| self.approval_policy.clone()),
             auto_context: (self.auto_context != base.auto_context).then_some(self.auto_context),
             auto_title: (self.auto_title != base.auto_title).then_some(self.auto_title),
+            concise_chat: (self.concise_chat != base.concise_chat).then_some(self.concise_chat),
             agent_backend: (self.agent_backend != agent_backend_name(base.agent_backend))
                 .then(|| self.agent_backend.clone()),
             acp_agent: {
@@ -921,6 +936,7 @@ impl SettingsDraft {
             provider_profiles: profiles_differ.then(|| self.profiles.clone()),
             active_profile: active,
             mcp_disabled: None,
+            acp_prefs: None,
         }
     }
 }
