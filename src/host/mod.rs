@@ -414,6 +414,8 @@ pub struct Engine {
     capabilities: Capabilities,
     locale: UiLocale,
     workspace_root: Option<PathBuf>,
+    /// Extra local workspace folders reported by Winc (`folders` / `winc/foldersChanged`).
+    workspace_folders: Vec<PathBuf>,
     docs: DocumentStore,
     cursor: Option<CursorState>,
     lsp: HashMap<u64, Option<LspEncoding>>,
@@ -483,6 +485,7 @@ impl Engine {
             capabilities: Capabilities::default(),
             locale: UiLocale::En,
             workspace_root: None,
+            workspace_folders: Vec::new(),
             docs: DocumentStore::default(),
             cursor: None,
             lsp: HashMap::new(),
@@ -1829,7 +1832,8 @@ impl Engine {
         match method {
             "winc/initialize" => self.on_initialize(params),
             "winc/settingsChanged" => self.on_settings_changed(params),
-            "winc/workspaceChanged" | "winc/foldersChanged" => self.on_workspace_changed(params),
+            "winc/workspaceChanged" => self.on_workspace_changed(params, true),
+            "winc/foldersChanged" => self.on_workspace_changed(params, false),
             "winc/secretChanged" | "winc/secretsChanged" => {
                 if self.api_key_setting.is_some() {
                     self.request_api_key(false, None);
@@ -1884,6 +1888,7 @@ impl Engine {
         }
         self.chat.reasoning_effort = self.config.reasoning_effort.clone();
         self.workspace_root = extract_workspace_root(params);
+        self.workspace_folders = extract_workspace_folders(params);
         self.sensitive
             .set_workspace_root(self.workspace_root.clone());
         self.context.set_workspace_root(self.workspace_root.clone());
@@ -2185,21 +2190,29 @@ impl Engine {
         });
     }
 
-    fn on_workspace_changed(&mut self, params: &Value) {
+    fn on_workspace_changed(&mut self, params: &Value, root_changed: bool) {
+        let folders = extract_workspace_folders(params);
+        let folders_changed = folders != self.workspace_folders;
+        self.workspace_folders = folders;
+        if !root_changed && !folders_changed {
+            return;
+        }
         self.reset_all_acp();
         self.clear_all_background_terminals();
-        self.workspace_root = extract_workspace_root(params);
+        if root_changed {
+            self.workspace_root = extract_workspace_root(params);
+            self.sensitive
+                .set_workspace_root(self.workspace_root.clone());
+            self.context.set_workspace_root(self.workspace_root.clone());
+            self.lsp.clear();
+            let ids = self.docs.ids();
+            for id in ids {
+                self.request_lsp_servers(id);
+            }
+        }
         self.refresh_mcp();
         self.refresh_embeddings_index();
         self.chat_on_settings_changed();
-        self.sensitive
-            .set_workspace_root(self.workspace_root.clone());
-        self.context.set_workspace_root(self.workspace_root.clone());
-        self.lsp.clear();
-        let ids = self.docs.ids();
-        for id in ids {
-            self.request_lsp_servers(id);
-        }
         self.update_status();
     }
 
@@ -3778,6 +3791,14 @@ fn extract_workspace_root(params: &Value) -> Option<PathBuf> {
             return Some(PathBuf::from(s));
         }
     }
+    // `winc/workspaceChanged` passes a `place(root)` object directly (`{ path, remote }`).
+    if let Some(s) = params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(s));
+    }
     if let Some(folders) = params.get("folders").and_then(Value::as_array) {
         if let Some(first) = folders.first() {
             if let Some(s) = first.as_str().filter(|s| !s.is_empty()) {
@@ -3793,6 +3814,31 @@ fn extract_workspace_root(params: &Value) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Extracts local extra workspace folders from Winc `folders` payloads (skipping remote folders).
+fn extract_workspace_folders(params: &Value) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let Some(items) = params.get("folders").and_then(Value::as_array) else {
+        return folders;
+    };
+    for item in items {
+        if item.get("remote").is_some_and(|remote| !remote.is_null()) {
+            continue;
+        }
+        let path = item
+            .as_str()
+            .or_else(|| item.get("path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if let Some(path) = path {
+            let folder = PathBuf::from(path);
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    folders
 }
 
 /// Builds the `winc/completion` reply. Automatic triggers return no items so the completion
@@ -3896,6 +3942,41 @@ mod tests {
             position: Position { line: 4, column: 9 },
             text: "println!(\"hi\");\n}".into(),
         }
+    }
+
+    #[test]
+    fn extracts_workspace_root_and_extra_folders() {
+        let init = json!({
+            "workspace": { "path": "C:/work/root" },
+            "folders": [
+                { "path": "C:/work/extra", "remote": null },
+                { "path": "/remote/path", "remote": { "host": "box", "path": "/remote/path" } },
+                "C:/work/string-extra"
+            ]
+        });
+        assert_eq!(
+            extract_workspace_root(&init),
+            Some(PathBuf::from("C:/work/root"))
+        );
+        assert_eq!(
+            extract_workspace_folders(&init),
+            vec![
+                PathBuf::from("C:/work/extra"),
+                PathBuf::from("C:/work/string-extra")
+            ]
+        );
+        let changed = json!({ "path": "C:/work/new-root", "remote": null });
+        assert_eq!(
+            extract_workspace_root(&changed),
+            Some(PathBuf::from("C:/work/new-root"))
+        );
+        assert!(extract_workspace_folders(&changed).is_empty());
+        assert_eq!(
+            extract_workspace_folders(&json!({
+                "folders": [{ "path": "C:/work/extra" }, { "path": "C:/work/extra" }]
+            })),
+            vec![PathBuf::from("C:/work/extra")]
+        );
     }
 
     #[test]

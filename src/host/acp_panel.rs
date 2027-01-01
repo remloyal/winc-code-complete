@@ -507,6 +507,7 @@ fn acp_session_and_prompt(
     seq: u64,
     cwd: String,
     mcp_servers: Vec<Value>,
+    additional_directories: Vec<String>,
     blocks: Option<Vec<Value>>,
     capabilities: crate::acp::Capabilities,
     auth_methods: Vec<crate::acp::AuthMethod>,
@@ -519,6 +520,11 @@ fn acp_session_and_prompt(
             .unwrap_or_default()
     } else {
         auth_methods
+    };
+    let additional_directories = if capabilities.additional_directories {
+        additional_directories
+    } else {
+        Vec::new()
     };
     let started = (|| -> Result<String, AcpError> {
         let mut resumed = None;
@@ -534,7 +540,12 @@ fn acp_session_and_prompt(
                 );
                 match conn.request_timeout(
                     "session/resume",
-                    crate::acp::session_resume_params(&candidate.session_id, &cwd, &mcp_servers),
+                    crate::acp::session_resume_params_with_dirs(
+                        &candidate.session_id,
+                        &cwd,
+                        &mcp_servers,
+                        &additional_directories,
+                    ),
                     acp_setup_timeout(),
                 ) {
                     Ok(value) => {
@@ -577,7 +588,11 @@ fn acp_session_and_prompt(
             );
             let session = conn.request_timeout(
                 "session/new",
-                crate::acp::session_new_params(&cwd, &mcp_servers),
+                crate::acp::session_new_params_with_dirs(
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                ),
                 acp_setup_timeout(),
             )?;
             let session_id = session
@@ -744,6 +759,15 @@ impl Engine {
             .as_deref()
             .map(crate::mcp::workspace_mcp_servers)
             .unwrap_or_default()
+    }
+
+    /// Extra local workspace folders converted for ACP `additionalDirectories`.
+    fn acp_additional_directories(&self) -> Vec<String> {
+        self.workspace_folders
+            .iter()
+            .filter(|folder| folder.is_dir())
+            .map(|folder| folder.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Mirrors the active ACP session state into the page snapshot used by the renderer.
@@ -1055,6 +1079,16 @@ impl Engine {
             };
         }
         let mcp_servers = self.acp_workspace_mcp_servers();
+        let supports_additional = self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.capabilities.additional_directories);
+        let additional_directories = if supports_additional {
+            self.acp_additional_directories()
+        } else {
+            Vec::new()
+        };
         let previous_messages = self.chat.session.current().messages.clone();
         let previous_summary = self.chat.session.current().summary.clone();
         self.acp_clear_turn_state();
@@ -1092,9 +1126,21 @@ impl Engine {
         let tab_id = self.active_tab_id;
         thread::spawn(move || {
             let result = if load {
-                crate::acp::session_load(&conn, &session_id, &cwd, &mcp_servers)
+                crate::acp::session_load_with_dirs(
+                    &conn,
+                    &session_id,
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                )
             } else {
-                crate::acp::session_resume(&conn, &session_id, &cwd, &mcp_servers)
+                crate::acp::session_resume_with_dirs(
+                    &conn,
+                    &session_id,
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                )
             };
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
@@ -1183,6 +1229,16 @@ impl Engine {
             );
         }
         let mcp_servers = self.acp_workspace_mcp_servers();
+        let supports_additional = self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.capabilities.additional_directories);
+        let additional_directories = if supports_additional {
+            self.acp_additional_directories()
+        } else {
+            Vec::new()
+        };
         let worker_tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::Fork {
@@ -1190,7 +1246,13 @@ impl Engine {
             cwd: cwd.clone(),
         };
         thread::spawn(move || {
-            let result = crate::acp::session_fork(&conn, &session_id, &cwd, &mcp_servers);
+            let result = crate::acp::session_fork_with_dirs(
+                &conn,
+                &session_id,
+                &cwd,
+                &mcp_servers,
+                &additional_directories,
+            );
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
                 event: AcpEvent::ControlDone { kind, result },
@@ -1308,6 +1370,7 @@ impl Engine {
                     .map(|dir| dir.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| ".".to_owned());
+        let additional_directories = self.acp_additional_directories();
         if self.chat.acp.is_none() {
             let mcp_servers = self.acp_workspace_mcp_servers();
             let resume_candidate = self
@@ -1386,6 +1449,7 @@ impl Engine {
             let thread_tab_id = tab_id;
             let thread_cwd = cwd.clone();
             let thread_mcp = mcp_servers;
+            let thread_additional = additional_directories.clone();
             std::thread::spawn(move || {
                 log_debug!("acp initialize start seq={}", seq);
                 let init = match thread_conn.request_timeout(
@@ -1441,6 +1505,7 @@ impl Engine {
                     seq,
                     thread_cwd,
                     thread_mcp,
+                    thread_additional,
                     blocks,
                     capabilities,
                     auth_methods,
@@ -1487,6 +1552,7 @@ impl Engine {
                     seq,
                     cwd,
                     mcp_servers,
+                    additional_directories,
                     blocks,
                     capabilities,
                     auth_methods,

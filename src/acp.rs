@@ -509,6 +509,8 @@ pub struct Capabilities {
     pub delete: bool,
     /// `session/fork` (experimental) is available.
     pub fork: bool,
+    /// Session lifecycle requests accept `additionalDirectories`.
+    pub additional_directories: bool,
     /// Prompts may contain images.
     pub image: bool,
     /// Prompts may contain embedded resources.
@@ -531,6 +533,7 @@ pub fn capabilities(init: &Value) -> Capabilities {
         close: present(&session["close"]),
         delete: present(&session["delete"]),
         fork: present(&session["fork"]),
+        additional_directories: present(&session["additionalDirectories"]),
         image: caps["promptCapabilities"]["image"] == true,
         embedded_context: caps["promptCapabilities"]["embeddedContext"] == true,
         mcp_http: caps["mcpCapabilities"]["http"] == true,
@@ -1284,6 +1287,65 @@ pub fn session_fork_params(session_id: &str, cwd: &str, mcp_servers: &[Value]) -
     json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
 }
 
+/// Adds `additionalDirectories` when the caller has extra workspace roots supported by the agent.
+fn with_additional_directories(mut params: Value, additional_directories: &[String]) -> Value {
+    if !additional_directories.is_empty() {
+        params["additionalDirectories"] = json!(additional_directories);
+    }
+    params
+}
+
+/// Params of `session/new` with optional additional workspace roots.
+pub fn session_new_params_with_dirs(
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Value {
+    with_additional_directories(
+        session_new_params(cwd, mcp_servers),
+        additional_directories,
+    )
+}
+
+/// Params of `session/load` with optional additional workspace roots.
+pub fn session_load_params_with_dirs(
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Value {
+    with_additional_directories(
+        session_load_params(session_id, cwd, mcp_servers),
+        additional_directories,
+    )
+}
+
+/// Params of `session/resume` with optional additional workspace roots.
+pub fn session_resume_params_with_dirs(
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Value {
+    with_additional_directories(
+        session_resume_params(session_id, cwd, mcp_servers),
+        additional_directories,
+    )
+}
+
+/// Params of experimental `session/fork` with optional additional workspace roots.
+pub fn session_fork_params_with_dirs(
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Value {
+    with_additional_directories(
+        session_fork_params(session_id, cwd, mcp_servers),
+        additional_directories,
+    )
+}
+
 /// Params of `session/set_mode`: `{ sessionId, modeId }`.
 pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
     json!({ "sessionId": session_id, "modeId": mode_id })
@@ -1436,7 +1498,50 @@ pub fn session_resume(
     )
 }
 
+/// Calls `session/load` with optional additional workspace roots.
+pub fn session_load_with_dirs(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/load",
+        session_load_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
+    )
+}
+
+/// Calls `session/resume` with optional additional workspace roots.
+pub fn session_resume_with_dirs(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/resume",
+        session_resume_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
+    )
+}
+
+/// Calls experimental `session/fork` with optional additional workspace roots.
+pub fn session_fork_with_dirs(
+    conn: &Connection,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+    additional_directories: &[String],
+) -> Result<Value, AcpError> {
+    conn.request(
+        "session/fork",
+        session_fork_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
+    )
+}
+
 /// Calls experimental `session/fork`.
+#[allow(dead_code)]
 pub fn session_fork(
     conn: &Connection,
     session_id: &str,
@@ -1976,7 +2081,8 @@ pub fn run_mock_agent() {
                     "resume": {},
                     "close": {},
                     "delete": {},
-                    "fork": {}
+                    "fork": {},
+                    "additionalDirectories": {}
                 },
                             "promptCapabilities": { "image": true, "embeddedContext": true },
                             "mcpCapabilities": { "http": true, "sse": false }
@@ -2891,7 +2997,8 @@ mod tests {
                     "resume": true,
                     "close": { "supported": true },
                     "delete": false,
-                    "fork": {}
+                    "fork": {},
+                    "additionalDirectories": {}
                 },
                 "promptCapabilities": { "image": true, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": false }
@@ -2906,6 +3013,7 @@ mod tests {
                 close: true,
                 delete: false,
                 fork: true,
+                additional_directories: true,
                 image: true,
                 embedded_context: true,
                 mcp_http: true,
@@ -3138,6 +3246,32 @@ mod tests {
         assert_eq!(
             session_fork_params("s1", "/w", &mcp),
             json!({ "sessionId": "s1", "cwd": "/w", "mcpServers": mcp })
+        );
+        let extra = vec!["/extra-a".to_owned(), "/extra-b".to_owned()];
+        assert_eq!(
+            session_new_params_with_dirs("/w", &mcp, &extra),
+            json!({
+                "cwd": "/w",
+                "mcpServers": mcp,
+                "additionalDirectories": ["/extra-a", "/extra-b"]
+            })
+        );
+        assert_eq!(
+            session_resume_params_with_dirs("s1", "/w", &mcp, &extra),
+            json!({
+                "sessionId": "s1",
+                "cwd": "/w",
+                "mcpServers": mcp,
+                "additionalDirectories": ["/extra-a", "/extra-b"]
+            })
+        );
+        assert_eq!(
+            session_load_params_with_dirs("s1", "/w", &mcp, &[]),
+            session_load_params("s1", "/w", &mcp)
+        );
+        assert_eq!(
+            session_fork_params_with_dirs("s1", "/w", &mcp, &extra)["additionalDirectories"],
+            json!(["/extra-a", "/extra-b"])
         );
         assert_eq!(
             session_set_mode_params("s1", "code"),

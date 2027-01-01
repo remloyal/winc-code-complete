@@ -1658,6 +1658,7 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         std::env::temp_dir().join(format!("winc_complete_acp_mcp_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("extra")).unwrap();
     fs::create_dir_all(root.join(".winc-complete")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(
@@ -1700,7 +1701,9 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
                 "acpCommand": command
             },
             "workspace": { "path": root.to_string_lossy() },
-            "folders": [],
+            "folders": [
+                { "path": root.join("extra").to_string_lossy(), "remote": null }
+            ],
             "window": {},
             "appearance": {}
         }
@@ -1797,6 +1800,11 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let legacy = by_name("legacy");
     assert_eq!(legacy["type"], "sse");
     assert_eq!(legacy["url"], "https://example.com/sse");
+    assert_eq!(
+        params["additionalDirectories"],
+        json!([root.join("extra").to_string_lossy()]),
+        "session/new should include extra workspace folders: {params}"
+    );
     assert!(log.contains("\"used\":12000"), "{log}");
     assert!(log.contains("\"currency\":\"USD\""), "{log}");
 
@@ -1861,6 +1869,11 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         load_params["mcpServers"].as_array().map(Vec::len),
         Some(3),
         "{load_params}"
+    );
+    assert_eq!(
+        load_params["additionalDirectories"],
+        json!([root.join("extra").to_string_lossy()]),
+        "session/load should include extra workspace folders: {load_params}"
     );
 
     let index = menu_index(&loaded, "Close current ACP session").unwrap();
