@@ -94,6 +94,8 @@ impl TerminalOutput {
 }
 
 struct TerminalEntry {
+    /// ACP connection (tab) that created this terminal.
+    owner: u64,
     child: Mutex<Child>,
     output: Mutex<TerminalOutput>,
     exit: Mutex<Option<Option<i32>>>,
@@ -140,7 +142,7 @@ fn terminals() -> &'static Mutex<TerminalMap> {
     TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn terminal_lookup(params: &Value) -> Result<Arc<TerminalEntry>, AcpError> {
+fn terminal_lookup(params: &Value, owner: u64) -> Result<Arc<TerminalEntry>, AcpError> {
     let id = params
         .get("terminalId")
         .and_then(Value::as_str)
@@ -149,6 +151,7 @@ fn terminal_lookup(params: &Value) -> Result<Arc<TerminalEntry>, AcpError> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(id)
+        .filter(|entry| entry.owner == owner)
         .cloned()
         .ok_or_else(|| AcpError::new(INVALID_PARAMS, "Unknown terminal."))
 }
@@ -207,11 +210,12 @@ fn format_tool_content(items: &[Content]) -> Vec<String> {
     parts
 }
 
-fn kill_all_terminals() {
+fn kill_terminals(owner: u64) {
     let entries: Vec<Arc<TerminalEntry>> = terminals()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
+        .filter(|entry| entry.owner == owner)
         .cloned()
         .collect();
     for entry in entries {
@@ -219,13 +223,16 @@ fn kill_all_terminals() {
     }
 }
 
-fn cleanup_all_terminals() {
-    let entries: Vec<Arc<TerminalEntry>> = terminals()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drain()
-        .map(|(_, entry)| entry)
+pub(super) fn cleanup_terminals(owner: u64) {
+    let mut map = terminals().lock().unwrap_or_else(PoisonError::into_inner);
+    let ids: Vec<String> = map
+        .iter()
+        .filter(|(_, entry)| entry.owner == owner)
+        .map(|(id, _)| id.clone())
         .collect();
+    let entries: Vec<Arc<TerminalEntry>> =
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect();
+    drop(map);
     for entry in entries {
         entry.kill();
     }
@@ -280,7 +287,7 @@ fn read_terminal_stream(entry: &TerminalEntry, mut reader: impl Read) {
     }
 }
 
-fn acp_terminal_create(workspace_root: Option<&Path>, params: &Value) -> Result<Value, AcpError> {
+fn acp_terminal_create(owner: u64, workspace_root: Option<&Path>, params: &Value) -> Result<Value, AcpError> {
     let command = params
         .get("command")
         .and_then(Value::as_str)
@@ -361,6 +368,7 @@ fn acp_terminal_create(workspace_root: Option<&Path>, params: &Value) -> Result<
     };
     let id = format!("term-{}", NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed) + 1);
     let entry = Arc::new(TerminalEntry {
+        owner,
         child: Mutex::new(child),
         output: Mutex::new(TerminalOutput::new(limit)),
         exit: Mutex::new(None),
@@ -411,8 +419,8 @@ fn acp_terminal_create(workspace_root: Option<&Path>, params: &Value) -> Result<
     Ok(json!({ "terminalId": id }))
 }
 
-fn acp_terminal_output(params: &Value) -> Result<Value, AcpError> {
-    let entry = terminal_lookup(params)?;
+fn acp_terminal_output(owner: u64, params: &Value) -> Result<Value, AcpError> {
+    let entry = terminal_lookup(params, owner)?;
     let (output, truncated) = entry
         .output
         .lock()
@@ -425,22 +433,24 @@ fn acp_terminal_output(params: &Value) -> Result<Value, AcpError> {
     Ok(reply)
 }
 
-fn acp_terminal_kill(params: &Value) -> Result<Value, AcpError> {
-    let entry = terminal_lookup(params)?;
+fn acp_terminal_kill(owner: u64, params: &Value) -> Result<Value, AcpError> {
+    let entry = terminal_lookup(params, owner)?;
     entry.kill();
     Ok(json!({}))
 }
 
-fn acp_terminal_release(params: &Value) -> Result<Value, AcpError> {
+fn acp_terminal_release(owner: u64, params: &Value) -> Result<Value, AcpError> {
     let id = params
         .get("terminalId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let entry = terminals()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    let mut map = terminals().lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = map.get(id).is_some_and(|entry| entry.owner == owner);
+    let entry = map
         .remove(id)
+        .filter(|_| owned)
         .ok_or_else(|| AcpError::new(INVALID_PARAMS, "Unknown terminal."))?;
+    drop(map);
     entry.kill();
     Ok(json!({}))
 }
@@ -634,12 +644,37 @@ impl Engine {
         self.chat.acp_auth_retry = None;
         self.chat.acp_prewarm_seq = None;
         self.chat.acp_pending_prompt = None;
+        self.close_acp_auth_terminal();
         page::set_chat_search(false, String::new());
-        cleanup_all_terminals();
+        if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
+            cleanup_terminals(owner);
+        }
         page::set_acp_view(None);
         if let Some(rt) = self.chat.acp.take() {
             rt.conn.stop(rt.session_id);
         }
+    }
+
+    /// Closes the Winc terminal opened for a terminal-based ACP sign-in, if still tracked.
+    pub(super) fn close_acp_auth_terminal(&mut self) {
+        let Some(terminal_id) = self.chat.acp_auth_terminal.take() else {
+            return;
+        };
+        log_debug!("closing acp auth terminal {}", terminal_id);
+        let request_id = self.alloc_id();
+        self.pending.insert(
+            request_id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
+                request: PendingRpcRequest::Ignore,
+            },
+        );
+        self.rpc.request(
+            request_id,
+            "winc/closeTerminal",
+            json!({ "id": terminal_id }),
+        );
     }
 
     fn acp_set_notice(&mut self, en: &str, zh: &str) {
@@ -1282,7 +1317,8 @@ impl Engine {
                         "protocolVersion": 1,
                         "clientCapabilities": {
                             "fs": { "readTextFile": true, "writeTextFile": true },
-                            "terminal": true
+                            "terminal": true,
+                            "auth": { "terminal": true }
                         },
                         "clientInfo": {
                             "name": "winc-complete",
@@ -1846,7 +1882,7 @@ impl Engine {
                 }
                 self.acp_clear_turn_state();
                 if let Some(rt) = self.chat.acp.as_mut() {
-                    rt.session_id = Some(resolved);
+                    rt.session_id = Some(resolved.clone());
                     if let Some(modes) = modes {
                         rt.modes = Some(modes);
                     }
@@ -1857,6 +1893,7 @@ impl Engine {
                     rt.thought.clear();
                     rt.reopen_backup = None;
                 }
+                self.acp_sync_listed_title(&resolved);
                 if load {
                     self.acp_set_notice("ACP session loaded.", "已加载 ACP 会话。");
                 } else {
@@ -1955,6 +1992,9 @@ impl Engine {
                     rt.sessions_next = next;
                 }
                 let total = self.chat.acp.as_ref().map_or(0, |rt| rt.sessions.len());
+                if let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone()) {
+                    self.acp_sync_listed_title(&session_id);
+                }
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => format!("Loaded {total} ACP session(s)."),
                     UiLocale::Zh => format!("已加载 {total} 个 ACP 会话。"),
@@ -1965,6 +2005,21 @@ impl Engine {
         self.sync_acp_view();
         if self.chat.open {
             self.render_chat_full();
+        }
+    }
+
+    /// Applies a `session/list` title to the current conversation when the user has not locked
+    /// the title with a manual rename.
+    fn acp_sync_listed_title(&mut self, session_id: &str) {
+        let title = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| rt.sessions.iter().find(|item| item.id == session_id))
+            .and_then(|item| item.title.clone());
+        if let Some(title) = title {
+            let conv_id = self.chat.session.current().id;
+            self.chat.session.set_session_title(conv_id, &title);
         }
     }
 
@@ -2144,8 +2199,59 @@ impl Engine {
                     self.render_chat_full();
                 }
             }
+            Update::SessionInfo { title, updated } => {
+                self.acp_apply_session_info(title, updated);
+            }
             Update::Ignored => {}
         }
+    }
+
+    /// Applies `session_info_update`: updates the session-list entry and, when the user has not
+    /// manually renamed the conversation, the active conversation title (shown on the tab).
+    fn acp_apply_session_info(
+        &mut self,
+        title: Option<String>,
+        updated: Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        let mut title_applied = None;
+        if let Some(rt) = self.chat.acp.as_mut() {
+            let session_id = rt.session_id.clone().unwrap_or_default();
+            if let Some(entry) = rt
+                .sessions
+                .iter_mut()
+                .find(|entry| entry.id == session_id)
+            {
+                if let Some(title) = &title {
+                    if entry.title.as_deref() != Some(title.as_str()) {
+                        entry.title = Some(title.clone());
+                        changed = true;
+                    }
+                }
+                if let Some(updated) = &updated {
+                    if entry.updated.as_deref() != Some(updated.as_str()) {
+                        entry.updated = Some(updated.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(title) = title {
+                title_applied = Some(title);
+            }
+        }
+        if let Some(title) = title_applied {
+            let conv_id = self.chat.session.current().id;
+            if self.chat.session.set_session_title(conv_id, &title) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_acp_view();
+            if self.chat.open {
+                self.render_chat_full();
+            }
+        }
+        changed
     }
 
     fn acp_record_tool(&mut self, report: &crate::acp::ToolReport) {
@@ -2211,7 +2317,12 @@ impl Engine {
     }
 
     fn acp_request(&mut self, id: Value, method: &str, params: &Value) {
-        let Some(conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) else {
+        let Some((conn, owner)) = self
+            .chat
+            .acp
+            .as_ref()
+            .map(|rt| (rt.conn.clone(), rt.conn_id))
+        else {
             return;
         };
         match method {
@@ -2334,17 +2445,17 @@ impl Engine {
                 }
             }
             "terminal/create" => {
-                let result = acp_terminal_create(self.workspace_root.as_deref(), params);
+                let result = acp_terminal_create(owner, self.workspace_root.as_deref(), params);
                 match result {
                     Ok(value) => conn.respond(&id, Ok(value)),
                     Err(err) => conn.respond(&id, Err(err)),
                 }
             }
-            "terminal/output" => match acp_terminal_output(params) {
+            "terminal/output" => match acp_terminal_output(owner, params) {
                 Ok(value) => conn.respond(&id, Ok(value)),
                 Err(err) => conn.respond(&id, Err(err)),
             },
-            "terminal/wait_for_exit" => match terminal_lookup(params) {
+            "terminal/wait_for_exit" => match terminal_lookup(params, owner) {
                 Ok(entry) => {
                     let conn = conn.clone();
                     let id = id.clone();
@@ -2355,11 +2466,11 @@ impl Engine {
                 }
                 Err(err) => conn.respond(&id, Err(err)),
             },
-            "terminal/kill" => match acp_terminal_kill(params) {
+            "terminal/kill" => match acp_terminal_kill(owner, params) {
                 Ok(value) => conn.respond(&id, Ok(value)),
                 Err(err) => conn.respond(&id, Err(err)),
             },
-            "terminal/release" => match acp_terminal_release(params) {
+            "terminal/release" => match acp_terminal_release(owner, params) {
                 Ok(value) => conn.respond(&id, Ok(value)),
                 Err(err) => conn.respond(&id, Err(err)),
             },
@@ -2512,7 +2623,9 @@ impl Engine {
                 Ok(json!({ "outcome": { "outcome": "cancelled" } })),
             );
         }
-        kill_all_terminals();
+        if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
+            kill_terminals(owner);
+        }
         if let Some(rt) = &self.chat.acp {
             if let Some(session_id) = &rt.session_id {
                 rt.conn
@@ -2521,8 +2634,70 @@ impl Engine {
         }
     }
 
+    /// Handles `winc/terminalExited` for the terminal opened by terminal-based ACP sign-in.
+    /// A zero exit code retries the prompt that previously failed with an auth error.
+    pub(super) fn acp_terminal_exited(
+        &mut self,
+        terminal_id: u64,
+        code: Option<i64>,
+        signal: Option<&str>,
+    ) -> bool {
+        if self.chat.acp_auth_terminal != Some(terminal_id) {
+            return false;
+        }
+        self.chat.acp_auth_terminal = None;
+        let succeeded = code == Some(0) && signal.is_none();
+        if succeeded {
+            log_debug!("acp terminal auth completed: terminal={}", terminal_id);
+            let retried = self
+                .chat
+                .acp_auth_retry
+                .take()
+                .is_some_and(|blocks| self.retry_acp_after_auth(blocks));
+            let message = match (self.locale, retried) {
+                (UiLocale::En, true) => {
+                    "ACP sign-in completed — retrying the last prompt…".to_owned()
+                }
+                (UiLocale::Zh, true) => "ACP 登录完成——正在重试上一条消息…".to_owned(),
+                (UiLocale::En, false) => "ACP sign-in completed.".to_owned(),
+                (UiLocale::Zh, false) => "ACP 登录完成。".to_owned(),
+            };
+            self.chat.session.notice = Some(message);
+            if !retried {
+                self.prewarm_acp();
+            }
+        } else {
+            let detail = if let Some(code) = code {
+                format!("exit code {code}")
+            } else if let Some(signal) = signal {
+                format!("signal {signal}")
+            } else {
+                "closed".to_owned()
+            };
+            log_warn!(
+                "acp terminal auth ended without success: terminal={} {}",
+                terminal_id,
+                detail
+            );
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "ACP terminal sign-in ended without success ({detail}). You can sign in again from + → Sign in to ACP agent."
+                ),
+                UiLocale::Zh => format!(
+                    "ACP 终端登录未成功（{detail}）。可以再次点击右上角 + → ACP 登录认证。"
+                ),
+            });
+        }
+        if self.chat.open {
+            self.render_chat_full();
+        }
+        true
+    }
+
     fn acp_closed(&mut self) {
-        cleanup_all_terminals();
+        if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
+            cleanup_terminals(owner);
+        }
         page::set_acp_view(None);
         self.acp_capture_resume_candidate();
         let resumed_next = self.chat.acp_resume_candidate.is_some();

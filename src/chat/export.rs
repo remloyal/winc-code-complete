@@ -514,6 +514,7 @@ mod tests {
             updated_at: 123,
             summary: Some("Earlier user requests:\n- Check lexer".into()),
             pinned: false,
+            title_locked: false,
         }
     }
 

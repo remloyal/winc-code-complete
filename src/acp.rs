@@ -540,7 +540,12 @@ pub struct AuthMethod {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// `agent` for `authenticate`, or `terminal` for an interactive sign-in command.
     pub kind: String,
+    /// Extra arguments appended to the agent invocation for terminal sign-in.
+    pub args: Vec<String>,
+    /// Extra environment variables merged into the agent invocation for terminal sign-in.
+    pub env: Vec<(String, String)>,
 }
 
 /// Reads the sign-in methods of an `initialize` result.
@@ -556,6 +561,28 @@ pub fn auth_methods(value: &Value) -> Vec<AuthMethod> {
                 return None;
             }
             let name = item["name"].as_str().unwrap_or_default();
+            let args = item["args"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|arg| arg.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = item["env"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(key, value)| {
+                            let key = key.trim();
+                            let value = value.as_str()?;
+                            (!key.is_empty() && !key.contains(['=', '\0']))
+                                .then(|| (key.to_owned(), value.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(AuthMethod {
                 id: id.to_owned(),
                 name: if name.trim().is_empty() {
@@ -565,6 +592,8 @@ pub fn auth_methods(value: &Value) -> Vec<AuthMethod> {
                 },
                 description: item["description"].as_str().unwrap_or_default().to_owned(),
                 kind: item["type"].as_str().unwrap_or("agent").to_owned(),
+                args,
+                env,
             })
         })
         .collect()
@@ -874,6 +903,11 @@ pub enum Update {
     ConfigOptions(Vec<ConfigOption>),
     Mode(String),
     Usage(AcpUsage),
+    /// `session_info_update`: authoritative session title and/or last-activity time.
+    SessionInfo {
+        title: Option<String>,
+        updated: Option<String>,
+    },
     Ignored,
 }
 
@@ -1036,6 +1070,20 @@ pub fn update(update: &Value) -> Update {
         Some("available_commands_update") => {
             Update::Commands(available_commands(&update["availableCommands"]))
         }
+        Some("session_info_update") => Update::SessionInfo {
+            title: update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned),
+            updated: update
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|updated| !updated.is_empty())
+                .map(str::to_owned),
+        },
         _ => Update::Ignored,
     }
 }
@@ -1402,6 +1450,41 @@ fn quote_cmd_arg(arg: &str) -> String {
     }
 }
 
+/// Appends arguments to an ACP agent command line with platform shell quoting (used for
+/// terminal-based sign-in where the agent command is reproduced in an interactive terminal).
+pub fn append_command_args(command: &str, args: &[String]) -> String {
+    let mut line = command.trim().to_owned();
+    for arg in args {
+        line.push(' ');
+        #[cfg(windows)]
+        line.push_str(&quote_cmd_arg(arg));
+        #[cfg(not(windows))]
+        {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c))
+            {
+                line.push_str(arg);
+            } else {
+                line.push('\'');
+                line.push_str(&arg.replace('\'', "'\\''"));
+                line.push('\'');
+            }
+        }
+    }
+    line
+}
+
+/// Process launch for a terminal-based ACP sign-in command, sent to `winc/openTerminal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunch {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Human-readable command line for logs and error messages.
+    pub display: String,
+}
+
 /// Events sent from ACP worker/reader threads to the plugin's main event loop.
 #[derive(Debug)]
 pub enum AcpEvent {
@@ -1569,6 +1652,12 @@ pub fn run_mock_agent() {
     let mut authenticated = std::env::var("WINC_ACP_MOCK_AUTH_REQUIRED")
         .map(|value| value != "1" && !value.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let terminal_auth = std::env::var("WINC_ACP_MOCK_TERMINAL_AUTH")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let auth_marker = std::env::var_os("WINC_ACP_MOCK_AUTH_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("winc-complete-acp-mock-auth"));
     let fail_control = std::env::var("WINC_ACP_MOCK_FAIL_CONTROL")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -1611,9 +1700,22 @@ pub fn run_mock_agent() {
                             "promptCapabilities": { "image": true, "embeddedContext": true },
                             "mcpCapabilities": { "http": true, "sse": false }
                         },
-                        "authMethods": [
-                            { "id": "mock-auth", "name": "Mock login", "description": "Mock sign-in" }
-                        ]
+                        "authMethods": if terminal_auth {
+                            json!([
+                                {
+                                    "id": "mock-terminal-login",
+                                    "name": "Mock terminal login",
+                                    "description": "Sign in from a terminal",
+                                    "type": "terminal",
+                                    "args": ["--terminal-login"],
+                                    "env": { "WINC_ACP_MOCK_LOGIN": "1" }
+                                }
+                            ])
+                        } else {
+                            json!([
+                                { "id": "mock-auth", "name": "Mock login", "description": "Mock sign-in" }
+                            ])
+                        }
                     }),
                 );
             }
@@ -1622,7 +1724,7 @@ pub fn run_mock_agent() {
                     cwd = dir.to_owned();
                 }
                 log(&format!("session/new: {params}"));
-                if !authenticated {
+                if !authenticated && !auth_marker.is_file() {
                     log("session/new auth required");
                     error_reply(&mut out, &id, -32000, "Authentication required");
                     continue;
@@ -1804,6 +1906,17 @@ pub fn run_mock_agent() {
                         json!({
                             "sessionUpdate": "config_option_update",
                             "configOptions": config_payload(&model_current, &verbosity_current, fast_current)
+                        }),
+                    );
+                }
+                if prompt.contains("ACP_SESSION_TITLE") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "session_info_update",
+                            "title": "ACP Named Session",
+                            "updatedAt": "2027-01-01T00:00:00Z"
                         }),
                     );
                 }
@@ -2240,14 +2353,48 @@ mod tests {
 
         let methods = auth_methods(&json!([
             { "id": "login", "name": "Login", "description": "Sign in" },
-            { "id": "term", "name": "", "type": "terminal" },
+            {
+                "id": "term",
+                "name": "",
+                "type": "terminal",
+                "args": ["--terminal-login", "two words"],
+                "env": { "MOCK_LOGIN": "1", "BAD=KEY": "x" }
+            },
             { "name": "missing id" }
         ]));
         assert_eq!(methods.len(), 2);
         assert_eq!(methods[0].id, "login");
         assert_eq!(methods[0].kind, "agent");
+        assert!(methods[0].args.is_empty());
+        assert!(methods[0].env.is_empty());
         assert_eq!(methods[1].name, "term");
         assert_eq!(methods[1].kind, "terminal");
+        assert_eq!(
+            methods[1].args,
+            vec!["--terminal-login".to_owned(), "two words".to_owned()]
+        );
+        assert_eq!(
+            methods[1].env,
+            vec![("MOCK_LOGIN".to_owned(), "1".to_owned())]
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "session_info_update",
+                "title": "  Named session  ",
+                "updatedAt": "2027-01-01T00:00:00Z"
+            })),
+            Update::SessionInfo {
+                title: Some("Named session".to_owned()),
+                updated: Some("2027-01-01T00:00:00Z".to_owned()),
+            }
+        );
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "session_info_update", "title": null })),
+            Update::SessionInfo {
+                title: None,
+                updated: None,
+            }
+        );
 
         let modes = session_modes(&json!({
             "currentModeId": "code",

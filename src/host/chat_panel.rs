@@ -604,18 +604,16 @@ impl Engine {
                 self.handle_chat_editor_result(purpose, msg);
             }
             PendingRpcRequest::ChatPickAuthMethod { methods } => {
-                if let Some((method_id, name)) = msg
+                if let Some(method) = msg
                     .pointer("/result/index")
                     .and_then(Value::as_u64)
                     .and_then(|index| methods.get(index as usize))
                 {
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => format!("Signing in with {name}…"),
-                        UiLocale::Zh => format!("正在通过 {name} 登录认证…"),
-                    });
-                    self.acp_authenticate(method_id.clone());
-                    self.render_chat_full();
+                    self.sign_in_acp_method(method.clone());
                 }
+            }
+            PendingRpcRequest::AcpAuthTerminalOpen { method_id, name } => {
+                self.handle_acp_auth_terminal_open(&method_id, &name, msg);
             }
             PendingRpcRequest::EditorCommand { call_id, command } => {
                 if !self.chat.agent_turn_active {
@@ -2074,11 +2072,7 @@ impl Engine {
             self.render_chat_full();
             return;
         };
-        let methods: Vec<(String, String)> = rt
-            .auth_methods
-            .iter()
-            .map(|method| (method.id.clone(), method.name.clone()))
-            .collect();
+        let methods: Vec<crate::acp::AuthMethod> = rt.auth_methods.clone();
         if methods.is_empty() {
             self.chat.session.notice = Some(match self.locale {
                 UiLocale::En => "This ACP agent does not advertise sign-in methods.".to_owned(),
@@ -2088,17 +2082,24 @@ impl Engine {
             return;
         }
         if methods.len() == 1 {
-            self.chat.session.notice = Some(match self.locale {
-                UiLocale::En => format!("Signing in with {}…", methods[0].1),
-                UiLocale::Zh => format!("正在通过 {} 登录认证…", methods[0].1),
-            });
-            self.acp_authenticate(methods[0].0.clone());
-            self.render_chat_full();
+            self.sign_in_acp_method(methods[0].clone());
             return;
         }
         let items: Vec<Value> = methods
             .iter()
-            .map(|(id, name)| json!({ "label": name, "detail": format!("ACP auth: {id}") }))
+            .map(|method| {
+                let detail = if !method.description.trim().is_empty() {
+                    method.description.clone()
+                } else if method.kind.eq_ignore_ascii_case("terminal") {
+                    match self.locale {
+                        UiLocale::En => "Interactive terminal sign-in".to_owned(),
+                        UiLocale::Zh => "在终端中交互登录".to_owned(),
+                    }
+                } else {
+                    format!("ACP auth: {}", method.id)
+                };
+                json!({ "label": method.name, "detail": detail })
+            })
             .collect();
         let id = self.alloc_id();
         self.pending.insert(
@@ -2127,6 +2128,125 @@ impl Engine {
                 "selected": 0
             }),
         );
+    }
+
+    /// Runs one ACP sign-in method: `authenticate` for agent methods, or an interactive Winc
+    /// terminal for terminal methods.
+    fn sign_in_acp_method(&mut self, method: crate::acp::AuthMethod) {
+        if method.kind.eq_ignore_ascii_case("terminal") {
+            self.launch_acp_terminal_auth(&method);
+            return;
+        }
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!("Signing in with {}…", method.name),
+            UiLocale::Zh => format!("正在通过 {} 登录认证…", method.name),
+        });
+        self.acp_authenticate(method.id);
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
+    fn launch_acp_terminal_auth(&mut self, method: &crate::acp::AuthMethod) {
+        let launch = match self
+            .config
+            .acp_terminal_auth_launch(&method.args, &method.env)
+        {
+            Ok(launch) => launch,
+            Err(err) => {
+                log_warn!("acp terminal auth launch failed ({}): {}", method.id, err);
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!(
+                        "Could not prepare the terminal sign-in for {}: {err}",
+                        method.name
+                    ),
+                    UiLocale::Zh => format!("无法准备 {} 的终端登录命令：{err}", method.name),
+                });
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+                return;
+            }
+        };
+        log_debug!(
+            "acp terminal auth launch: method={} command={}",
+            method.id,
+            launch.display
+        );
+        let env: serde_json::Map<String, Value> = launch
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), json!(value)))
+            .collect();
+        let title = match self.locale {
+            UiLocale::En => format!("ACP sign-in: {}", method.name),
+            UiLocale::Zh => format!("ACP 登录：{}", method.name),
+        };
+        let mut params = json!({
+            "argv": launch.argv,
+            "env": env,
+            "title": title,
+            "show": true,
+            "save": "none"
+        });
+        if let Some(root) = &self.workspace_root {
+            params["cwd"] = json!({ "path": root.to_string_lossy().replace('\\', "/") });
+        }
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
+                request: PendingRpcRequest::AcpAuthTerminalOpen {
+                    method_id: method.id.clone(),
+                    name: method.name.clone(),
+                },
+            },
+        );
+        self.rpc.request(id, "winc/openTerminal", params);
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!("Opening a terminal to sign in with {}…", method.name),
+            UiLocale::Zh => format!("正在打开终端通过 {} 登录…", method.name),
+        });
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
+    fn handle_acp_auth_terminal_open(&mut self, method_id: &str, name: &str, msg: &Value) {
+        if let Some(terminal_id) = msg.pointer("/result/id").and_then(Value::as_u64) {
+            log_debug!(
+                "acp terminal auth opened: method={} terminal={}",
+                method_id,
+                terminal_id
+            );
+            self.chat.acp_auth_terminal = Some(terminal_id);
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "Opened terminal #{terminal_id} to sign in with {name}. Complete sign-in there; the waiting prompt will retry automatically."
+                ),
+                UiLocale::Zh => format!(
+                    "已打开终端 #{terminal_id} 通过 {name} 登录。请在终端完成登录，等待中的消息会自动重试。"
+                ),
+            });
+        } else {
+            let detail = msg
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("openTerminal failed");
+            log_warn!("acp terminal auth open failed ({}): {}", method_id, detail);
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    format!("Could not open a terminal to sign in with {name}: {detail}")
+                }
+                UiLocale::Zh => format!("无法打开终端通过 {name} 登录：{detail}"),
+            });
+        }
+        if self.chat.open {
+            self.render_chat_full();
+        }
     }
 
     /// Persists a tool name to the global always-allow override list.

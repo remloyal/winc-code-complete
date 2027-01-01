@@ -784,6 +784,58 @@ impl PluginConfig {
         env
     }
 
+    /// Builds the interactive terminal launch for a terminal-based ACP sign-in method.
+    /// Extra arguments are appended to the configured agent invocation and extra environment
+    /// variables override the base launch environment. `PATH`/`HOME`/`USERPROFILE` are omitted
+    /// because Winc terminals inherit them and reject overrides.
+    pub fn acp_terminal_auth_launch(
+        &self,
+        extra_args: &[String],
+        extra_env: &[(String, String)],
+    ) -> Result<crate::acp::TerminalLaunch, String> {
+        let command = self
+            .acp_command_line()
+            .ok_or_else(|| "ACP agent command is not configured".to_owned())?;
+        let with_args = crate::acp::append_command_args(&command, extra_args);
+        let mut merged = std::collections::BTreeMap::new();
+        for (name, value) in self
+            .acp_environment()
+            .into_iter()
+            .chain(extra_env.iter().cloned())
+        {
+            if ["PATH", "HOME", "USERPROFILE"]
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            if !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0') {
+                merged.insert(name, value);
+            }
+        }
+        let env: Vec<(String, String)> = merged.into_iter().collect();
+        if let Some(line) = self.acp_launch_line(&with_args) {
+            let argv = if cfg!(windows) {
+                vec!["cmd.exe".to_owned(), "/C".to_owned(), line.clone()]
+            } else {
+                vec!["sh".to_owned(), "-c".to_owned(), line.clone()]
+            };
+            return Ok(crate::acp::TerminalLaunch {
+                argv,
+                env,
+                display: line,
+            });
+        }
+        let launch = crate::acp::launch_for_command(&with_args)?;
+        let mut argv = vec![launch.program];
+        argv.extend(launch.args);
+        Ok(crate::acp::TerminalLaunch {
+            argv,
+            env,
+            display: with_args,
+        })
+    }
+
     /// Short label shown in the chat header for the ACP backend.
     pub fn acp_label(&self) -> String {
         if self.acp_agent == "custom" {
@@ -1146,6 +1198,46 @@ mod tests {
         assert!(!line.contains("fnm env --shell cmd"), "{line}");
         assert!(line.ends_with("fnm use 26 && npx -y pi-acp"), "{line}");
         assert!(PluginConfig::default().acp_launch_line("agent").is_none());
+    }
+
+    #[test]
+    fn builds_terminal_auth_launch_with_args_env_and_init() {
+        let cfg = PluginConfig {
+            acp_agent: "custom".to_owned(),
+            acp_command: r#""C:\Program Files\agent.exe" --acp"#.to_owned(),
+            ..Default::default()
+        };
+        let launch = cfg
+            .acp_terminal_auth_launch(
+                &["--login".to_owned(), "two words".to_owned()],
+                &[
+                    ("FOO".to_owned(), "bar".to_owned()),
+                    ("PATH".to_owned(), "/tmp/bin".to_owned()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(launch.argv[0], r"C:\Program Files\agent.exe");
+        assert_eq!(launch.argv[1], "--acp");
+        assert_eq!(launch.argv[2], "--login");
+        assert_eq!(launch.argv[3], "two words");
+        assert_eq!(launch.env, vec![("FOO".to_owned(), "bar".to_owned())]);
+
+        let with_init = PluginConfig {
+            acp_agent: "custom".to_owned(),
+            acp_command: "agent --acp".to_owned(),
+            acp_init_command: "set FOO=1 && {command}".to_owned(),
+            ..Default::default()
+        };
+        let launch = with_init
+            .acp_terminal_auth_launch(&["--login".to_owned()], &[])
+            .unwrap();
+        let line = "set FOO=1 && agent --acp --login";
+        assert_eq!(launch.display, line);
+        if cfg!(windows) {
+            assert_eq!(launch.argv, vec!["cmd.exe", "/C", line]);
+        } else {
+            assert_eq!(launch.argv, vec!["sh", "-c", line]);
+        }
     }
 
     #[test]

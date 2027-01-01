@@ -336,6 +336,8 @@ pub struct TabState {
     pub acp_prewarm_seq: Option<u64>,
     /// Prompt waiting for the in-flight ACP session setup to finish.
     pub acp_pending_prompt: Option<(u64, Vec<Value>)>,
+    /// Winc terminal id opened for a terminal-based ACP sign-in method.
+    pub acp_auth_terminal: Option<u64>,
 }
 
 impl Default for TabState {
@@ -378,6 +380,7 @@ impl Default for TabState {
             acp_auth_retry: None,
             acp_prewarm_seq: None,
             acp_pending_prompt: None,
+            acp_auth_terminal: None,
         }
     }
 }

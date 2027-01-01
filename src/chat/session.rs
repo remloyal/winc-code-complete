@@ -168,6 +168,9 @@ pub struct Conversation {
     /// Pinned conversations sort first in the history list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// True after a manual rename; agent-provided session titles must not override it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +369,7 @@ impl ChatSession {
                 updated_at: now,
                 summary: None,
                 pinned: false,
+                title_locked: false,
             },
         );
         self.next_id += 1;
@@ -505,9 +509,32 @@ impl ChatSession {
             .find(|c| c.id == conversation_id)
         {
             conv.title = short_title(title);
+            conv.title_locked = true;
             conv.updated_at = unix_millis();
             self.save();
         }
+    }
+
+    /// Applies an authoritative session title reported by an ACP agent unless the user has
+    /// manually renamed this conversation.
+    pub fn set_session_title(&mut self, conversation_id: u64, title: &str) -> bool {
+        let title = short_title(title);
+        if title.is_empty() {
+            return false;
+        }
+        let Some(conv) = self
+            .conversations
+            .iter_mut()
+            .find(|conv| conv.id == conversation_id)
+        else {
+            return false;
+        };
+        if conv.title_locked || conv.title == title {
+            return false;
+        }
+        conv.title = title;
+        self.save();
+        true
     }
 
     /// Applies a machine-generated title only when the conversation still has `expected_title`.
@@ -528,7 +555,7 @@ impl ChatSession {
         else {
             return false;
         };
-        if conv.title != expected_title {
+        if conv.title_locked || conv.title != expected_title {
             return false;
         }
         conv.title = title;
@@ -590,6 +617,7 @@ impl ChatSession {
                 updated_at: unix_millis(),
                 summary,
                 pinned: false,
+                title_locked: false,
             },
         );
         self.active = 0;
@@ -1598,6 +1626,19 @@ mod tests {
         );
         assert_eq!(extract_first_code_block("no code"), None);
         assert_eq!(extract_first_code_block("```\n\n```"), None);
+    }
+
+    #[test]
+    fn session_title_update_respects_manual_rename() {
+        let (path, mut session) = temp_session("session_title");
+        let id = session.current().id;
+        assert!(session.set_session_title(id, "Agent named session"));
+        assert_eq!(session.current().title, "Agent named session");
+        session.rename_conversation(id, "My manual title");
+        assert!(!session.set_session_title(id, "Agent renamed again"));
+        assert!(!session.set_generated_title(id, "My manual title", "Generated title"));
+        assert_eq!(session.current().title, "My manual title");
+        let _ = fs::remove_file(path);
     }
 
     #[test]

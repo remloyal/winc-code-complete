@@ -173,7 +173,12 @@ enum PendingRpcRequest {
     },
     /// `winc/showPick` reply for choosing an ACP authentication method.
     ChatPickAuthMethod {
-        methods: Vec<(String, String)>,
+        methods: Vec<crate::acp::AuthMethod>,
+    },
+    /// `winc/openTerminal` reply for a terminal-based ACP sign-in method.
+    AcpAuthTerminalOpen {
+        method_id: String,
+        name: String,
     },
     EditorCommand {
         call_id: String,
@@ -515,6 +520,61 @@ impl Engine {
             .map(|tab| tab.id)
     }
 
+    /// Finds the tab that owns a Winc terminal id (background command, terminal context or
+    /// terminal-based ACP sign-in).
+    fn tab_id_owning_terminal(&self, terminal_id: u64) -> Option<u64> {
+        let owns = |tab: &crate::chat::TabState| {
+            tab.winc_terminal_id == Some(terminal_id)
+                || tab.acp_auth_terminal == Some(terminal_id)
+                || tab
+                    .background_terminals
+                    .iter()
+                    .any(|(id, _)| *id == terminal_id)
+        };
+        if owns(&self.chat.tab) {
+            Some(self.active_tab_id)
+        } else {
+            self.tabs
+                .iter()
+                .find(|tab| owns(&tab.tab))
+                .map(|tab| tab.id)
+        }
+    }
+
+    /// Applies `winc/terminalExited` to the owning tab, including terminal ACP sign-in retry.
+    pub(super) fn handle_winc_terminal_exited(
+        &mut self,
+        terminal_id: u64,
+        code: Option<i64>,
+        signal: Option<&str>,
+    ) {
+        if self.chat.winc_terminal_id == Some(terminal_id) {
+            self.chat.winc_terminal_id = None;
+            self.terminal_poll_at = None;
+        }
+        if self
+            .chat
+            .background_terminals
+            .iter()
+            .any(|(id, _)| *id == terminal_id)
+        {
+            let label = if let Some(code) = code {
+                format!("exit {code}")
+            } else if let Some(signal) = signal {
+                format!("signal {signal}")
+            } else {
+                "exited".to_owned()
+            };
+            self.chat
+                .background_terminal_exits
+                .insert(terminal_id, label);
+        }
+        self.acp_terminal_exited(terminal_id, code, signal);
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
     fn current_tab_is_reusable(&self) -> bool {
         self.chat.session.current().messages.is_empty()
             && !self.chat.session.streaming
@@ -779,6 +839,7 @@ impl Engine {
             task.abort();
         }
         if let Some(acp) = tab.tab.acp.take() {
+            acp_panel::cleanup_terminals(acp.conn_id);
             acp.conn.stop(acp.session_id);
         }
         tab.tab.acp_permission = None;
@@ -790,12 +851,15 @@ impl Engine {
         tab.tab.todo_items.clear();
         tab.ui.streaming = false;
         tab.ui.stream_buf.clear();
-        let ids: Vec<u64> = tab
+        let mut ids: Vec<u64> = tab
             .tab
             .background_terminals
             .drain(..)
             .map(|(id, _)| id)
             .collect();
+        if let Some(id) = tab.tab.acp_auth_terminal.take() {
+            ids.push(id);
+        }
         tab.tab.background_terminal_exits.clear();
         for id in ids {
             let request_id = self.alloc_id();
@@ -817,6 +881,7 @@ impl Engine {
             task.abort();
         }
         if let Some(acp) = self.chat.acp.take() {
+            acp_panel::cleanup_terminals(acp.conn_id);
             acp.conn.stop(acp.session_id);
         }
         self.chat.acp_permission = None;
@@ -830,12 +895,15 @@ impl Engine {
         self.chat.pending_approval = None;
         self.chat.agent_in_flight.clear();
         self.chat.pending_tool_calls.clear();
-        let ids: Vec<u64> = self
+        let mut ids: Vec<u64> = self
             .chat
             .background_terminals
             .drain(..)
             .map(|(id, _)| id)
             .collect();
+        if let Some(id) = self.chat.acp_auth_terminal.take() {
+            ids.push(id);
+        }
         self.chat.background_terminal_exits.clear();
         for id in ids {
             let request_id = self.alloc_id();
@@ -913,11 +981,14 @@ impl Engine {
 
     pub(super) fn reset_all_acp(&mut self) {
         self.chat_reset_acp();
+        let mut owners = Vec::new();
+        let mut auth_terminals = Vec::new();
         for tab in &mut self.tabs {
             if let Some(task) = tab.tab.task.take() {
                 task.abort();
             }
             if let Some(acp) = tab.tab.acp.take() {
+                owners.push(acp.conn_id);
                 acp.conn.stop(acp.session_id);
             }
             tab.tab.acp_permission = None;
@@ -926,6 +997,9 @@ impl Engine {
             tab.tab.acp_auth_retry = None;
             tab.tab.acp_prewarm_seq = None;
             tab.tab.acp_pending_prompt = None;
+            if let Some(id) = tab.tab.acp_auth_terminal.take() {
+                auth_terminals.push(id);
+            }
             tab.tab.todo_items.clear();
             tab.tab.stream_seq = tab.tab.stream_seq.wrapping_add(1);
             tab.tab.agent_turn_active = false;
@@ -934,6 +1008,22 @@ impl Engine {
             tab.tab.pending_tool_calls.clear();
             tab.ui.streaming = false;
             tab.ui.stream_buf.clear();
+        }
+        for owner in owners {
+            acp_panel::cleanup_terminals(owner);
+        }
+        for id in auth_terminals {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
         }
     }
 
@@ -968,15 +1058,37 @@ impl Engine {
     pub(super) fn shutdown_all_tabs(&mut self) {
         self.clear_all_background_terminals();
         self.chat_reset_acp();
+        let mut owners = Vec::new();
+        let mut auth_terminals = Vec::new();
         for tab in &mut self.tabs {
             if let Some(task) = tab.tab.task.take() {
                 task.abort();
             }
             if let Some(acp) = tab.tab.acp.take() {
+                owners.push(acp.conn_id);
                 acp.conn.stop(acp.session_id);
+            }
+            if let Some(id) = tab.tab.acp_auth_terminal.take() {
+                auth_terminals.push(id);
             }
             tab.tab.acp_permission = None;
             tab.tab.acp_pending_prompt = None;
+        }
+        for owner in owners {
+            acp_panel::cleanup_terminals(owner);
+        }
+        for id in auth_terminals {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
         }
         if let Some(task) = self.chat.task.take() {
             task.abort();
@@ -1478,27 +1590,17 @@ impl Engine {
             "winc/statusClicked" => self.on_status_clicked(params),
             "winc/terminalExited" => {
                 if let Some(id) = params.get("id").and_then(Value::as_u64) {
-                    if self.chat.winc_terminal_id == Some(id) {
-                        self.chat.winc_terminal_id = None;
-                        self.terminal_poll_at = None;
-                    }
-                    if self
-                        .chat
-                        .background_terminals
-                        .iter()
-                        .any(|(terminal_id, _)| *terminal_id == id)
-                    {
-                        let label = if let Some(code) = params.get("code").and_then(Value::as_i64) {
-                            format!("exit {code}")
-                        } else if let Some(signal) = params.get("signal").and_then(Value::as_i64) {
-                            format!("signal {signal}")
-                        } else {
-                            "exited".to_owned()
-                        };
-                        self.chat.background_terminal_exits.insert(id, label);
-                        if self.chat.open {
-                            self.render_chat_full();
-                        }
+                    let code = params.get("code").and_then(Value::as_i64);
+                    let signal = params.get("signal").and_then(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| value.as_i64().map(|number| number.to_string()))
+                    });
+                    if let Some(tab_id) = self.tab_id_owning_terminal(id) {
+                        self.with_tab_event(tab_id, true, |engine| {
+                            engine.handle_winc_terminal_exited(id, code, signal.as_deref());
+                        });
                     }
                 }
             }
@@ -2250,6 +2352,7 @@ impl Engine {
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::ChatPickAuthMethod { .. }
+                | PendingRpcRequest::AcpAuthTerminalOpen { .. }
                 | PendingRpcRequest::EditorCommand { .. }
                 | PendingRpcRequest::EditorKeys { .. }
                 | PendingRpcRequest::NextEditGetSecret { .. }
@@ -2379,6 +2482,7 @@ impl Engine {
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::ChatPickAuthMethod { .. }
+            | PendingRpcRequest::AcpAuthTerminalOpen { .. }
             | PendingRpcRequest::EditorCommand { .. }
             | PendingRpcRequest::EditorKeys { .. }
             | PendingRpcRequest::NextEditGetSecret { .. }

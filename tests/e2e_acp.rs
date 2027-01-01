@@ -122,6 +122,7 @@ impl HostClient {
                         let result = match method {
                             "winc/getSecret" => json!({ "value": null }),
                             "winc/lspServers" => json!({ "servers": [] }),
+                            "winc/openTerminal" => json!({ "id": 55 }),
                             "winc/writeFile" => Value::Null,
                             "winc/keepChanges" | "winc/rejectChanges" => Value::Null,
                             _ => Value::Null,
@@ -2619,6 +2620,332 @@ async fn e2e_acp_multiple_tabs_keep_sessions_and_route_background_events() {
     assert!(
         closed.to_string().contains("ACP_SLOW background job"),
         "tab 1 should remain active after closing tab 2: {closed}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_terminal_auth_launches_winc_terminal_and_retries() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_terminal_auth_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let marker = root.join("mock-auth.marker");
+    let marker_text = marker.to_string_lossy().into_owned();
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[
+            ("WINC_ACP_MOCK_AUTH_REQUIRED", "1"),
+            ("WINC_ACP_MOCK_TERMINAL_AUTH", "1"),
+            ("WINC_ACP_MOCK_AUTH_FILE", marker_text.as_str()),
+        ],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && msg.to_string().contains("ACP · ")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello" }
+    }))
+    .await;
+
+    let failed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("requires sign-in")
+                && msg.to_string().contains("Sign in to ACP agent")
+        })
+        .await;
+    let index = menu_index(&failed, "Sign in to ACP agent…").expect("sign-in menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": index }
+    }))
+    .await;
+    let opened = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("Opened terminal #55 to sign in with Mock terminal login")
+        })
+        .await;
+    assert!(
+        opened.to_string().contains("waiting prompt will retry automatically"),
+        "terminal sign-in notice should mention automatic retry: {opened}"
+    );
+
+    let open_req = host
+        .requests
+        .iter()
+        .find(|request| {
+            request.get("method").and_then(Value::as_str) == Some("winc/openTerminal")
+        })
+        .expect("winc/openTerminal request");
+    assert_eq!(
+        open_req["params"]["title"],
+        json!("ACP sign-in: Mock terminal login")
+    );
+    assert_eq!(open_req["params"]["show"], json!(true));
+    assert_eq!(open_req["params"]["save"], json!("none"));
+    let argv = open_req["params"]["argv"]
+        .as_array()
+        .expect("openTerminal argv");
+    assert_eq!(argv[0].as_str(), Some(env!("CARGO_BIN_EXE_winc-complete")));
+    assert_eq!(argv[1].as_str(), Some("--acp-mock"));
+    assert_eq!(argv[2].as_str(), Some("--terminal-login"));
+    let env = open_req["params"]["env"].as_object().expect("terminal env");
+    assert_eq!(
+        env.get("WINC_ACP_MOCK_LOGIN").and_then(Value::as_str),
+        Some("1")
+    );
+    assert!(!env.contains_key("PATH"), "reserved env must be omitted: {env:?}");
+    let log = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !log.contains("authenticate:"),
+        "terminal sign-in must not call authenticate: {log}"
+    );
+
+    // The terminal login process succeeds; the waiting prompt retries and completes.
+    fs::write(&marker, "ok").unwrap();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/terminalExited",
+        "params": { "id": 55, "code": 0, "signal": null }
+    }))
+    .await;
+    let retrying = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("ACP sign-in completed — retrying the last prompt")
+        })
+        .await;
+    assert!(retrying.to_string().contains("ACP sign-in completed"));
+    let replied = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Hello from ACP.")
+                && msg.to_string().contains("Done.")
+        })
+        .await;
+    assert!(
+        !replied.to_string().contains("ACP agent error"),
+        "retried prompt should clear the auth error: {replied}"
+    );
+
+    let log = wait_log(&mock_log, &["session/new auth required", "prompt: hello"]).await;
+    assert!(
+        !log.contains("authenticate:"),
+        "terminal sign-in must not call authenticate: {log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("prompt: "))
+            .count(),
+        1,
+        "the original prompt should be retried exactly once: {log}"
+    );
+    assert!(
+        log.lines()
+            .filter(|line| line.starts_with("session/new:"))
+            .count()
+            >= 2,
+        "session/new should fail before terminal sign-in and succeed after it: {log}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_session_info_update_renames_tab() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_acp_title_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SESSION_TITLE" }
+    }))
+    .await;
+    let renamed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ACP Named Session")
+                && msg.to_string().contains("Hello from ACP.")
+                && msg.to_string().contains("Done.")
+        })
+        .await;
+    assert!(
+        find_node(&renamed["params"]["nodes"], "session_tab:1")
+            .is_some_and(|node| node.to_string().contains("ACP Named Session")),
+        "tab title should reflect session_info_update: {renamed}"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

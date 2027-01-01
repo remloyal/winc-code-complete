@@ -22,6 +22,19 @@ use rpc::{read_message, write_message, RpcSender};
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|arg| arg == "--acp-mock") {
+        if std::env::args().any(|arg| arg == "--terminal-login") {
+            let marker = std::env::var_os("WINC_ACP_MOCK_AUTH_FILE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir().join("winc-complete-acp-mock-auth")
+                });
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&marker, "ok");
+            println!("Mock ACP terminal sign-in complete.");
+            return;
+        }
         acp::run_mock_agent();
         return;
     }
