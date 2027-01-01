@@ -1,0 +1,480 @@
+//! Built-in read-only MCP server exposing the open workspace to external ACP agents.
+//! Started as `<plugin> --mcp-workspace <root> [--allow-dir <dir>]...` over stdio JSON-RPC.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::privacy::SensitiveMatcher;
+
+pub const SERVER_NAME: &str = "winc";
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_RESULT: usize = 64 * 1024;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DIR_ENTRIES: usize = 500;
+const MAX_SEARCH_MATCHES: usize = 100;
+const MAX_SEARCH_FILES: usize = 5000;
+
+const INSTRUCTIONS: &str = "\
+This server connects you to the open Winc workspace. All tools are read-only. \
+Paths are absolute or relative to the session working directory, and must stay inside the \
+open workspace folders. Sensitive and ignored files are not returned.";
+
+fn cut(text: &str) -> String {
+    if text.len() <= MAX_RESULT {
+        return text.to_owned();
+    }
+    let mut end = MAX_RESULT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let shown = &text[..end];
+    format!("{shown}\n[Cut after {} lines]", shown.lines().count())
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let mut iter = args.into_iter();
+    let mut root = None;
+    let mut extra = Vec::new();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--mcp-workspace" => root = iter.next().map(PathBuf::from),
+            "--allow-dir" => {
+                if let Some(dir) = iter.next() {
+                    extra.push(PathBuf::from(dir));
+                }
+            }
+            _ => {}
+        }
+    }
+    root.map(|root| (root, extra))
+}
+
+pub fn run_from_args(args: impl IntoIterator<Item = String>) {
+    let Some((root, extra)) = parse_args(args) else {
+        eprintln!("usage: winc-complete --mcp-workspace <root> [--allow-dir <dir>]...");
+        std::process::exit(2);
+    };
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = serve(stdin.lock(), &mut out, &root, &extra);
+}
+
+fn roots(root: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in std::iter::once(root.to_path_buf()).chain(extra.iter().cloned()) {
+        let canonical = path.canonicalize().unwrap_or(path);
+        if canonical.is_dir() && !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+fn resolve_in_roots(roots: &[PathBuf], raw: &str) -> Result<PathBuf, String> {
+    let Some(primary) = roots.first() else {
+        return Err("no workspace folder is open".to_owned());
+    };
+    let requested = Path::new(raw);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        primary.join(requested)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|err| format!("{raw}: {err}"))?;
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(format!("{raw} is outside the open workspace folders"));
+    }
+    Ok(canonical)
+}
+
+fn is_blocked_path(path: &Path, matcher: &SensitiveMatcher) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    matcher.is_sensitive(Some(path), name)
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "{} is too large ({} KB, max {} KB)",
+            path.display(),
+            meta.len() / 1024,
+            MAX_FILE_BYTES / 1024
+        ));
+    }
+    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return Err(format!("{} is not a text file", path.display()));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn display_path(roots: &[PathBuf], path: &Path) -> String {
+    let primary = &roots[0];
+    path.strip_prefix(primary)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn read_file(
+    roots: &[PathBuf],
+    matcher: &SensitiveMatcher,
+    arguments: &Value,
+) -> Result<String, String> {
+    let raw = arguments["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "The path is missing.".to_owned())?;
+    let path = resolve_in_roots(roots, raw)?;
+    if is_blocked_path(&path, matcher) {
+        return Err(format!("{raw} is blocked by the privacy policy"));
+    }
+    let text = read_text(&path)?;
+    let start = arguments["line"]
+        .as_u64()
+        .map(|line| line.max(1) as usize)
+        .unwrap_or(1);
+    let limit = arguments["limit"]
+        .as_u64()
+        .map(|limit| limit as usize)
+        .unwrap_or(usize::MAX);
+    let lines: Vec<&str> = text.lines().skip(start - 1).take(limit).collect();
+    let body = lines.join("\n");
+    if start > 1 || limit != usize::MAX {
+        Ok(cut(&format!(
+            "{}:{start}:\n{body}",
+            display_path(roots, &path)
+        )))
+    } else {
+        Ok(cut(&body))
+    }
+}
+
+fn list_directory(
+    roots: &[PathBuf],
+    matcher: &SensitiveMatcher,
+    arguments: &Value,
+) -> Result<String, String> {
+    let raw = arguments["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(".");
+    let dir = resolve_in_roots(roots, raw)?;
+    if !dir.is_dir() {
+        return Err(format!("{raw} is not a directory"));
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|err| format!("{raw}: {err}"))?.flatten() {
+        let path = entry.path();
+        if is_blocked_path(&path, matcher) {
+            continue;
+        }
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            name.push('/');
+        }
+        entries.push(name);
+    }
+    entries.sort();
+    let total = entries.len();
+    entries.truncate(MAX_DIR_ENTRIES);
+    let mut text = entries.join("\n");
+    if total > MAX_DIR_ENTRIES {
+        text.push_str(&format!(
+            "\n[{} more entries]",
+            total - MAX_DIR_ENTRIES
+        ));
+    }
+    Ok(cut(&text))
+}
+
+fn search_files(
+    roots: &[PathBuf],
+    matcher: &SensitiveMatcher,
+    arguments: &Value,
+) -> Result<String, String> {
+    let query = arguments["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .ok_or_else(|| "The query is missing.".to_owned())?;
+    let query_lower = query.to_ascii_lowercase();
+    let raw = arguments["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(".");
+    let start = resolve_in_roots(roots, raw)?;
+    let mut stack = vec![start];
+    let mut files_seen = 0usize;
+    let mut matches = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if files_seen >= MAX_SEARCH_FILES || matches.len() >= MAX_SEARCH_MATCHES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children.into_iter().rev() {
+            if files_seen >= MAX_SEARCH_FILES || matches.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
+            if is_blocked_path(&path, matcher) {
+                continue;
+            }
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            files_seen += 1;
+            let relative = display_path(roots, &path);
+            if relative.to_ascii_lowercase().contains(&query_lower) {
+                matches.push(relative.clone());
+            }
+            let Ok(text) = read_text(&path) else {
+                continue;
+            };
+            for (line_no, line) in text.lines().enumerate() {
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
+                if line.to_ascii_lowercase().contains(&query_lower) {
+                    matches.push(format!("{relative}:{}: {}", line_no + 1, line.trim()));
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Ok(format!("No matches for \"{query}\"."));
+    }
+    Ok(cut(&matches.join("\n")))
+}
+
+fn list_folders(roots: &[PathBuf]) -> Result<String, String> {
+    let Some(primary) = roots.first() else {
+        return Err("no workspace folder is open".to_owned());
+    };
+    let mut lines = vec![format!(
+        "{} (session working directory)",
+        primary.to_string_lossy()
+    )];
+    lines.extend(
+        roots
+            .iter()
+            .skip(1)
+            .map(|root| root.to_string_lossy().into_owned()),
+    );
+    Ok(lines.join("\n"))
+}
+
+fn tools() -> Value {
+    let tool = |name: &str, description: &str, properties: Value, required: Value| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        })
+    };
+    json!([
+        tool(
+            "read_file",
+            "Read a text file inside the open workspace folders. Sensitive and ignored files are blocked.",
+            json!({
+                "path": { "type": "string", "description": "Absolute, or relative to the session working directory" },
+                "line": { "type": "integer", "minimum": 1, "description": "The first line" },
+                "limit": { "type": "integer", "minimum": 1, "description": "The most lines" }
+            }),
+            json!(["path"]),
+        ),
+        tool(
+            "list_directory",
+            "List entries of a directory inside the open workspace folders.",
+            json!({
+                "path": { "type": "string", "description": "Directory path; defaults to the working directory" }
+            }),
+            json!([]),
+        ),
+        tool(
+            "search_files",
+            "Search file names and text contents for a case-insensitive substring inside the open workspace folders.",
+            json!({
+                "query": { "type": "string", "description": "Text or file name fragment to find" },
+                "path": { "type": "string", "description": "Directory to search; defaults to the working directory" }
+            }),
+            json!(["query"]),
+        ),
+        tool(
+            "list_workspace_folders",
+            "List the open workspace folders as absolute paths, with the session working directory marked.",
+            json!({}),
+            json!([]),
+        ),
+    ])
+}
+
+fn answer(
+    roots: &[PathBuf],
+    matcher: &SensitiveMatcher,
+    message: &Value,
+) -> Value {
+    let params = &message["params"];
+    let error = |code: i64, text: &str| json!({ "error": { "code": code, "message": text } });
+    let result = match message["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION),
+            "capabilities": { "tools": {} },
+            "instructions": INSTRUCTIONS,
+            "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") }
+        }),
+        Some("ping") => json!({}),
+        Some("tools/list") => json!({ "tools": tools() }),
+        Some("tools/call") => {
+            let arguments = &params["arguments"];
+            let done = match params["name"].as_str() {
+                Some("read_file") => read_file(roots, matcher, arguments),
+                Some("list_directory") => list_directory(roots, matcher, arguments),
+                Some("search_files") => search_files(roots, matcher, arguments),
+                Some("list_workspace_folders") => list_folders(roots),
+                _ => return error(-32602, "Unknown tool"),
+            };
+            let failed = done.is_err();
+            let text = done.unwrap_or_else(|text| text);
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": failed
+            })
+        }
+        _ => return error(-32601, "Method not found"),
+    };
+    json!({ "result": result })
+}
+
+pub fn serve<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    root: &Path,
+    extra: &[PathBuf],
+) -> std::io::Result<()> {
+    let roots = roots(root, extra);
+    let mut matcher = SensitiveMatcher::new();
+    matcher.set_workspace_root(roots.first().cloned());
+    matcher.refresh();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let mut reply = answer(&roots, &matcher, &message);
+        reply["jsonrpc"] = json!("2.0");
+        reply["id"] = id;
+        writer.write_all(format!("{reply}\n").as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn call_tool(name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    }
+
+    #[test]
+    fn serves_read_only_workspace_tools_with_bounds_and_privacy() {
+        let dir = std::env::temp_dir().join(format!("winc_ws_mcp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {\n    println!(\"needle\");\n}\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(dir.join("README.md"), "hello needle world\n").unwrap();
+
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            call_tool("read_file", json!({"path": "src/main.rs", "line": 2, "limit": 1})),
+            call_tool("read_file", json!({"path": "../outside.txt"})),
+            call_tool("read_file", json!({"path": ".env"})),
+            call_tool("list_directory", json!({})),
+            call_tool("search_files", json!({"query": "needle"})),
+            call_tool("list_workspace_folders", json!({})),
+        ];
+        let input: String = requests.iter().map(|request| format!("{request}\n")).collect();
+        let mut output = Vec::new();
+        serve(Cursor::new(input), &mut output, &dir, &[]).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 8, "{replies:?}");
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "winc");
+        let tool_names: Vec<&str> = replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec!["read_file", "list_directory", "search_files", "list_workspace_folders"]
+        );
+        assert_eq!(
+            replies[2]["result"]["content"][0]["text"],
+            "src/main.rs:2:\n    println!(\"needle\");"
+        );
+        assert_eq!(replies[3]["result"]["isError"], true, "{:?}", replies[3]);
+        assert_eq!(replies[4]["result"]["isError"], true, "{:?}", replies[4]);
+        let dir_list = replies[5]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(dir_list.contains("src/"), "{dir_list}");
+        assert!(!dir_list.contains(".env"), "{dir_list}");
+        let search = replies[6]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(search.contains("src/main.rs:2:"), "{search}");
+        assert!(search.contains("README.md:1:"), "{search}");
+        assert!(!search.contains(".env"), "{search}");
+        let folders = replies[7]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(folders.contains("session working directory"), "{folders}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -662,6 +662,14 @@ impl Default for TabState {
     }
 }
 
+/// State of a user-triggered MCP server check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpCheckState {
+    Running,
+    Ok(Vec<String>),
+    Failed(String),
+}
+
 pub struct ChatRuntime {
     pub session: ChatSession,
     pub open: bool,
@@ -687,6 +695,16 @@ pub struct ChatRuntime {
     /// MCP prompt templates advertised by connected servers (server name, prompt).
     pub mcp_prompts: Vec<(String, crate::mcp::McpPrompt)>,
     pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+    /// All configured MCP servers from the workspace config (including failed/disabled ones).
+    pub mcp_configs: Vec<crate::mcp::McpServerConfig>,
+    /// Servers that failed to connect in the last refresh (`name`, error).
+    pub mcp_failed: Vec<(String, String)>,
+    /// Names of MCP servers switched off in the MCP settings section.
+    pub mcp_disabled: Vec<String>,
+    /// Server whose detail row is expanded in the MCP settings section.
+    pub mcp_open_server: Option<String>,
+    /// Per-server results of the Check button.
+    pub mcp_checks: HashMap<String, McpCheckState>,
     pub mcp_generation: u64,
     /// True when the last `refresh_mcp` was requested by the user (show completion notice).
     pub mcp_refresh_notice: bool,
@@ -718,6 +736,11 @@ impl Default for ChatRuntime {
             mcp_tools: Vec::new(),
             mcp_prompts: Vec::new(),
             mcp_connections: Vec::new(),
+            mcp_configs: Vec::new(),
+            mcp_failed: Vec::new(),
+            mcp_disabled: Vec::new(),
+            mcp_open_server: None,
+            mcp_checks: HashMap::new(),
             mcp_generation: 0,
             mcp_refresh_notice: false,
             next_acp_conn_id: 0,

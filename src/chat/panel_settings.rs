@@ -502,6 +502,8 @@ pub struct SavedPanelSettings {
     pub provider_profiles: Option<Vec<ProviderProfile>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_disabled: Option<Vec<String>>,
 }
 
 impl SavedPanelSettings {
@@ -533,6 +535,7 @@ impl SavedPanelSettings {
             && self.always_allow_tools.is_none()
             && self.provider_profiles.is_none()
             && self.active_profile.is_none()
+            && self.mcp_disabled.is_none()
     }
 
     pub fn load() -> Option<Self> {
@@ -917,6 +920,7 @@ impl SettingsDraft {
                 .then_some(always_allow_tools),
             provider_profiles: profiles_differ.then(|| self.profiles.clone()),
             active_profile: active,
+            mcp_disabled: None,
         }
     }
 }

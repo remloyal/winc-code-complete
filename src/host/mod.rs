@@ -534,6 +534,9 @@ impl Engine {
             pictures: crate::chat::pictures::PictureManager::default(),
             exit: false,
         };
+        if let Some(saved) = &engine.panel_settings {
+            engine.chat.mcp_disabled = saved.mcp_disabled.clone().unwrap_or_default();
+        }
         engine.restore_tabs_state();
         engine
     }
@@ -1705,10 +1708,13 @@ impl Engine {
             }
             WorkerEvent::McpReady {
                 generation,
+                configs,
                 connections,
                 tools,
                 prompts,
-            } => self.chat_mcp_ready(generation, connections, tools, prompts),
+                failed,
+            } => self.chat_mcp_ready(generation, configs, connections, tools, prompts, failed),
+            WorkerEvent::McpCheck { name, result } => self.chat_mcp_check_event(name, result),
             WorkerEvent::McpCall {
                 tab_id,
                 call_id,

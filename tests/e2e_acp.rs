@@ -1973,8 +1973,8 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let params: Value =
         serde_json::from_str(session_new.trim_start_matches("session/new: ")).unwrap();
     let servers = params["mcpServers"].as_array().expect("mcpServers array");
-    // The mock advertises HTTP MCP support but not SSE, so the SSE server is filtered out.
-    assert_eq!(servers.len(), 2, "{params}");
+    // The built-in read-only `winc` server plus local/remote workspace servers; SSE is filtered.
+    assert_eq!(servers.len(), 3, "{params}");
     assert!(
         servers.iter().all(|server| server["name"] != "legacy"),
         "SSE MCP server must be filtered when the agent does not advertise sse support: {params}"
@@ -1985,6 +1985,21 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
             .find(|server| server["name"] == name)
             .unwrap_or_else(|| panic!("missing mcp server {name}: {params}"))
     };
+    let builtin = by_name("winc");
+    assert!(builtin["command"].as_str().is_some(), "{builtin}");
+    let builtin_args = builtin["args"].as_array().expect("builtin args");
+    assert!(
+        builtin_args
+            .iter()
+            .any(|arg| arg.as_str() == Some("--mcp-workspace")),
+        "{builtin}"
+    );
+    assert!(
+        builtin_args
+            .iter()
+            .any(|arg| arg.as_str() == Some(root.to_string_lossy().as_ref())),
+        "{builtin}"
+    );
     let local = by_name("local");
     assert_eq!(local["command"], "npx");
     assert_eq!(local["args"], json!(["-y", "mcp-fs"]));
@@ -2060,7 +2075,7 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         serde_json::from_str(load_line.trim_start_matches("session/load: ")).unwrap();
     assert_eq!(
         load_params["mcpServers"].as_array().map(Vec::len),
-        Some(2),
+        Some(3),
         "session/load should filter MCP servers by agent capabilities: {load_params}"
     );
     assert_eq!(
@@ -5100,5 +5115,70 @@ async fn e2e_acp_images_paste_drop_menu_and_agent_images() {
         .expect("plugin exit timed out")
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_builtin_winc_workspace_mcp_server_process() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_builtin_mcp_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {\n    println!(\"ok\");\n}\n").unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_winc-complete"))
+        .arg("--mcp-workspace")
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn builtin mcp server");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"src/main.rs"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{"path":".env"}}}),
+    ];
+    for request in requests {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    stdin.flush().await.unwrap();
+
+    let mut replies = Vec::new();
+    let read = timeout(Duration::from_secs(10), async {
+        for _ in 0..4 {
+            let mut line = String::new();
+            stdout.read_line(&mut line).await.unwrap();
+            replies.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    })
+    .await;
+    assert!(read.is_ok(), "builtin mcp server replies timed out: {replies:?}");
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "winc");
+    let tools = replies[1]["result"]["tools"].to_string();
+    assert!(tools.contains("read_file"), "{tools}");
+    assert!(tools.contains("list_workspace_folders"), "{tools}");
+    assert_eq!(
+        replies[2]["result"]["content"][0]["text"],
+        "fn main() {\n    println!(\"ok\");\n}"
+    );
+    assert_eq!(replies[3]["result"]["isError"], true, "{:?}", replies[3]);
+
+    drop(stdin);
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("builtin mcp server exit timed out")
+        .unwrap();
+    assert!(status.success(), "builtin mcp server exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }

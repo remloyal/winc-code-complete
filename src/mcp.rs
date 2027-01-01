@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -2273,6 +2273,87 @@ pub fn workspace_mcp_servers_for_capabilities(
         .collect()
 }
 
+/// Builds the stdio config for the plugin's built-in read-only workspace MCP server.
+pub fn builtin_winc_server_config(
+    workspace_root: &Path,
+    extra_dirs: &[PathBuf],
+) -> Option<McpServerConfig> {
+    let exe = std::env::current_exe().ok()?;
+    let mut args = vec![
+        "--mcp-workspace".to_owned(),
+        workspace_root.to_string_lossy().into_owned(),
+    ];
+    for dir in extra_dirs {
+        if dir.is_dir() {
+            args.push("--allow-dir".to_owned());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+    }
+    Some(McpServerConfig {
+        name: crate::workspace_mcp::SERVER_NAME.to_owned(),
+        command: exe.to_string_lossy().into_owned(),
+        args,
+        env: Vec::new(),
+        url: None,
+        headers: Vec::new(),
+        transport: McpTransport::Stdio,
+        oauth: None,
+    })
+}
+
+/// ACP `mcpServers` entry for the built-in read-only workspace server.
+pub fn builtin_winc_server_entry(workspace_root: &Path, extra_dirs: &[PathBuf]) -> Option<Value> {
+    let config = builtin_winc_server_config(workspace_root, extra_dirs)?;
+    Some(json!({
+        "name": config.name,
+        "command": config.command,
+        "args": config.args,
+    }))
+}
+
+/// Connects configured servers, skipping disabled ones and collecting per-server errors.
+pub fn connect_servers_report(
+    configs: &[McpServerConfig],
+    cwd: &Path,
+    disabled: &[String],
+) -> (McpConnections, Vec<McpTool>, Vec<(String, String)>) {
+    let cwd = cwd.to_string_lossy().to_string();
+    let mut connections = Vec::new();
+    let mut tools = Vec::new();
+    let mut failures = Vec::new();
+    for config in configs {
+        if disabled.iter().any(|name| name == &config.name) {
+            continue;
+        }
+        match connect_one(config, &cwd) {
+            Ok((connection, server_tools)) => {
+                for raw in server_tools {
+                    tools.push(build_mcp_tool(&config.name, raw));
+                }
+                connections.push((config.name.clone(), connection));
+            }
+            Err(error) => {
+                crate::log_warn!(
+                    "mcp server `{}` failed: {} ({})",
+                    config.name,
+                    error,
+                    config.endpoint_label()
+                );
+                failures.push((config.name.clone(), error));
+            }
+        }
+    }
+    (connections, tools, failures)
+}
+
+/// Connects one server fresh to check whether it works and return its tool names.
+pub fn check_server(config: &McpServerConfig, cwd: &Path) -> Result<Vec<String>, String> {
+    let (connection, tools) = reconnect(config, cwd)?;
+    let names: Vec<String> = tools.into_iter().map(|tool| tool.original_name).collect();
+    connection.stop();
+    Ok(names)
+}
+
 fn string_map(pairs: &[(String, String)]) -> serde_json::Map<String, Value> {
     pairs
         .iter()
@@ -2515,26 +2596,9 @@ pub fn format_tool_result(value: &Value) -> Result<String, String> {
 
 /// Connects to each configured server, runs initialize + tools/list, and returns live
 /// connections plus the flattened MCP tool list. Failed servers are skipped with a warning.
+#[cfg(test)]
 pub fn connect_servers(configs: &[McpServerConfig], cwd: &Path) -> (McpConnections, Vec<McpTool>) {
-    let cwd = cwd.to_string_lossy().to_string();
-    let mut connections = Vec::new();
-    let mut tools = Vec::new();
-    for config in configs {
-        match connect_one(config, &cwd) {
-            Ok((connection, server_tools)) => {
-                for raw in server_tools {
-                    tools.push(build_mcp_tool(&config.name, raw));
-                }
-                connections.push((config.name.clone(), connection));
-            }
-            Err(error) => crate::log_warn!(
-                "mcp server `{}` failed: {} ({})",
-                config.name,
-                error,
-                config.endpoint_label()
-            ),
-        }
-    }
+    let (connections, tools, _) = connect_servers_report(configs, cwd, &[]);
     (connections, tools)
 }
 

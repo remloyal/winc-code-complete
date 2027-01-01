@@ -74,9 +74,15 @@ pub enum WorkerEvent {
     },
     McpReady {
         generation: u64,
+        configs: Vec<crate::mcp::McpServerConfig>,
         connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
         tools: Vec<crate::mcp::McpTool>,
         prompts: Vec<(String, crate::mcp::McpPrompt)>,
+        failed: Vec<(String, String)>,
+    },
+    McpCheck {
+        name: String,
+        result: Result<Vec<String>, String>,
     },
     McpCall {
         tab_id: u64,

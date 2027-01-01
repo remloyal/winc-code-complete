@@ -771,12 +771,14 @@ impl Engine {
         }
     }
 
-    /// Builds the ACP `mcpServers` entries from the workspace MCP config.
+    /// Builds the ACP `mcpServers` entries from the workspace MCP config plus the built-in
+    /// read-only workspace server, honoring the MCP enabled switches.
     fn acp_workspace_mcp_servers(&self) -> Vec<Value> {
-        self.workspace_root
-            .as_deref()
-            .map(crate::mcp::workspace_mcp_servers)
-            .unwrap_or_default()
+        self.acp_workspace_mcp_servers_for(&crate::acp::Capabilities {
+            mcp_http: true,
+            mcp_sse: true,
+            ..Default::default()
+        })
     }
 
     /// Workspace MCP servers filtered by the transports the agent advertises.
@@ -784,16 +786,38 @@ impl Engine {
         &self,
         capabilities: &crate::acp::Capabilities,
     ) -> Vec<Value> {
-        self.workspace_root
-            .as_deref()
-            .map(|root| {
-                crate::mcp::workspace_mcp_servers_for_capabilities(
-                    root,
-                    capabilities.mcp_http,
-                    capabilities.mcp_sse,
-                )
-            })
-            .unwrap_or_default()
+        let Some(root) = self.workspace_root.as_deref() else {
+            return Vec::new();
+        };
+        let disabled = &self.chat.mcp_disabled;
+        let mut servers: Vec<Value> = crate::mcp::workspace_mcp_servers_for_capabilities(
+            root,
+            capabilities.mcp_http,
+            capabilities.mcp_sse,
+        )
+        .into_iter()
+        .filter(|server| {
+            let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+            !disabled.iter().any(|off| off == name)
+        })
+        .collect();
+        let builtin_name = crate::workspace_mcp::SERVER_NAME;
+        if !disabled.iter().any(|off| off == builtin_name)
+            && !servers
+                .iter()
+                .any(|server| server.get("name").and_then(Value::as_str) == Some(builtin_name))
+        {
+            let extra: Vec<std::path::PathBuf> = self
+                .workspace_folders
+                .iter()
+                .filter(|folder| folder.is_dir())
+                .cloned()
+                .collect();
+            if let Some(entry) = crate::mcp::builtin_winc_server_entry(root, &extra) {
+                servers.insert(0, entry);
+            }
+        }
+        servers
     }
 
     /// Extra local workspace folders converted for ACP `additionalDirectories`.

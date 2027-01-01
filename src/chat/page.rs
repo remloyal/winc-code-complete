@@ -120,12 +120,39 @@ pub struct AcpMenuView {
     pub sessions_next: Option<String>,
 }
 
-/// One connected MCP server shown in the Agent & context settings tab.
+/// One MCP server shown in the Agent & context settings tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServerView {
     pub name: String,
     pub tools: usize,
     pub prompts: usize,
+    pub transport: String,
+    pub endpoint: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    /// `connected` / `failed` / `disabled` / `checking` / `ok` / `check_failed` / `not_connected`.
+    pub status: String,
+    pub detail: String,
+    pub open: bool,
+}
+
+fn mcp_status_label(status: &str, locale: UiLocale) -> &'static str {
+    match (status, locale) {
+        ("connected", UiLocale::En) => "Connected",
+        ("connected", UiLocale::Zh) => "已连接",
+        ("failed", UiLocale::En) => "Failed",
+        ("failed", UiLocale::Zh) => "连接失败",
+        ("disabled", UiLocale::En) => "Disabled",
+        ("disabled", UiLocale::Zh) => "已禁用",
+        ("checking", UiLocale::En) => "Checking…",
+        ("checking", UiLocale::Zh) => "检查中…",
+        ("ok", UiLocale::En) => "Check passed",
+        ("ok", UiLocale::Zh) => "检查通过",
+        ("check_failed", UiLocale::En) => "Check failed",
+        ("check_failed", UiLocale::Zh) => "检查失败",
+        (_, UiLocale::En) => "Not connected",
+        (_, UiLocale::Zh) => "未连接",
+    }
 }
 
 /// Action selected from the top-right `+` menu.
@@ -2348,31 +2375,179 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
             UiLocale::Zh => "对话首次回复后调用对话模型生成简短标题（会产生一次很小的额外请求；手动重命名不会被覆盖）",
         }
     }));
-    let mcp_status = if opts.mcp_servers.is_empty() {
-        match locale {
+    let mut mcp_rows = Vec::new();
+    if opts.mcp_servers.is_empty() {
+        mcp_rows.push(muted_text(match locale {
             UiLocale::En => {
-                "No MCP servers connected. Add .winc-complete/mcp.json in the workspace.".to_owned()
+                "No MCP servers configured. Add .winc-complete/mcp.json in the workspace."
             }
-            UiLocale::Zh => {
-                "未连接 MCP 服务器。可在工作区创建 .winc-complete/mcp.json。".to_owned()
-            }
-        }
+            UiLocale::Zh => "未配置 MCP 服务器。可在工作区创建 .winc-complete/mcp.json。",
+        }));
     } else {
-        opts.mcp_servers
-            .iter()
-            .map(|server| match locale {
+        for (index, server) in opts.mcp_servers.iter().enumerate() {
+            let status = mcp_status_label(&server.status, locale);
+            let counts = match locale {
                 UiLocale::En => format!(
-                    "{} · {} tool(s) · {} prompt(s)",
-                    server.name, server.tools, server.prompts
+                    "{status} · {} tool(s) · {} prompt(s)",
+                    server.tools, server.prompts
                 ),
                 UiLocale::Zh => format!(
-                    "{} · {} 个工具 · {} 个提示词",
-                    server.name, server.tools, server.prompts
+                    "{status} · {} 个工具 · {} 个提示词",
+                    server.tools, server.prompts
                 ),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+            };
+            let checking = server.status == "checking";
+            let check_label = match (checking, locale) {
+                (true, UiLocale::En) => "Checking…",
+                (true, UiLocale::Zh) => "检查中…",
+                (false, UiLocale::En) => "Check",
+                (false, UiLocale::Zh) => "检查",
+            };
+            let mut check = button(
+                &format!("mcp_check:{index}"),
+                check_label,
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Connect to this MCP server and list its tools",
+                    UiLocale::Zh => "连接该 MCP 服务器并列出其工具",
+                },
+            );
+            if checking {
+                check["disabled"] = json!(true);
+            }
+            let detail_label = match (server.open, locale) {
+                (true, UiLocale::En) => "Hide",
+                (true, UiLocale::Zh) => "收起",
+                (false, UiLocale::En) => "Details",
+                (false, UiLocale::Zh) => "详情",
+            };
+            let header = vec![
+                json!({
+                    "type": "checkbox",
+                    "id": format!("mcp_toggle:{index}"),
+                    "value": server.enabled,
+                    "tooltip": match locale {
+                        UiLocale::En => "Enable this MCP server for the built-in agent and ACP sessions",
+                        UiLocale::Zh => "为内置 Agent 与 ACP 会话启用该 MCP 服务器",
+                    }
+                }),
+                json!({
+                    "type": "text",
+                    "spans": [{ "text": clip_chars(&server.name, 80), "bold": true }]
+                }),
+                muted_text(&counts),
+                json!({ "type": "box", "grow": true, "children": [] }),
+                check,
+                button(
+                    &format!("mcp_detail:{index}"),
+                    detail_label,
+                    false,
+                    true,
+                    true,
+                    detail_label,
+                ),
+            ];
+            mcp_rows.push(json!({
+                "type": "box",
+                "gap": 2,
+                "children": [
+                    json!({
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": header
+                    }),
+                    muted_text(&format!(
+                        "{} · {}",
+                        server.transport,
+                        clip_chars(&server.endpoint, 140)
+                    ))
+                ]
+            }));
+            if server.open {
+                let mut details = Vec::new();
+                if server.builtin {
+                    details.push(muted_text(match locale {
+                        UiLocale::En => {
+                            "Built-in read-only workspace server (forwarded to ACP agents as `winc`)."
+                        }
+                        UiLocale::Zh => {
+                            "内置只读工作区服务器（以 `winc` 名称转发给 ACP Agent）。"
+                        }
+                    }));
+                }
+                if !server.detail.is_empty() {
+                    if matches!(server.status.as_str(), "failed" | "check_failed") {
+                        details.push(error_text(&clip_chars(&server.detail, 1000)));
+                    } else {
+                        details.push(muted_text(&clip_chars(&server.detail, 1000)));
+                    }
+                }
+                if details.is_empty() {
+                    details.push(muted_text(match locale {
+                        UiLocale::En => "No details.",
+                        UiLocale::Zh => "暂无详情。",
+                    }));
+                }
+                mcp_rows.push(json!({
+                    "type": "box",
+                    "gap": 2,
+                    "children": details
+                }));
+            }
+        }
+    }
+    mcp_rows.push(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            button(
+                "mcp_refresh",
+                match locale {
+                    UiLocale::En => "Refresh MCP",
+                    UiLocale::Zh => "刷新 MCP",
+                },
+                false,
+                true,
+                false,
+                match locale {
+                    UiLocale::En => "Reconnect workspace MCP servers and reload tools/prompts (editing mcp.json also auto-refreshes)",
+                    UiLocale::Zh => "重新连接工作区 MCP 服务器并重新加载工具/提示词（修改 mcp.json 也会自动刷新）",
+                },
+            ),
+            button(
+                "mcp_check_all",
+                match locale {
+                    UiLocale::En => "Check all",
+                    UiLocale::Zh => "检查全部",
+                },
+                false,
+                true,
+                false,
+                match locale {
+                    UiLocale::En => "Connect to every enabled MCP server and report its tools or error",
+                    UiLocale::Zh => "逐个连接所有已启用的 MCP 服务器并报告工具或错误",
+                },
+            ),
+            button(
+                "mcp_edit_config",
+                match locale {
+                    UiLocale::En => "Edit mcp.json",
+                    UiLocale::Zh => "编辑 mcp.json",
+                },
+                false,
+                true,
+                false,
+                match locale {
+                    UiLocale::En => "Open .winc-complete/mcp.json in Winc (creates it if missing)",
+                    UiLocale::Zh => "在 Winc 中打开 .winc-complete/mcp.json（不存在时自动创建）",
+                },
+            )
+        ]
+    }));
     agent.push(field_group(
         match locale {
             UiLocale::En => "MCP servers",
@@ -2380,26 +2555,18 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         },
         json!({
             "type": "box",
+            "id": "mcp_servers",
             "gap": 4,
-            "children": [
-                muted_text(&mcp_status),
-                button(
-                    "mcp_refresh",
-                    match locale {
-                        UiLocale::En => "Refresh MCP",
-                        UiLocale::Zh => "刷新 MCP",
-                    },
-                    false,
-                    true,
-                    false,
-                    match locale {
-                        UiLocale::En => "Reconnect workspace MCP servers and reload tools/prompts (editing mcp.json also auto-refreshes)",
-                        UiLocale::Zh => "重新连接工作区 MCP 服务器并重新加载工具/提示词（修改 mcp.json 也会自动刷新）",
-                    },
-                )
-            ]
+            "children": mcp_rows
         }),
-        None,
+        Some(match locale {
+            UiLocale::En => {
+                "The built-in `winc` server exposes read-only workspace tools to ACP agents. Workspace servers come from .winc-complete/mcp.json."
+            }
+            UiLocale::Zh => {
+                "内置 `winc` 服务器为 ACP Agent 提供只读工作区工具；工作区服务器来自 .winc-complete/mcp.json。"
+            }
+        }),
     ));
     agent.push(field_group(
         match locale {
@@ -5713,6 +5880,57 @@ mod tests {
     }
 
     #[test]
+    fn renders_mcp_management_section_with_switches_checks_and_details() {
+        let s = sample_session();
+        let draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+        let servers = vec![
+            McpServerView {
+                name: "winc".into(),
+                tools: 4,
+                prompts: 0,
+                transport: "stdio".into(),
+                endpoint: "builtin".into(),
+                enabled: true,
+                builtin: true,
+                status: "ok".into(),
+                detail: "read_file, list_directory, search_files, list_workspace_folders".into(),
+                open: true,
+            },
+            McpServerView {
+                name: "remote".into(),
+                tools: 0,
+                prompts: 0,
+                transport: "http".into(),
+                endpoint: "https://example.com/mcp".into(),
+                enabled: false,
+                builtin: false,
+                status: "disabled".into(),
+                detail: String::new(),
+                open: false,
+            },
+        ];
+        let mut opts = base_opts("m", UiLocale::En);
+        opts.settings_mode = true;
+        opts.settings_tab = 3;
+        opts.settings_draft = Some(&draft);
+        opts.mcp_servers = &servers;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"mcp_servers\""), "{text}");
+        assert!(text.contains("mcp_toggle:0"), "{text}");
+        assert!(text.contains("mcp_toggle:1"), "{text}");
+        assert!(text.contains("mcp_check:0"), "{text}");
+        assert!(text.contains("mcp_detail:0"), "{text}");
+        assert!(text.contains("Check passed"), "{text}");
+        assert!(text.contains("Built-in read-only workspace server"), "{text}");
+        assert!(text.contains("list_workspace_folders"), "{text}");
+        assert!(text.contains("Disabled"), "{text}");
+        assert!(text.contains("https://example.com/mcp"), "{text}");
+        assert!(text.contains("mcp_refresh"), "{text}");
+        assert!(text.contains("mcp_check_all"), "{text}");
+        assert!(text.contains("mcp_edit_config"), "{text}");
+    }
+
+    #[test]
     fn builds_model_picker_view_and_filters() {
         let s = sample_session();
         let draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
@@ -5889,7 +6107,9 @@ mod tests {
         assert!(text.contains("set_acp_command"));
         assert!(text.contains("set_acp_init_command"));
         assert!(text.contains("mcp_refresh"));
-        assert!(text.contains("未连接 MCP 服务器"));
+        assert!(text.contains("未配置 MCP 服务器"));
+        assert!(text.contains("mcp_check_all"));
+        assert!(text.contains("mcp_edit_config"));
         assert!(text.contains("正在使用页面设置"));
 
         let logs = {

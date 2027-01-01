@@ -1513,6 +1513,8 @@ impl Engine {
                 });
                 self.render_chat_full();
             }
+            "mcp_check_all" => self.mcp_check_all(),
+            "mcp_edit_config" => self.mcp_edit_config(),
             "mode" => {
                 if busy {
                     return;
@@ -1606,7 +1608,25 @@ impl Engine {
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
             _ => {
-                if let Some(tab_str) = id.strip_prefix("session_tab_close:") {
+                if let Some(rest) = id.strip_prefix("mcp_detail:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        let entries = self.mcp_entries();
+                        if let Some((name, _)) = entries.get(index) {
+                            self.chat.mcp_open_server = if self.chat.mcp_open_server.as_deref()
+                                == Some(name.as_str())
+                            {
+                                None
+                            } else {
+                                Some(name.clone())
+                            };
+                            self.render_chat_full();
+                        }
+                    }
+                } else if let Some(rest) = id.strip_prefix("mcp_check:") {
+                    if let Ok(index) = rest.parse::<usize>() {
+                        self.mcp_check_server(index);
+                    }
+                } else if let Some(tab_str) = id.strip_prefix("session_tab_close:") {
                     if let Ok(tab_id) = tab_str.parse::<u64>() {
                         self.close_tab(tab_id);
                     }
@@ -2020,6 +2040,12 @@ impl Engine {
         if id == "new_menu" {
             if let Some(index) = index {
                 self.handle_new_menu(index);
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("mcp_toggle:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                self.mcp_toggle_server(index, value.as_bool().unwrap_or(false));
             }
             return;
         }
@@ -4067,7 +4093,7 @@ impl Engine {
 
     fn save_panel_settings(&mut self) {
         let base = self.base_winc_config();
-        let overrides = self.chat.settings_draft.to_overrides(&base);
+        let overrides = self.with_mcp_disabled(self.chat.settings_draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -4132,6 +4158,9 @@ impl Engine {
                 self.clear_acp_queue();
                 self.clear_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
+                self.chat.mcp_disabled.clear();
+                self.chat.mcp_checks.clear();
+                self.chat.mcp_open_server = None;
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                 self.chat.model_picker = None;
@@ -4144,6 +4173,7 @@ impl Engine {
                 self.sync_acp_view();
                 self.render_chat_full();
                 self.sync_settings_inputs();
+                self.refresh_mcp();
                 self.prewarm_acp();
             }
             Err(err) => {
@@ -4333,7 +4363,7 @@ impl Engine {
         let backend_eff = crate::config::AgentBackend::parse(backend);
         let agent_eff = crate::config::normalize_acp_agent_preset(&draft.acp_agent);
         let base = self.base_winc_config();
-        let overrides = draft.to_overrides(&base);
+        let overrides = self.with_mcp_disabled(draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -4441,7 +4471,7 @@ impl Engine {
         }
         draft.active_profile = choice.profile_id.clone();
         let base = self.base_winc_config();
-        let overrides = draft.to_overrides(&base);
+        let overrides = self.with_mcp_disabled(draft.to_overrides(&base));
         let result = if overrides.is_empty() {
             panel_settings::remove_stored().map(|_| None)
         } else {
@@ -6222,10 +6252,13 @@ impl Engine {
     pub(super) fn refresh_mcp(&mut self) {
         self.stop_mcp();
         let Some(root) = self.workspace_root.clone() else {
+            self.chat.mcp_configs.clear();
+            self.chat.mcp_failed.clear();
             return;
         };
         self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
         let generation = self.chat.mcp_generation;
+        let disabled = self.chat.mcp_disabled.clone();
         let tx = self.worker_tx.clone();
         tokio::task::spawn_blocking(move || {
             let configs = match crate::mcp::load_configs(&root) {
@@ -6235,25 +6268,28 @@ impl Engine {
                     Vec::new()
                 }
             };
-            let (connections, tools, prompts) = if configs.is_empty() {
+            let (connections, tools, failed) = if configs.is_empty() {
                 (Vec::new(), Vec::new(), Vec::new())
             } else {
-                let (connections, tools) = crate::mcp::connect_servers(&configs, &root);
-                let mut prompts = Vec::new();
-                for (server, connection) in &connections {
-                    if let Ok(list) = connection.list_prompts() {
-                        for prompt in list {
-                            prompts.push((server.clone(), prompt));
-                        }
+                let (connections, tools, failed) =
+                    crate::mcp::connect_servers_report(&configs, &root, &disabled);
+                (connections, tools, failed)
+            };
+            let mut prompts = Vec::new();
+            for (server, connection) in &connections {
+                if let Ok(list) = connection.list_prompts() {
+                    for prompt in list {
+                        prompts.push((server.clone(), prompt));
                     }
                 }
-                (connections, tools, prompts)
-            };
+            }
             let _ = tx.send(WorkerEvent::McpReady {
                 generation,
+                configs,
                 connections,
                 tools,
                 prompts,
+                failed,
             });
         });
     }
@@ -6271,30 +6307,266 @@ impl Engine {
         }
     }
 
+    /// Entries shown in the MCP settings section in order: the built-in `winc` server (when a
+    /// workspace is open and no user server uses that name) followed by configured servers.
+    fn mcp_entries(&self) -> Vec<(String, Option<crate::mcp::McpServerConfig>)> {
+        let mut entries = Vec::new();
+        if let Some(root) = self.workspace_root.as_deref() {
+            let has_user_winc = self
+                .chat
+                .mcp_configs
+                .iter()
+                .any(|config| config.name == crate::workspace_mcp::SERVER_NAME);
+            if !has_user_winc {
+                let extra: Vec<std::path::PathBuf> = self
+                    .workspace_folders
+                    .iter()
+                    .filter(|folder| folder.is_dir())
+                    .cloned()
+                    .collect();
+                if let Some(config) = crate::mcp::builtin_winc_server_config(root, &extra) {
+                    entries.push((config.name.clone(), Some(config)));
+                }
+            }
+        }
+        for config in &self.chat.mcp_configs {
+            entries.push((config.name.clone(), Some(config.clone())));
+        }
+        entries
+    }
+
     fn mcp_server_views(&self) -> Vec<page::McpServerView> {
-        self.chat
-            .mcp_connections
-            .iter()
-            .map(|(name, _)| {
+        let entries = self.mcp_entries();
+        entries
+            .into_iter()
+            .map(|(name, config)| {
+                let builtin = name == crate::workspace_mcp::SERVER_NAME
+                    && !self.chat.mcp_configs.iter().any(|c| c.name == name);
+                let enabled = !self.chat.mcp_disabled.iter().any(|off| off == &name);
+                let connected = self
+                    .chat
+                    .mcp_connections
+                    .iter()
+                    .any(|(server, _)| server == &name);
                 let tools = self
                     .chat
                     .mcp_tools
                     .iter()
-                    .filter(|tool| tool.server.as_str() == name.as_str())
+                    .filter(|tool| tool.server == name)
                     .count();
                 let prompts = self
                     .chat
                     .mcp_prompts
                     .iter()
-                    .filter(|(server, _)| server == name)
+                    .filter(|(server, _)| server == &name)
                     .count();
+                let failed = self
+                    .chat
+                    .mcp_failed
+                    .iter()
+                    .find(|(server, _)| server == &name)
+                    .map(|(_, error)| error.clone());
+                let check = self.chat.mcp_checks.get(&name);
+                let (status, detail) = if !enabled {
+                    ("disabled".to_owned(), String::new())
+                } else if matches!(check, Some(crate::chat::McpCheckState::Running)) {
+                    ("checking".to_owned(), String::new())
+                } else if let Some(crate::chat::McpCheckState::Ok(tools)) = check {
+                    ("ok".to_owned(), tools.join(", "))
+                } else if let Some(crate::chat::McpCheckState::Failed(error)) = check {
+                    ("check_failed".to_owned(), error.clone())
+                } else if let Some(error) = failed {
+                    ("failed".to_owned(), error)
+                } else if connected {
+                    ("connected".to_owned(), String::new())
+                } else {
+                    ("not_connected".to_owned(), String::new())
+                };
+                let transport = config
+                    .as_ref()
+                    .map(|config| match config.transport {
+                        crate::mcp::McpTransport::Stdio => "stdio".to_owned(),
+                        crate::mcp::McpTransport::Http => "http".to_owned(),
+                        crate::mcp::McpTransport::Sse => "sse".to_owned(),
+                    })
+                    .unwrap_or_else(|| "stdio".to_owned());
+                let endpoint = config
+                    .as_ref()
+                    .map(|config| config.endpoint_label().to_owned())
+                    .unwrap_or_default();
                 page::McpServerView {
                     name: name.clone(),
                     tools,
                     prompts,
+                    transport,
+                    endpoint,
+                    enabled,
+                    builtin,
+                    status,
+                    detail,
+                    open: self.chat.mcp_open_server.as_deref() == Some(name.as_str()),
                 }
             })
             .collect()
+    }
+
+    pub(super) fn chat_mcp_check_event(
+        &mut self,
+        name: String,
+        result: Result<Vec<String>, String>,
+    ) {
+        let state = match result {
+            Ok(tools) => crate::chat::McpCheckState::Ok(tools),
+            Err(error) => crate::chat::McpCheckState::Failed(error),
+        };
+        self.chat.mcp_checks.insert(name, state);
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
+    fn with_mcp_disabled(
+        &self,
+        mut overrides: crate::chat::panel_settings::SavedPanelSettings,
+    ) -> crate::chat::panel_settings::SavedPanelSettings {
+        overrides.mcp_disabled =
+            (!self.chat.mcp_disabled.is_empty()).then(|| self.chat.mcp_disabled.clone());
+        overrides
+    }
+
+    fn persist_mcp_disabled(&mut self) {
+        let mut saved = self.panel_settings.clone().unwrap_or_default();
+        saved.mcp_disabled =
+            (!self.chat.mcp_disabled.is_empty()).then(|| self.chat.mcp_disabled.clone());
+        let result = if saved.is_empty() {
+            crate::chat::panel_settings::remove_stored().map(|_| None)
+        } else {
+            saved.clone().save().map(|_| Some(saved))
+        };
+        match result {
+            Ok(saved) => self.panel_settings = saved,
+            Err(err) => {
+                self.chat.session.last_error = Some(format!("settings save failed: {err}"));
+            }
+        }
+    }
+
+    fn mcp_toggle_server(&mut self, index: usize, enabled: bool) {
+        let entries = self.mcp_entries();
+        let Some((name, _)) = entries.get(index) else {
+            return;
+        };
+        let name = name.clone();
+        self.chat.mcp_disabled.retain(|off| off != &name);
+        if !enabled {
+            self.chat.mcp_disabled.push(name.clone());
+        }
+        self.chat.mcp_checks.remove(&name);
+        self.persist_mcp_disabled();
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => format!(
+                "MCP server {name} {}.",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+            UiLocale::Zh => format!(
+                "MCP 服务器 {name} 已{}。",
+                if enabled { "启用" } else { "禁用" }
+            ),
+        });
+        if self.active_acp_backend() && self.chat.acp.is_some() {
+            let note = match self.locale {
+                UiLocale::En => "MCP servers changed — reopen the ACP session to apply.",
+                UiLocale::Zh => "MCP 服务器已变更——重新打开 ACP 会话后生效。",
+            };
+            let current = self.chat.session.notice.take().unwrap_or_default();
+            self.chat.session.notice = Some(format!("{current}\n{note}"));
+        }
+        self.refresh_mcp();
+        self.render_chat_full();
+    }
+
+    fn spawn_mcp_check(&mut self, name: String, config: crate::mcp::McpServerConfig) {
+        self.chat
+            .mcp_checks
+            .insert(name.clone(), crate::chat::McpCheckState::Running);
+        let root = self
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let tx = self.worker_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::mcp::check_server(&config, &root);
+            let _ = tx.send(WorkerEvent::McpCheck { name, result });
+        });
+    }
+
+    fn mcp_check_server(&mut self, index: usize) {
+        let entries = self.mcp_entries();
+        let Some((name, Some(config))) = entries.get(index) else {
+            return;
+        };
+        let (name, config) = (name.clone(), config.clone());
+        self.spawn_mcp_check(name, config);
+        self.render_chat_full();
+    }
+
+    fn mcp_check_all(&mut self) {
+        let entries = self.mcp_entries();
+        let disabled = self.chat.mcp_disabled.clone();
+        let mut checks = Vec::new();
+        for (name, config) in entries {
+            let Some(config) = config else { continue };
+            if disabled.iter().any(|off| off == &name) {
+                continue;
+            }
+            checks.push((name, config));
+        }
+        for (name, config) in checks {
+            self.spawn_mcp_check(name, config);
+        }
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
+    fn mcp_edit_config(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        let preferred = root.join(".winc-complete").join("mcp.json");
+        let fallback = root.join(".mcp.json");
+        let path = if preferred.is_file() {
+            preferred
+        } else if fallback.is_file() {
+            fallback
+        } else {
+            let made = preferred
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| {
+                    std::fs::write(
+                        &preferred,
+                        "{\n  \"mcpServers\": {\n  }\n}\n",
+                    )
+                });
+            if let Err(err) = made {
+                self.chat.session.last_error = Some(match self.locale {
+                    UiLocale::En => format!("Could not create mcp.json: {err}"),
+                    UiLocale::Zh => format!("无法创建 mcp.json：{err}"),
+                });
+                self.render_chat_full();
+                return;
+            }
+            preferred
+        };
+        self.rpc.notify(
+            "winc/openFile",
+            json!({
+                "path": path.to_string_lossy().replace('\\', "/"),
+                "line": 1,
+                "view": "text"
+            }),
+        );
     }
 
     pub(super) fn poll_mcp_changes(&mut self) {
@@ -6314,9 +6586,11 @@ impl Engine {
     pub(super) fn chat_mcp_ready(
         &mut self,
         generation: u64,
+        configs: Vec<crate::mcp::McpServerConfig>,
         connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
         tools: Vec<crate::mcp::McpTool>,
         prompts: Vec<(String, crate::mcp::McpPrompt)>,
+        failed: Vec<(String, String)>,
     ) {
         if generation != self.chat.mcp_generation {
             for (_, connection) in connections {
@@ -6327,6 +6601,9 @@ impl Engine {
         let servers = connections.len();
         let tool_count = tools.len();
         let prompt_count = prompts.len();
+        self.chat.mcp_configs = configs;
+        self.chat.mcp_failed = failed;
+        self.chat.mcp_checks.clear();
         self.chat.mcp_connections = connections;
         self.chat.mcp_tools = tools;
         self.chat.mcp_prompts = prompts;

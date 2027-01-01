@@ -9,6 +9,7 @@ mod mcp;
 mod mcp_oauth;
 mod privacy;
 mod rpc;
+mod workspace_mcp;
 
 use serde_json::Value;
 use tokio::io::BufReader;
@@ -40,6 +41,10 @@ async fn main() {
     }
     if std::env::args().any(|arg| arg == "--mcp-mock") {
         mcp::run_mock_server();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--mcp-workspace") {
+        workspace_mcp::run_from_args(std::env::args().skip(1));
         return;
     }
     let default_hook = std::panic::take_hook();
