@@ -163,20 +163,23 @@ impl Engine {
         }
     }
 
-    /// Answers a pending permission request that belongs to the given child session as cancelled.
+    /// Answers pending permission requests that belong to the given child session as cancelled.
     fn acp_cancel_subagent_permission(&mut self, session_id: &str) {
-        let matches = self
-            .chat
-            .acp_permission
-            .as_ref()
-            .is_some_and(|pending| pending.session_id.as_deref() == Some(session_id));
-        if matches {
-            if let Some(pending) = self.chat.acp_permission.take() {
-                pending.conn.respond(
-                    &pending.request_id,
-                    Ok(json!({ "outcome": { "outcome": "cancelled" } })),
-                );
+        let mut kept = Vec::new();
+        let mut cancelled = Vec::new();
+        for pending in self.chat.acp_permissions.drain(..) {
+            if pending.session_id.as_deref() == Some(session_id) {
+                cancelled.push(pending);
+            } else {
+                kept.push(pending);
             }
+        }
+        self.chat.acp_permissions = kept;
+        for pending in cancelled {
+            pending.conn.respond(
+                &pending.request_id,
+                Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+            );
         }
     }
 

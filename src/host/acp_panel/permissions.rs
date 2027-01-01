@@ -118,12 +118,6 @@ impl Engine {
                         }
                     }
                 }
-                if let Some(old) = self.chat.acp_permission.take() {
-                    old.conn.respond(
-                        &old.request_id,
-                        Ok(json!({ "outcome": { "outcome": "cancelled" } })),
-                    );
-                }
                 let Some((tool, options)) = permission_request(params) else {
                     conn.respond(
                         &id,
@@ -167,14 +161,21 @@ impl Engine {
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
-                self.chat.acp_permission = Some(AcpPermission {
-                    request_id: id,
-                    conn,
-                    session_id: (!session.is_empty()).then(|| session.to_owned()),
-                    summary,
-                    detail,
-                    options,
-                });
+                if !self
+                    .chat
+                    .acp_permissions
+                    .iter()
+                    .any(|pending| pending.request_id == id)
+                {
+                    self.chat.acp_permissions.push(AcpPermission {
+                        request_id: id,
+                        conn,
+                        session_id: (!session.is_empty()).then(|| session.to_owned()),
+                        summary,
+                        detail,
+                        options,
+                    });
+                }
                 self.render_chat_full();
             }
             "fs/read_text_file" => {
@@ -379,10 +380,12 @@ impl Engine {
         self.render_chat_full();
     }
 
+    /// Answers the oldest pending ACP permission request; later requests stay queued.
     pub(in crate::host) fn answer_acp_permission(&mut self, decision: PermissionDecision) {
-        let Some(pending) = self.chat.acp_permission.take() else {
+        if self.chat.acp_permissions.is_empty() {
             return;
-        };
+        }
+        let pending = self.chat.acp_permissions.remove(0);
         let result = match choose_permission_option(&pending.options, decision) {
             Some(option) => {
                 json!({ "outcome": { "outcome": "selected", "optionId": option.id } })
@@ -397,27 +400,26 @@ impl Engine {
         let Some(request_id) = params.get("requestId") else {
             return;
         };
-        let matches = self
+        let Some(index) = self
             .chat
-            .acp_permission
-            .as_ref()
-            .is_some_and(|pending| &pending.request_id == request_id);
-        if !matches {
+            .acp_permissions
+            .iter()
+            .position(|pending| &pending.request_id == request_id)
+        else {
             return;
-        }
-        if let Some(pending) = self.chat.acp_permission.take() {
-            pending.conn.respond(
-                &pending.request_id,
-                Ok(json!({ "outcome": { "outcome": "cancelled" } })),
-            );
-            self.render_chat_full();
-        }
+        };
+        let pending = self.chat.acp_permissions.remove(index);
+        pending.conn.respond(
+            &pending.request_id,
+            Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+        );
+        self.render_chat_full();
     }
 
-    /// Cancels a running ACP turn: answers a pending permission as cancelled and sends
+    /// Cancels a running ACP turn: answers all pending permissions as cancelled and sends
     /// `session/cancel`; the agent process stays alive for the next prompt.
     pub(in crate::host) fn stop_acp_turn(&mut self) {
-        if let Some(pending) = self.chat.acp_permission.take() {
+        for pending in self.chat.acp_permissions.drain(..) {
             pending.conn.respond(
                 &pending.request_id,
                 Ok(json!({ "outcome": { "outcome": "cancelled" } })),

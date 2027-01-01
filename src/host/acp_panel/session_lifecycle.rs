@@ -357,7 +357,8 @@ impl Engine {
         if seq != self.chat.stream_seq || !self.chat.session.streaming {
             return;
         }
-        self.chat.acp_permission = None;
+        self.chat.acp_permissions.clear();
+        self.chat.acp_pref_queue.clear();
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.thought.clear();
         }
@@ -461,7 +462,8 @@ impl Engine {
                 }
                 Err(err) => self.acp_control_failed("set_mode", &err),
             },
-            ControlKind::SetConfig { id, value } => match result {
+            ControlKind::SetConfig { id, value } => {
+                match result {
                 Ok(result) => {
                     let updated = crate::acp::config_options(&result["configOptions"]);
                     if !updated.is_empty() {
@@ -513,7 +515,10 @@ impl Engine {
                     }
                 }
                 Err(err) => self.acp_control_failed("set_config_option", &err),
-            },
+                }
+                // Continue applying remembered options queued after a session reopen.
+                self.acp_apply_next_pref();
+            }
             ControlKind::Authenticate(method_id) => match result {
                 Ok(_) => {
                     let retried = self
@@ -670,6 +675,13 @@ impl Engine {
                         self.chat
                             .session
                             .set_current_acp_session_id(Some(resolved.clone()));
+                        let options = self
+                            .chat
+                            .acp
+                            .as_ref()
+                            .map(|rt| rt.config_options.clone())
+                            .unwrap_or_default();
+                        self.acp_queue_remembered_prefs(&options);
                         self.acp_set_notice(
                             &format!("Forked ACP session: {resolved}"),
                             &format!("已派生 ACP 会话：{resolved}"),
@@ -726,6 +738,13 @@ impl Engine {
                     .session
                     .set_current_acp_session_id(Some(resolved.clone()));
                 self.acp_sync_listed_title(&resolved);
+                let options = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .map(|rt| rt.config_options.clone())
+                    .unwrap_or_default();
+                self.acp_queue_remembered_prefs(&options);
                 if load {
                     self.acp_set_notice("ACP session loaded.", "已加载 ACP 会话。");
                 } else {
@@ -756,6 +775,55 @@ impl Engine {
                 }
                 self.acp_control_failed(if load { "load" } else { "resume" }, &err);
             }
+        }
+    }
+
+    /// Queues remembered config options that differ from a reopened session's options.
+    fn acp_queue_remembered_prefs(&mut self, options: &[crate::acp::ConfigOption]) {
+        self.chat.acp_pref_queue.clear();
+        let prefs = self.acp_prefs_for_active_agent();
+        if prefs.is_empty() {
+            return;
+        }
+        for (id, wanted) in prefs {
+            let Some(option) = options.iter().find(|item| item.id == id) else {
+                continue;
+            };
+            if option.category.as_deref() == Some("mode") {
+                continue;
+            }
+            let value = match option.kind {
+                crate::acp::ConfigOptionKind::Boolean => {
+                    let Ok(flag) = wanted.parse::<bool>() else {
+                        continue;
+                    };
+                    if option.boolean_value == flag {
+                        continue;
+                    }
+                    Value::Bool(flag)
+                }
+                crate::acp::ConfigOptionKind::Select => {
+                    if option.current_value == wanted
+                        || !option.options.iter().any(|choice| choice.value == wanted)
+                    {
+                        continue;
+                    }
+                    Value::String(wanted)
+                }
+            };
+            self.chat.acp_pref_queue.push((id, value));
+        }
+        self.acp_apply_next_pref();
+    }
+
+    /// Sends the next queued config option; each response advances the queue.
+    fn acp_apply_next_pref(&mut self) {
+        if self.chat.acp_pref_queue.is_empty() || self.chat.session.streaming {
+            return;
+        }
+        let (id, value) = self.chat.acp_pref_queue.remove(0);
+        if !self.acp_set_config_option(id, value) {
+            self.chat.acp_pref_queue.clear();
         }
     }
 
@@ -935,7 +1003,8 @@ impl Engine {
             return;
         };
         let stderr = rt.conn.error_output();
-        self.chat.acp_permission = None;
+        self.chat.acp_permissions.clear();
+        self.chat.acp_pref_queue.clear();
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
         self.chat.acp_pending_prompt = None;

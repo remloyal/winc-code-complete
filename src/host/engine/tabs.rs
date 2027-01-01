@@ -405,7 +405,7 @@ impl Engine {
                             || self.chat.agent_turn_active
                             || self.chat.acp_prewarm_seq.is_some(),
                         attention: self.chat.pending_approval.is_some()
-                            || self.chat.acp_permission.is_some(),
+                            || !self.chat.acp_permissions.is_empty(),
                     })
                 } else {
                     self.tabs
@@ -419,7 +419,7 @@ impl Engine {
                                 || tab.tab.agent_turn_active
                                 || tab.tab.acp_prewarm_seq.is_some(),
                             attention: tab.tab.pending_approval.is_some()
-                                || tab.tab.acp_permission.is_some(),
+                                || !tab.tab.acp_permissions.is_empty(),
                         })
                 }
             })
@@ -435,10 +435,12 @@ impl Engine {
         let Some(pos) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let old = self.capture_active_tab();
+        let mut old = self.capture_active_tab();
+        old.tab.close_confirm = false;
         let target = self.tabs.remove(pos);
         self.tabs.push(old);
         self.load_active_tab(target);
+        self.chat.close_confirm = false;
         self.clear_ui_modes();
         self.chat.session.save();
         self.save_tabs_state();
@@ -661,7 +663,8 @@ impl Engine {
             crate::host::acp_panel::cleanup_terminals(acp.conn_id);
             acp.conn.stop(acp.session_id);
         }
-        tab.tab.acp_permission = None;
+        tab.tab.acp_permissions.clear();
+        tab.tab.acp_pref_queue.clear();
         tab.tab.acp_resume_candidate = None;
         tab.tab.acp_prompt_blocks = None;
         tab.tab.acp_auth_retry = None;
@@ -709,7 +712,9 @@ impl Engine {
             crate::host::acp_panel::cleanup_terminals(acp.conn_id);
             acp.conn.stop(acp.session_id);
         }
-        self.chat.acp_permission = None;
+        self.chat.acp_permissions.clear();
+        self.chat.acp_pref_queue.clear();
+        self.chat.close_confirm = false;
         self.chat.acp_resume_candidate = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
@@ -760,10 +765,51 @@ impl Engine {
         page::set_acp_view(None);
     }
 
+    fn tab_state_has_active_work(tab: &crate::chat::TabState) -> bool {
+        !tab.acp_queue.is_empty()
+            || tab.acp_send_after_stop.is_some()
+            || tab.acp_prewarm_seq.is_some()
+            || tab.acp_prompt_in_flight
+            || tab.agent_turn_active
+            || tab.pending_approval.is_some()
+            || !tab.acp_permissions.is_empty()
+            || tab.acp_subagents.iter().any(crate::chat::AcpSubagent::active)
+    }
+
+    fn tab_has_active_work(&self, tab_id: u64) -> bool {
+        if tab_id == self.active_tab_id {
+            self.chat.session.streaming || Self::tab_state_has_active_work(&self.chat.tab)
+        } else {
+            self.tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .is_some_and(|tab| {
+                    tab.ui.streaming || Self::tab_state_has_active_work(&tab.tab)
+                })
+        }
+    }
+
+    /// Closes a tab directly, or asks for confirmation when it still has running work.
+    pub(crate) fn request_close_tab(&mut self, tab_id: u64) {
+        if !self.tab_order.contains(&tab_id) {
+            return;
+        }
+        if self.tab_has_active_work(tab_id) {
+            if tab_id != self.active_tab_id {
+                self.switch_tab(tab_id);
+            }
+            self.chat.close_confirm = true;
+            self.render_chat_full();
+            return;
+        }
+        self.close_tab(tab_id);
+    }
+
     pub(crate) fn close_tab(&mut self, tab_id: u64) {
         if !self.tab_order.contains(&tab_id) {
             return;
         }
+        self.chat.close_confirm = false;
         let Some(position) = self.tab_order.iter().position(|id| *id == tab_id) else {
             return;
         };
@@ -830,7 +876,8 @@ impl Engine {
                 owners.push(acp.conn_id);
                 acp.conn.stop(acp.session_id);
             }
-            tab.tab.acp_permission = None;
+            tab.tab.acp_permissions.clear();
+            tab.tab.acp_pref_queue.clear();
             tab.tab.acp_resume_candidate = None;
             tab.tab.acp_prompt_blocks = None;
             tab.tab.acp_auth_retry = None;
@@ -918,7 +965,8 @@ impl Engine {
             if let Some(id) = tab.tab.acp_auth_terminal.take() {
                 auth_terminals.push(id);
             }
-            tab.tab.acp_permission = None;
+            tab.tab.acp_permissions.clear();
+            tab.tab.acp_pref_queue.clear();
             tab.tab.acp_pending_prompt = None;
         }
         for owner in owners {

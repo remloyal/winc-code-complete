@@ -175,6 +175,9 @@ pub fn run_mock_agent() {
     let fail_mcp = std::env::var("WINC_ACP_MOCK_FAIL_MCP")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let reset_config_on_reopen = std::env::var("WINC_ACP_MOCK_RESET_CONFIG_ON_REOPEN")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let protocol_version = std::env::var("WINC_ACP_MOCK_PROTOCOL_VERSION")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -402,6 +405,11 @@ pub fn run_mock_agent() {
                             "content": { "type": "text", "text": "Replayed session." }
                         }),
                     );
+                }
+                if reset_config_on_reopen {
+                    model_current = "mock-model-1".to_owned();
+                    verbosity_current = "low".to_owned();
+                    fast_current = false;
                 }
                 reply(
                     &mut out,
@@ -784,6 +792,61 @@ pub fn run_mock_agent() {
                     log("slow done");
                 }
                 chunk(&mut out, &session, "Hello from ACP.");
+                if prompt.contains("ACP_MULTI_PERMISSION") {
+                    let first_id = next_id;
+                    next_id += 1;
+                    let second_id = next_id;
+                    next_id += 1;
+                    for (rid, call_id, title) in [
+                        (first_id, "call_multi_1", "First multi tool"),
+                        (second_id, "call_multi_2", "Second multi tool"),
+                    ] {
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": session,
+                                    "toolCall": {
+                                        "toolCallId": call_id,
+                                        "title": title,
+                                        "kind": "execute",
+                                        "status": "pending",
+                                        "rawInput": { "command": "cargo test" }
+                                    },
+                                    "options": [
+                                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                        { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
+                                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                    ]
+                                }
+                            }),
+                        );
+                    }
+                    let mut outcomes = Vec::new();
+                    for (index, rid) in [first_id, second_id].into_iter().enumerate() {
+                        let response = wait_reply(&mut reader, rid, &log);
+                        log(&format!("multi permission {} response: {response}", index + 1));
+                        let outcome = response
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                response
+                                    .pointer("/result/outcome/outcome")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("cancelled")
+                            .to_owned();
+                        outcomes.push(outcome);
+                    }
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!(" Multi outcomes: {}/{} ", outcomes[0], outcomes[1]),
+                    );
+                }
                 if prompt.contains("permission") {
                     let rid = next_id;
                     next_id += 1;

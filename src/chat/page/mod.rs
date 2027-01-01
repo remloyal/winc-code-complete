@@ -230,6 +230,8 @@ pub struct ChatViewOptions<'a> {
     /// Hide thoughts and tool calls in the main chat transcript.
     pub concise_chat: bool,
     pub pending_approval: Option<(&'a str, &'a str)>,
+    /// Title of the active tab when closing it needs confirmation because work is running.
+    pub tab_close_confirm: Option<&'a str>,
     pub edited_paths: &'a [EditedFile],
     pub settings_draft: Option<&'a SettingsDraft>,
     /// Active category tab in the in-page settings view (0..=5).
@@ -300,6 +302,54 @@ pub fn stream_markdown_node(source: &str) -> Value {
     markdown(STREAM_NODE_ID, source)
 }
 
+fn tab_close_confirm_card(title: &str, locale: UiLocale) -> Value {
+    let clipped = clip_chars(title, 40);
+    let (heading, body, confirm_label, cancel_label, confirm_tip, cancel_tip) = match locale {
+        UiLocale::En => (
+            "Close session tab?",
+            format!(
+                "“{clipped}” is still running. Closing it stops the active agent, queued messages and subagents."
+            ),
+            "Close tab",
+            "Keep open",
+            "Close the tab and discard running work",
+            "Keep the session tab open",
+        ),
+        UiLocale::Zh => (
+            "关闭会话标签页？",
+            format!("“{clipped}” 仍在运行。关闭会停止当前 Agent、排队消息和子代理。"),
+            "关闭标签页",
+            "保留",
+            "关闭标签页并丢弃正在运行的任务",
+            "保留会话标签页",
+        ),
+    };
+    json!({
+        "type": "box",
+        "id": "tab_close_card",
+        "style": "card",
+        "gap": 8,
+        "children": [
+            {
+                "type": "text",
+                "spans": [
+                    { "text": heading, "bold": true },
+                    { "text": format!(" {body}") }
+                ]
+            },
+            {
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button("tab_close_confirm", confirm_label, true, false, false, confirm_tip),
+                    button("tab_close_cancel", cancel_label, false, true, false, cancel_tip)
+                ]
+            }
+        ]
+    })
+}
+
 
 pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> {
     let head = build_header(session, opts);
@@ -325,7 +375,11 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.pricing_overrides,
         )
     };
-    let mut children = vec![head, body];
+    let mut children = vec![head];
+    if let Some(title) = opts.tab_close_confirm {
+        children.push(tab_close_confirm_card(title, opts.locale));
+    }
+    children.push(body);
     if !opts.settings_mode {
         children.push(composer::build_bottom(session, opts));
     }

@@ -35,7 +35,8 @@ impl Engine {
     /// Stops the ACP agent process (if any) and clears ACP state. Called when a conversation is
     /// reset/switched, the mode changes, settings change, the workspace changes, or on exit.
     pub fn chat_reset_acp(&mut self) {
-        self.chat.acp_permission = None;
+        self.chat.acp_permissions.clear();
+        self.chat.acp_pref_queue.clear();
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
@@ -113,7 +114,8 @@ impl Engine {
 
     /// Discards streaming turn, thought, error and usage state of the ACP session.
     fn acp_clear_turn_state(&mut self) {
-        self.chat.acp_permission = None;
+        self.chat.acp_permissions.clear();
+        self.chat.acp_pref_queue.clear();
         self.chat.session.streaming = false;
         self.chat.session.stream_buf.clear();
         self.chat.session.last_error = None;

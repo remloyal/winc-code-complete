@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### ACP permission queue, reopen option restore and tab close confirmation
+- **Concurrent permission queue**: `session/request_permission` requests are kept in a per-tab queue instead of cancelling the previous request; the approval card answers the oldest request and shows `(+N more pending)` / `（另有 N 个等待审批）`. Cancel/Stop/subagent cancellation resolve matching queued requests as `cancelled` without dropping unrelated ones. E2E covers two concurrent requests answered Allow once then Deny.
+- **Remembered options after reopen**: `session/load`, `session/resume` and `session/fork` now re-apply remembered per-agent config options (except legacy mode) when the reopened session reports different values, chaining `session/set_config_option` requests until settled. E2E resumes a stored session with reset agent defaults and verifies model/fast options are restored and logged after `session/resume`.
+- **Close confirmation for running tabs**: closing a tab with streaming, an active Agent turn, ACP queue/prewarm/prompt, pending approvals, active subagents or `acp_prompt_in_flight` shows a `tab_close_card` asking to close or keep open instead of discarding work immediately; cluttered new-tab fallback behavior after confirming is preserved.
+- Tests: 267 unit + 78 e2e (30 ACP, 18 Agent, 24 Chat, 6 protocol) = 345 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### ACP agent registry, install UI and custom agents
 - **Registry/custom agent launch**: `Agents::prepare_cached` resolves `custom:<suffix>` agents and cached registry agents synchronously (Cached/OnPath/NeedsInstall/Failed) without network; built-in presets and legacy `"custom"` keep their existing launch path. Missing installs show a clear notice pointing to Settings → Agent & context → ACP agents; prepared launches keep `acp_init_command` wrapping and terminal auth support.
 - **Settings → Agent & context → ACP agents / Agent registry**: lists cached registry and custom agents with name, version, clipped description/source, readiness (Cached/OnPath/Needs download/Needs Node/Unsupported) and current marker. Actions: **Use** (`acp_agent_use:<i>`), **Refresh agents** (`acp_agents_refresh`, downloads the registry with 16 MiB cap, 24h cache and offline fallback), **Install/Update** (`acp_agent_install:<i>` → confirmation card showing source/command → `acp_agent_confirm_install:<i>`, progress via worker events), and custom agent Add/Edit/Delete/Save forms persisted in `<agent-data>/agents/custom-agents.json`. E2E creates a custom agent through the settings UI (command = plugin binary, args = `--acp-mock`), selects **Use**, enters Agent mode and completes a prompt.

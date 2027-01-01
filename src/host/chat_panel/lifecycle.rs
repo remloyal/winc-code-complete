@@ -278,6 +278,27 @@ impl Engine {
             loaded.into_iter().map(|command| command.name).collect();
     }
 
+    /// Summary and detail shown in the approval card, including queued ACP permissions.
+    fn chat_approval_args(&self) -> Option<(String, String)> {
+        if let Some(pending) = self.chat.acp_permissions.first() {
+            let more = self.chat.acp_permissions.len() - 1;
+            let summary = if more > 0 {
+                match self.locale {
+                    UiLocale::En => format!("{} (+{more} more pending)", pending.summary),
+                    UiLocale::Zh => format!("{}（另有 {more} 个等待审批）", pending.summary),
+                }
+            } else {
+                pending.summary.clone()
+            };
+            Some((summary, pending.detail.clone()))
+        } else {
+            self.chat.pending_approval.as_ref().map(|p| {
+                let detail = self.agent_approval_details(&p.call.name, &p.args);
+                (p.summary.clone(), detail)
+            })
+        }
+    }
+
     pub(in crate::host) fn render_chat_full(&mut self) {
         if self.background_dispatch {
             return;
@@ -290,14 +311,7 @@ impl Engine {
         } else {
             format!("{}/{}", cfg.provider.as_str(), cfg.model)
         };
-        let approval_args = if let Some(pending) = &self.chat.acp_permission {
-            Some((pending.summary.clone(), pending.detail.clone()))
-        } else {
-            self.chat.pending_approval.as_ref().map(|p| {
-                let detail = self.agent_approval_details(&p.call.name, &p.args);
-                (p.summary.clone(), detail)
-            })
-        };
+        let approval_args = self.chat_approval_args();
         let pending = approval_args
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));
@@ -354,6 +368,14 @@ impl Engine {
         } else {
             self.quick_model_state()
         };
+        let close_confirm_title = self.chat.close_confirm.then(|| {
+            let title = self.chat.session.current().title.trim();
+            if title.is_empty() {
+                "New chat".to_owned()
+            } else {
+                title.to_owned()
+            }
+        });
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -362,6 +384,7 @@ impl Engine {
             agent_mode: self.chat.agent_mode,
             concise_chat: self.config.concise_chat,
             pending_approval: pending,
+            tab_close_confirm: close_confirm_title.as_deref(),
             edited_paths: &self.chat.edited_paths,
             settings_draft,
             settings_tab: self.chat.settings_tab,
@@ -429,14 +452,7 @@ impl Engine {
         } else {
             format!("{}/{}", cfg.provider.as_str(), cfg.model)
         };
-        let approval_args = if let Some(pending) = &self.chat.acp_permission {
-            Some((pending.summary.clone(), pending.detail.clone()))
-        } else {
-            self.chat.pending_approval.as_ref().map(|p| {
-                let detail = self.agent_approval_details(&p.call.name, &p.args);
-                (p.summary.clone(), detail)
-            })
-        };
+        let approval_args = self.chat_approval_args();
         let pending = approval_args
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));

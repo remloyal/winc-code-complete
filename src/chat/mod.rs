@@ -622,7 +622,11 @@ pub struct TabState {
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
-    pub acp_permission: Option<AcpPermission>,
+    pub acp_permissions: Vec<AcpPermission>,
+    /// Remembered ACP config option changes queued after loading/resuming/forking a session.
+    pub acp_pref_queue: Vec<(String, Value)>,
+    /// True while confirming that closing the active tab discards running work.
+    pub close_confirm: bool,
     /// Last ACP session snapshot kept across an unexpected agent exit.
     pub acp_resume_candidate: Option<AcpResumeCandidate>,
     /// Prompt blocks of the in-flight ACP turn, kept for automatic retry after sign-in.
@@ -691,7 +695,9 @@ impl Default for TabState {
             acp_compaction: None,
             acp_deferred_load_seq: None,
             acp: None,
-            acp_permission: None,
+            acp_permissions: Vec::new(),
+            acp_pref_queue: Vec::new(),
+            close_confirm: false,
             acp_resume_candidate: None,
             acp_prompt_blocks: None,
             acp_auth_retry: None,

@@ -469,7 +469,8 @@ impl Engine {
             self.chat.pending_tool_calls.clear();
             self.chat.agent_in_flight.clear();
             self.chat.pending_approval = None;
-            self.chat.acp_permission = None;
+            self.chat.acp_permissions.clear();
+            self.chat.acp_pref_queue.clear();
             self.set_chat_input("");
             self.render_chat_full();
             log_debug!("acp turn seq={}", seq);

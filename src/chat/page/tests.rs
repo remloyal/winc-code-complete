@@ -33,6 +33,7 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         agent_mode: false,
         concise_chat: false,
         pending_approval: None,
+        tab_close_confirm: None,
         edited_paths: &[],
         settings_draft: None,
         settings_tab: 0,

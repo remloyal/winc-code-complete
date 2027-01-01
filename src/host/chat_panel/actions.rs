@@ -525,7 +525,7 @@ impl Engine {
             "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
             "tool_allow" => {
-                if self.chat.acp_permission.is_some() {
+                if !self.chat.acp_permissions.is_empty() {
                     self.answer_acp_permission(crate::acp::PermissionDecision::AllowOnce);
                 } else if let Some(pending) = self.chat.pending_approval.take() {
                     self.render_chat_full();
@@ -533,7 +533,7 @@ impl Engine {
                 }
             }
             "tool_allow_all" => {
-                if self.chat.acp_permission.is_some() {
+                if !self.chat.acp_permissions.is_empty() {
                     self.answer_acp_permission(crate::acp::PermissionDecision::AllowAlways);
                 } else if let Some(pending) = self.chat.pending_approval.take() {
                     let tool_name = pending.call.name.clone();
@@ -558,7 +558,7 @@ impl Engine {
                 }
             }
             "tool_deny" => {
-                if self.chat.acp_permission.is_some() {
+                if !self.chat.acp_permissions.is_empty() {
                     self.answer_acp_permission(crate::acp::PermissionDecision::Deny);
                 } else if let Some(pending) = self.chat.pending_approval.take() {
                     self.append_agent_tool_result(
@@ -591,8 +591,15 @@ impl Engine {
                     }
                 } else if let Some(tab_str) = id.strip_prefix("session_tab_close:") {
                     if let Ok(tab_id) = tab_str.parse::<u64>() {
-                        self.close_tab(tab_id);
+                        self.request_close_tab(tab_id);
                     }
+                } else if id == "tab_close_confirm" {
+                    self.chat.close_confirm = false;
+                    let tab_id = self.active_tab_id;
+                    self.close_tab(tab_id);
+                } else if id == "tab_close_cancel" {
+                    self.chat.close_confirm = false;
+                    self.render_chat_full();
                 } else if let Some(tab_str) = id.strip_prefix("session_tab:") {
                     if let Ok(tab_id) = tab_str.parse::<u64>() {
                         self.switch_tab(tab_id);
