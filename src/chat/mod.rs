@@ -76,6 +76,16 @@ pub struct AcpRuntime {
     pub reopen_backup: Option<AcpSessionBackup>,
 }
 
+/// Session state remembered after an unexpected ACP agent disconnect, used to try
+/// `session/resume` on the next reconnect.
+#[derive(Debug, Clone, Default)]
+pub struct AcpResumeCandidate {
+    pub session_id: String,
+    pub modes: Option<crate::acp::SessionModes>,
+    pub config_options: Vec<crate::acp::ConfigOption>,
+    pub auth_methods: Vec<crate::acp::AuthMethod>,
+}
+
 /// A pending `session/request_permission` request from the ACP agent.
 pub struct AcpPermission {
     pub request_id: Value,
@@ -327,6 +337,8 @@ pub struct ChatRuntime {
     // ACP backend state
     pub acp: Option<AcpRuntime>,
     pub acp_permission: Option<AcpPermission>,
+    /// Last ACP session snapshot kept across an unexpected agent exit.
+    pub acp_resume_candidate: Option<AcpResumeCandidate>,
 }
 
 impl Default for ChatRuntime {
@@ -379,6 +391,7 @@ impl Default for ChatRuntime {
             mcp_generation: 0,
             acp: None,
             acp_permission: None,
+            acp_resume_candidate: None,
         }
     }
 }

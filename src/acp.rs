@@ -1603,6 +1603,11 @@ pub fn run_mock_agent() {
                     })
                     .unwrap_or_default();
                 log(&format!("prompt: {prompt}"));
+                if prompt.contains("ACP_DISCONNECT") {
+                    log("disconnect trigger");
+                    let _ = out.flush();
+                    std::process::exit(0);
+                }
                 if prompt.contains("ACP_MODES") {
                     update(
                         &mut out,
