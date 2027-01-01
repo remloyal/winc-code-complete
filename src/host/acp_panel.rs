@@ -728,7 +728,7 @@ impl Engine {
             && self.chat.acp.as_ref().is_some_and(|rt| {
                 rt.commands
                     .iter()
-                    .any(|(command, _)| command.eq_ignore_ascii_case(name))
+                    .any(|command| command.name.eq_ignore_ascii_case(name))
             })
     }
 
@@ -2071,7 +2071,7 @@ impl Engine {
                     commands.len(),
                     commands
                         .iter()
-                        .map(|(name, _)| name.as_str())
+                        .map(|command| command.name.as_str())
                         .collect::<Vec<_>>()
                 );
                 if let Some(rt) = self.chat.acp.as_mut() {

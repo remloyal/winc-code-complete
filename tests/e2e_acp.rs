@@ -1148,6 +1148,65 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         slash.to_string().contains("insertcmd:compact"),
         "ACP commands missing from slash palette: {slash}"
     );
+    assert!(
+        slash.to_string().contains("insertcmd:name"),
+        "ACP command with input hint missing: {slash}"
+    );
+    assert!(
+        slash.to_string().contains("args: <name>"),
+        "ACP command input hint missing: {slash}"
+    );
+    assert!(
+        slash.to_string().contains("insertcmd:session"),
+        "ACP command without input missing: {slash}"
+    );
+
+    // Selecting a command with an input hint inserts it and shows the argument bar.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "insertcmd:name" }
+    }))
+    .await;
+    let command_bar = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("\"id\":\"acp_command_bar\"")
+                && text.contains("Input: <name>")
+                && text.contains("\"value\":\"/name \"")
+        })
+        .await;
+    assert!(
+        command_bar.to_string().contains("acp_cmd_cancel"),
+        "command bar cancel missing: {command_bar}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_cmd_cancel" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !msg.to_string().contains("Input: <name>")
+    })
+    .await;
+
+    // Selecting a command without an input hint sends it immediately.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "insertcmd:session" }
+    }))
+    .await;
+    wait_log(&mock_log, &["prompt: /session"]).await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
 
     host.send(json!({
         "jsonrpc": "2.0",

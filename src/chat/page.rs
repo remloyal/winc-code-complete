@@ -50,7 +50,7 @@ pub const MULTILINE_VALUES: &[&str] = &["auto", "always", "never"];
 pub struct AcpView {
     pub modes: Option<crate::acp::SessionModes>,
     pub config_options: Vec<crate::acp::ConfigOption>,
-    pub commands: Vec<(String, String)>,
+    pub commands: Vec<crate::acp::AcpCommand>,
     pub thought: String,
 }
 
@@ -3207,6 +3207,153 @@ fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static
     }
 }
 
+fn acp_command_detail(command: &crate::acp::AcpCommand, locale: UiLocale) -> String {
+    let mut detail = if command.description.trim().is_empty() {
+        match locale {
+            UiLocale::En => "ACP command".to_owned(),
+            UiLocale::Zh => "ACP 命令".to_owned(),
+        }
+    } else {
+        command.description.trim().to_owned()
+    };
+    if let Some(hint) = &command.input_hint {
+        let hint = hint.trim();
+        if hint.is_empty() {
+            detail.push_str(match locale {
+                UiLocale::En => " · takes arguments",
+                UiLocale::Zh => " · 可带参数",
+            });
+        } else {
+            detail.push_str(&match locale {
+                UiLocale::En => format!(" · args: {hint}"),
+                UiLocale::Zh => format!(" · 参数：{hint}"),
+            });
+        }
+    }
+    detail
+}
+
+fn acp_command_row(command: &crate::acp::AcpCommand, locale: UiLocale) -> Value {
+    let detail = acp_command_detail(command, locale);
+    let tooltip = format!("/{} — {detail}", command.name);
+    json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            button(
+                &format!("insertcmd:{}", command.name),
+                &format!("/{}", command.name),
+                false,
+                true,
+                true,
+                &tooltip
+            ),
+            muted_text(&detail)
+        ]
+    })
+}
+
+fn acp_commands_scroll(
+    commands: &[&crate::acp::AcpCommand],
+    locale: UiLocale,
+    max_height: u32,
+) -> Value {
+    let mut rows = Vec::new();
+    for command in commands.iter().take(200) {
+        rows.push(acp_command_row(command, locale));
+    }
+    if commands.len() > 200 {
+        rows.push(muted_text(&match locale {
+            UiLocale::En => format!(
+                "… {} more commands (keep typing to filter)",
+                commands.len() - 200
+            ),
+            UiLocale::Zh => format!("… 另有 {} 个命令（继续输入可筛选）", commands.len() - 200),
+        }));
+    }
+    json!({
+        "type": "box",
+        "id": "slash_panel_acp",
+        "maxHeight": max_height,
+        "gap": 2,
+        "children": rows
+    })
+}
+
+fn active_acp_command<'a>(
+    draft: &str,
+    commands: &'a [crate::acp::AcpCommand],
+) -> Option<&'a crate::acp::AcpCommand> {
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let name = trimmed
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.strip_prefix('/'))?;
+    if name.is_empty() {
+        return None;
+    }
+    commands
+        .iter()
+        .find(|command| command.name.eq_ignore_ascii_case(name))
+}
+
+/// Context bar shown while an ACP command that accepts arguments is in the composer.
+pub fn acp_command_bar(session: &ChatSession, locale: UiLocale) -> Value {
+    let empty = json!({
+        "type": "box",
+        "id": "acp_command_bar",
+        "children": []
+    });
+    let view = acp_view();
+    let Some(command) = view
+        .as_ref()
+        .and_then(|view| active_acp_command(&session.draft, &view.commands))
+    else {
+        return empty;
+    };
+    let Some(hint) = &command.input_hint else {
+        return empty;
+    };
+    let hint = if hint.trim().is_empty() {
+        match locale {
+            UiLocale::En => "arguments",
+            UiLocale::Zh => "参数",
+        }
+    } else {
+        hint.trim()
+    };
+    let detail = acp_command_detail(command, locale);
+    let title = match locale {
+        UiLocale::En => format!("/{} · {detail} · Input: {hint}", command.name),
+        UiLocale::Zh => format!("/{} · {detail} · 输入：{hint}", command.name),
+    };
+    let cancel = match locale {
+        UiLocale::En => "Cancel",
+        UiLocale::Zh => "取消",
+    };
+    json!({
+        "type": "box",
+        "id": "acp_command_bar",
+        "style": "surface",
+        "gap": 4,
+        "children": [
+            json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    muted_text(&title),
+                    button("acp_cmd_cancel", cancel, false, true, true, cancel)
+                ]
+            })
+        ]
+    })
+}
+
 /// Command palette / `/help` card shown above the composer. The node always exists (with id
 /// `slash_panel`) so `winc/update` can refresh it on each input event.
 pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
@@ -3228,7 +3375,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     let acp_commands = acp_view().map(|view| view.commands).unwrap_or_default();
     let acp_names: Vec<String> = acp_commands
         .iter()
-        .map(|(name, _)| name.to_ascii_lowercase())
+        .map(|command| command.name.to_ascii_lowercase())
         .collect();
     let builtins: Vec<(&'static str, &'static str)> = builtin_command_descriptions(locale)
         .into_iter()
@@ -3255,33 +3402,12 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
             UiLocale::Zh => "斜杠命令",
         }));
         if !acp_commands.is_empty() {
-            children.push(bold_text(match locale {
-                UiLocale::En => "ACP commands",
-                UiLocale::Zh => "ACP 命令",
+            children.push(bold_text(&match locale {
+                UiLocale::En => format!("ACP commands ({})", acp_commands.len()),
+                UiLocale::Zh => format!("ACP 命令（{}）", acp_commands.len()),
             }));
-            for (name, description) in &acp_commands {
-                let label = if description.trim().is_empty() {
-                    format!("/{name}")
-                } else {
-                    format!("/{name} — {}", description.trim())
-                };
-                children.push(json!({
-                    "type": "box",
-                    "direction": "row",
-                    "gap": 6,
-                    "children": [
-                        button(
-                            &format!("insertcmd:{name}"),
-                            &format!("/{name}"),
-                            false,
-                            true,
-                            true,
-                            &label
-                        ),
-                        muted_text(&label)
-                    ]
-                }));
-            }
+            let refs = acp_commands.iter().collect::<Vec<_>>();
+            children.push(acp_commands_scroll(&refs, locale, 320));
         }
         for (name, description) in &builtins {
             children.push(json!({
@@ -3376,61 +3502,19 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
         }));
     } else {
         let query = draft.to_ascii_lowercase();
-        let mut shown = 0usize;
         let acp_matching = acp_commands
             .iter()
-            .filter(|(name, _)| format!("/{name}").starts_with(&query))
-            .count();
-        let mut acp_shown = 0usize;
-        for (name, description) in &acp_commands {
-            let full = format!("/{name}");
-            if !full.starts_with(&query) {
-                continue;
-            }
-            if shown >= 12 {
-                break;
-            }
-            shown += 1;
-            acp_shown += 1;
-            let description = if description.trim().is_empty() {
-                match locale {
-                    UiLocale::En => "ACP command",
-                    UiLocale::Zh => "ACP 命令",
-                }
-            } else {
-                description.as_str()
-            };
-            children.push(json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 6,
-                "children": [
-                    button(
-                        &format!("insertcmd:{name}"),
-                        &full,
-                        false,
-                        true,
-                        true,
-                        description
-                    ),
-                    muted_text(description)
-                ]
-            }));
-        }
-        if acp_matching > acp_shown {
+            .filter(|command| format!("/{}", command.name).starts_with(&query))
+            .collect::<Vec<_>>();
+        let acp_count = acp_matching.len();
+        if !acp_matching.is_empty() {
             children.push(muted_text(&match locale {
-                UiLocale::En => {
-                    format!(
-                        "… {} more matching ACP commands (keep typing to filter)",
-                        acp_matching - acp_shown
-                    )
-                }
-                UiLocale::Zh => format!(
-                    "… 另有 {} 个匹配的 ACP 命令（继续输入可筛选）",
-                    acp_matching - acp_shown
-                ),
+                UiLocale::En => format!("ACP commands ({acp_count})"),
+                UiLocale::Zh => format!("ACP 命令（{acp_count}）"),
             }));
+            children.push(acp_commands_scroll(&acp_matching, locale, 300));
         }
+        let mut shown = 0usize;
         for (name, description) in &session.custom_command_entries {
             if acp_names
                 .iter()
@@ -3527,7 +3611,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 ]
             }));
         }
-        if shown == 0 {
+        if shown == 0 && acp_matching.is_empty() {
             children.push(muted_text(match locale {
                 UiLocale::En => "No matching commands",
                 UiLocale::Zh => "没有匹配的命令",
@@ -3790,6 +3874,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
 
     children.push(slash_panel_node(session, locale));
     children.push(mention_panel_node(session, opts.workspace_root, locale));
+    children.push(acp_command_bar(session, locale));
 
     let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
     let placeholder = if acp_command_count > 0 {
@@ -4686,8 +4771,21 @@ mod tests {
                 },
             ],
             commands: vec![
-                ("review".into(), "Review changes".into()),
-                ("test".into(), "Run tests".into()),
+                crate::acp::AcpCommand {
+                    name: "review".into(),
+                    description: "Review changes".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "test".into(),
+                    description: "Run tests".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "name".into(),
+                    description: "Set session display name".into(),
+                    input_hint: Some("<name>".into()),
+                },
             ],
             thought: "Checking the files".into(),
         }));
@@ -4744,6 +4842,23 @@ mod tests {
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
         assert!(text.contains("insertcmd:review"), "{text}");
         assert!(text.contains("insertcmd:test"), "{text}");
+        assert!(text.contains("slash_panel_acp"), "{text}");
+        assert!(text.contains("maxHeight"), "{text}");
+
+        // Selecting a command with an input hint shows the argument bar; commands without one
+        // do not show the bar.
+        s.draft = "/name ".into();
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"acp_command_bar\""), "{text}");
+        assert!(
+            text.contains("args: <name>") || text.contains("Input: <name>"),
+            "{text}"
+        );
+        assert!(text.contains("acp_cmd_cancel"), "{text}");
+        s.draft = "/review".into();
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(!text.contains("Input: <name>"), "{text}");
+        assert!(!text.contains("args: <name>"), "{text}");
         set_acp_view(None);
     }
 
@@ -4810,9 +4925,21 @@ mod tests {
                 },
             ],
             commands: vec![
-                ("compact".into(), "Compact agent session context".into()),
-                ("test".into(), "Run agent tests".into()),
-                ("export".into(), "Export agent session".into()),
+                crate::acp::AcpCommand {
+                    name: "compact".into(),
+                    description: "Compact agent session context".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "test".into(),
+                    description: "Run agent tests".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "export".into(),
+                    description: "Export agent session".into(),
+                    input_hint: None,
+                },
             ],
             thought: String::new(),
         }));

@@ -650,6 +650,58 @@ pub struct ConfigOption {
     pub options: Vec<ConfigValue>,
 }
 
+/// A slash command advertised by the ACP agent (`available_commands_update`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpCommand {
+    pub name: String,
+    pub description: String,
+    /// Present when the command accepts unstructured text input; the string is the agent's hint.
+    pub input_hint: Option<String>,
+}
+
+/// Reads the `availableCommands` array of an `available_commands_update`.
+pub fn available_commands(value: &Value) -> Vec<AcpCommand> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)?
+                .trim()
+                .trim_start_matches('/');
+            if name.is_empty() {
+                return None;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let input_hint = item.get("input").and_then(|input| {
+                if input.is_null() {
+                    return None;
+                }
+                if let Some(hint) = input.get("hint").and_then(Value::as_str) {
+                    return Some(hint.trim().to_owned());
+                }
+                input
+                    .as_str()
+                    .map(|hint| hint.trim().to_owned())
+                    .or(Some(String::new()))
+            });
+            Some(AcpCommand {
+                name: name.to_owned(),
+                description,
+                input_hint,
+            })
+        })
+        .collect()
+}
+
 /// Reads the select and boolean entries of a `configOptions` array.
 pub fn config_options(value: &Value) -> Vec<ConfigOption> {
     value
@@ -818,7 +870,7 @@ pub enum Update {
     Thought(String),
     Tool(ToolReport),
     Plan(Vec<(String, String)>),
-    Commands(Vec<(String, String)>),
+    Commands(Vec<AcpCommand>),
     ConfigOptions(Vec<ConfigOption>),
     Mode(String),
     Usage(AcpUsage),
@@ -981,32 +1033,9 @@ pub fn update(update: &Value) -> Update {
             .filter(|id| !id.trim().is_empty())
             .map_or(Update::Ignored, |id| Update::Mode(id.to_owned())),
         Some("usage_update") => Update::Usage(usage_report(update)),
-        Some("available_commands_update") => Update::Commands(
-            update
-                .get("availableCommands")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|item| {
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)?
-                                .trim()
-                                .trim_start_matches('/');
-                            (!name.is_empty()).then(|| {
-                                (
-                                    name.to_owned(),
-                                    item.get("description")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                )
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
+        Some("available_commands_update") => {
+            Update::Commands(available_commands(&update["availableCommands"]))
+        }
         _ => Update::Ignored,
     }
 }
@@ -1758,7 +1787,13 @@ pub fn run_mock_agent() {
                                 { "name": "review", "description": "Review current changes" },
                                 { "name": "test", "description": "Run the test suite" },
                                 { "name": "compact", "description": "Compact agent session context" },
-                                { "name": "export", "description": "Export agent session" }
+                                { "name": "export", "description": "Export agent session" },
+                                { "name": "session", "description": "Show session stats" },
+                                {
+                                    "name": "name",
+                                    "description": "Set session display name",
+                                    "input": { "hint": "<name>" }
+                                }
                             ]
                         }),
                     );
@@ -2281,9 +2316,27 @@ mod tests {
         assert_eq!(
             update(&json!({
                 "sessionUpdate": "available_commands_update",
-                "availableCommands": [{ "name": "review", "description": "Review" }]
+                "availableCommands": [
+                    { "name": "review", "description": "Review" },
+                    {
+                        "name": "name",
+                        "description": "Set session display name",
+                        "input": { "hint": "<name>" }
+                    }
+                ]
             })),
-            Update::Commands(vec![("review".into(), "Review".into())])
+            Update::Commands(vec![
+                AcpCommand {
+                    name: "review".into(),
+                    description: "Review".into(),
+                    input_hint: None,
+                },
+                AcpCommand {
+                    name: "name".into(),
+                    description: "Set session display name".into(),
+                    input_hint: Some("<name>".into()),
+                },
+            ])
         );
         let Update::ConfigOptions(options) = update(&json!({
             "sessionUpdate": "config_option_update",

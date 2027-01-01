@@ -43,7 +43,7 @@ pub struct AcpSessionBackup {
     pub session_id: Option<String>,
     pub modes: Option<crate::acp::SessionModes>,
     pub config_options: Vec<crate::acp::ConfigOption>,
-    pub commands: Vec<(String, String)>,
+    pub commands: Vec<crate::acp::AcpCommand>,
     pub usage: Option<crate::acp::AcpUsage>,
     pub thought: String,
     pub messages: Vec<crate::chat::session::ChatMessage>,
@@ -65,7 +65,7 @@ pub struct AcpRuntime {
     /// Select config options reported by the session.
     pub config_options: Vec<crate::acp::ConfigOption>,
     /// Commands reported by `available_commands_update`.
-    pub commands: Vec<(String, String)>,
+    pub commands: Vec<crate::acp::AcpCommand>,
     /// Current streaming thought text from `agent_thought_chunk`.
     pub thought: String,
     /// Latest token usage reported by `usage_update`.
