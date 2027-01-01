@@ -1266,6 +1266,7 @@ fn quote_cmd_arg(arg: &str) -> String {
 #[derive(Debug)]
 pub enum AcpEvent {
     Incoming {
+        conn_id: u64,
         incoming: Incoming,
     },
     /// The agent answered `initialize` with its capabilities and sign-in methods.

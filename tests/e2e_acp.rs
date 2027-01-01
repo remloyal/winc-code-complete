@@ -1049,6 +1049,22 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     })
     .await;
 
+    // Entering Agent mode prewarms the ACP session so model/mode options are available
+    // in the composer before the first prompt is sent.
+    let prewarmed = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "acp_mode").is_some()
+                && find_node(nodes, "acp_config:model").is_some()
+        })
+        .await;
+    let prewarmed_text = prewarmed.to_string();
+    assert!(
+        !prewarmed_text.contains("Hello from ACP."),
+        "prewarm should not send a prompt: {prewarmed_text}"
+    );
+
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/submit",

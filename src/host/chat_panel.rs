@@ -884,6 +884,7 @@ impl Engine {
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
+                self.prewarm_acp();
             }
             "clear" => {
                 if busy {
@@ -900,6 +901,7 @@ impl Engine {
                 page::set_chat_search(false, String::new());
                 self.set_chat_input("");
                 self.render_chat_full();
+                self.prewarm_acp();
             }
             "history" => {
                 if busy {
@@ -992,6 +994,9 @@ impl Engine {
                 self.chat.session.last_error = None;
                 self.chat.session.notice = None;
                 self.render_chat_full();
+                if self.chat.agent_mode {
+                    self.prewarm_acp();
+                }
             }
             "attach" => {
                 if !busy {
@@ -1680,6 +1685,7 @@ impl Engine {
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
+                self.prewarm_acp();
             }
             page::NewMenuAction::NewAcpChat => {
                 if busy {
@@ -1695,6 +1701,7 @@ impl Engine {
                 self.set_chat_input("");
                 self.render_chat_full();
                 self.focus_chat_input();
+                self.prewarm_acp();
             }
             page::NewMenuAction::UseBuiltinAgent => {
                 if busy {
@@ -3047,6 +3054,7 @@ impl Engine {
                     UiLocale::Zh => "已保存页面设置。".to_owned(),
                 });
                 self.render_chat_full();
+                self.prewarm_acp();
             }
             Err(err) => {
                 self.chat.settings_mode = false;
@@ -3311,6 +3319,7 @@ impl Engine {
                 }
                 self.render_chat_full();
                 self.focus_chat_input();
+                self.prewarm_acp();
             }
             Err(err) => {
                 self.chat.session.last_error = Some(format!("Could not switch agent: {err}"));
@@ -3426,13 +3435,23 @@ impl Engine {
                 .unwrap_or_else(|| std::path::Path::new("")),
         );
         let acp_menu = self.acp_menu_view();
-        let reasoning_levels = self.active_reasoning_levels();
+        let acp_agent_mode =
+            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+        let reasoning_levels = if acp_agent_mode {
+            Vec::new()
+        } else {
+            self.active_reasoning_levels()
+        };
         let reasoning_effort = self.chat.reasoning_effort.as_deref().filter(|effort| {
             reasoning_levels
                 .iter()
                 .any(|level| level.api_value == *effort)
         });
-        let (quick_models, quick_model_index) = self.quick_model_state();
+        let (quick_models, quick_model_index) = if acp_agent_mode {
+            (Vec::new(), 0)
+        } else {
+            self.quick_model_state()
+        };
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -4791,6 +4810,7 @@ impl Engine {
         self.chat.pending_apply_target = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
+        self.chat.acp_pending_prompt = None;
         let stopped = self.chat.session.stop_stream();
         if stopped || was_active {
             self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);

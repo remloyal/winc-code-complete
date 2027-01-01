@@ -3284,6 +3284,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
     let acp = if opts.agent_mode { acp_view() } else { None };
+    let mut acp_controls = Vec::new();
 
     if !session.attached.is_empty() || !session.attached_images.is_empty() {
         let mut chips = Vec::new();
@@ -3361,8 +3362,9 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             .collect::<Vec<_>>();
         configs.sort_by_key(|option| match option.category.as_deref() {
             Some("model") => 0,
-            Some("mode") => 1,
-            _ => 2,
+            Some("thought_level") => 1,
+            Some("mode") => 2,
+            _ => 3,
         });
         configs.truncate(4);
         for option in configs {
@@ -3403,16 +3405,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             select["disabled"] = json!(session.streaming);
             controls.push(select);
         }
-        if !controls.is_empty() {
-            let mut row = vec![muted_text("ACP")];
-            row.extend(controls);
-            children.push(json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 4,
-                "children": row
-            }));
-        }
+        acp_controls = controls;
         if !view.commands.is_empty() {
             let mut buttons = Vec::new();
             for (name, description) in view.commands.iter().take(8) {
@@ -3592,76 +3585,80 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     );
     mode_button["disabled"] = json!(session.streaming);
     actions.push(mode_button);
-    if opts.quick_models.len() > 1 {
-        let options: Vec<Value> = opts
-            .quick_models
-            .iter()
-            .map(|choice| {
-                json!({
-                    "label": choice.label,
-                    "group": choice.profile_name,
-                    "note": choice.model_id
+    let has_acp_controls = !acp_controls.is_empty();
+    actions.append(&mut acp_controls);
+    if !has_acp_controls {
+        if opts.quick_models.len() > 1 {
+            let options: Vec<Value> = opts
+                .quick_models
+                .iter()
+                .map(|choice| {
+                    json!({
+                        "label": choice.label,
+                        "group": choice.profile_name,
+                        "note": choice.model_id
+                    })
                 })
-            })
-            .collect();
-        let mut quick_select = json!({
-            "type": "select",
-            "id": "quick_model",
-            "kind": "dropdown",
-            "options": options,
-            "value": opts.quick_model_index.min(opts.quick_models.len() - 1),
-            "compact": true,
-            "opens": "up",
-            "tooltip": match locale {
-                UiLocale::En => "Quick switch model / provider",
-                UiLocale::Zh => "快速切换模型 / 服务商",
-            }
-        });
-        quick_select["disabled"] = json!(session.streaming);
-        actions.push(quick_select);
-    }
-    if !opts.reasoning_levels.is_empty() {
-        let default_label = match locale {
-            UiLocale::En => "Reasoning: default".to_owned(),
-            UiLocale::Zh => "推理：默认".to_owned(),
-        };
-        let mut labels = vec![default_label];
-        for level in opts.reasoning_levels {
-            let tier = level.tier.trim();
-            let tier = if tier.is_empty() {
-                level.api_value.trim()
-            } else {
-                tier
-            };
-            let tier = if tier.is_empty() { "?" } else { tier };
-            labels.push(match locale {
-                UiLocale::En => format!("Reasoning: {tier}"),
-                UiLocale::Zh => format!("推理：{tier}"),
-            });
-        }
-        let selected = opts
-            .reasoning_effort
-            .and_then(|effort| {
-                opts.reasoning_levels
-                    .iter()
-                    .position(|level| level.api_value == effort)
-            })
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let mut reasoning_select = select_control(
-            "reasoning_effort",
-            labels,
-            selected,
-            true,
-            match locale {
-                UiLocale::En => {
-                    "Reasoning effort sent to the model API (default omits reasoning_effort)"
+                .collect();
+            let mut quick_select = json!({
+                "type": "select",
+                "id": "quick_model",
+                "kind": "dropdown",
+                "options": options,
+                "value": opts.quick_model_index.min(opts.quick_models.len() - 1),
+                "compact": true,
+                "opens": "up",
+                "tooltip": match locale {
+                    UiLocale::En => "Quick switch model / provider",
+                    UiLocale::Zh => "快速切换模型 / 服务商",
                 }
-                UiLocale::Zh => "发送给模型 API 的推理等级（默认不传 reasoning_effort）",
-            },
-        );
-        reasoning_select["disabled"] = json!(session.streaming);
-        actions.push(reasoning_select);
+            });
+            quick_select["disabled"] = json!(session.streaming);
+            actions.push(quick_select);
+        }
+        if !opts.reasoning_levels.is_empty() {
+            let default_label = match locale {
+                UiLocale::En => "Reasoning: default".to_owned(),
+                UiLocale::Zh => "推理：默认".to_owned(),
+            };
+            let mut labels = vec![default_label];
+            for level in opts.reasoning_levels {
+                let tier = level.tier.trim();
+                let tier = if tier.is_empty() {
+                    level.api_value.trim()
+                } else {
+                    tier
+                };
+                let tier = if tier.is_empty() { "?" } else { tier };
+                labels.push(match locale {
+                    UiLocale::En => format!("Reasoning: {tier}"),
+                    UiLocale::Zh => format!("推理：{tier}"),
+                });
+            }
+            let selected = opts
+                .reasoning_effort
+                .and_then(|effort| {
+                    opts.reasoning_levels
+                        .iter()
+                        .position(|level| level.api_value == effort)
+                })
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let mut reasoning_select = select_control(
+                "reasoning_effort",
+                labels,
+                selected,
+                true,
+                match locale {
+                    UiLocale::En => {
+                        "Reasoning effort sent to the model API (default omits reasoning_effort)"
+                    }
+                    UiLocale::Zh => "发送给模型 API 的推理等级（默认不传 reasoning_effort）",
+                },
+            );
+            reasoning_select["disabled"] = json!(session.streaming);
+            actions.push(reasoning_select);
+        }
     }
     if let Some(policy) = opts.approval_policy {
         let mut policy_select = select_control(
@@ -4325,12 +4322,23 @@ mod tests {
         s.streaming = true;
         let mut opts = base_opts("ACP · Claude", UiLocale::En);
         opts.agent_mode = true;
+        let quick = vec![QuickModelChoice {
+            profile_id: "p1".into(),
+            profile_name: "Service".into(),
+            model_id: "m1".into(),
+            label: "Model 1".into(),
+        }];
+        let levels = vec![ReasoningLevel::from_tier("high")];
+        opts.quick_models = &quick;
+        opts.reasoning_levels = &levels;
         let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
         assert!(text.contains("\"id\":\"acp_mode\""), "{text}");
         assert!(text.contains("\"options\":[\"Ask\",\"Code\"]"), "{text}");
         assert!(text.contains("\"id\":\"acp_config:model\""), "{text}");
         assert!(text.contains("\"value\":1"), "{text}");
         assert!(text.contains("\"id\":\"acp_config:fast\""), "{text}");
+        assert!(!text.contains("\"id\":\"quick_model\""), "{text}");
+        assert!(!text.contains("\"id\":\"reasoning_effort\""), "{text}");
         assert!(text.contains("insertcmd:review"), "{text}");
         assert!(text.contains("insertcmd:test"), "{text}");
         assert!(text.contains("\"id\":\"acp_thought\""), "{text}");

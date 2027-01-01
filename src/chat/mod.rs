@@ -52,6 +52,8 @@ pub struct AcpSessionBackup {
 /// A running external ACP agent process bound to the current conversation.
 pub struct AcpRuntime {
     pub conn: Arc<crate::acp::Connection>,
+    /// Monotonic id of this connection; used to ignore stale events from replaced agents.
+    pub conn_id: u64,
     pub session_id: Option<String>,
     /// Capabilities reported by `initialize`.
     pub capabilities: crate::acp::Capabilities,
@@ -343,6 +345,12 @@ pub struct ChatRuntime {
     pub acp_prompt_blocks: Option<Vec<Value>>,
     /// Prompt blocks of the last ACP turn that failed with an authentication error.
     pub acp_auth_retry: Option<Vec<Value>>,
+    /// Sequence id of an in-flight ACP prewarm/session setup (no prompt yet).
+    pub acp_prewarm_seq: Option<u64>,
+    /// Prompt waiting for the in-flight ACP session setup to finish.
+    pub acp_pending_prompt: Option<(u64, Vec<Value>)>,
+    /// Next connection id assigned to a spawned ACP agent process.
+    pub next_acp_conn_id: u64,
 }
 
 impl Default for ChatRuntime {
@@ -398,6 +406,9 @@ impl Default for ChatRuntime {
             acp_resume_candidate: None,
             acp_prompt_blocks: None,
             acp_auth_retry: None,
+            acp_prewarm_seq: None,
+            acp_pending_prompt: None,
+            next_acp_conn_id: 0,
         }
     }
 }

@@ -466,7 +466,7 @@ fn filter_acp_prompt_blocks(
         .collect()
 }
 
-/// Creates a session on an initialized connection and sends the prompt.
+/// Creates a session on an initialized connection and optionally sends a prompt.
 #[allow(clippy::too_many_arguments)]
 fn acp_session_and_prompt(
     conn: Arc<Connection>,
@@ -474,7 +474,7 @@ fn acp_session_and_prompt(
     seq: u64,
     cwd: String,
     mcp_servers: Vec<Value>,
-    blocks: Vec<Value>,
+    blocks: Option<Vec<Value>>,
     capabilities: crate::acp::Capabilities,
     auth_methods: Vec<crate::acp::AuthMethod>,
     resume: Option<crate::chat::AcpResumeCandidate>,
@@ -555,16 +555,18 @@ fn acp_session_and_prompt(
         });
         Ok(session_id)
     })();
-    let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
     match started {
         Ok(session_id) => {
-            let result = conn.request(
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": blocks }),
-            );
-            let _ = worker_tx.send(WorkerEvent::Acp {
-                event: AcpEvent::PromptDone { seq, result },
-            });
+            if let Some(blocks) = blocks {
+                let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
+                let result = conn.request(
+                    "session/prompt",
+                    json!({ "sessionId": session_id, "prompt": blocks }),
+                );
+                let _ = worker_tx.send(WorkerEvent::Acp {
+                    event: AcpEvent::PromptDone { seq, result },
+                });
+            }
         }
         Err(err) => {
             let _ = worker_tx.send(WorkerEvent::Acp {
@@ -598,6 +600,8 @@ impl Engine {
         self.chat.acp_resume_candidate = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
+        self.chat.acp_prewarm_seq = None;
+        self.chat.acp_pending_prompt = None;
         page::set_chat_search(false, String::new());
         cleanup_all_terminals();
         page::set_acp_view(None);
@@ -641,6 +645,8 @@ impl Engine {
         self.chat.pending_apply_target = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
+        self.chat.acp_prewarm_seq = None;
+        self.chat.acp_pending_prompt = None;
         self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.thought.clear();
@@ -1027,14 +1033,55 @@ impl Engine {
         self.start_acp_prompt(seq, blocks)
     }
 
-    /// Sends a prompt to the ACP agent, starting it (and a new session) on first use.
-    pub(super) fn start_acp_prompt(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
+    fn acp_setup_failed(&mut self, is_prompt: bool, message: String) {
+        if is_prompt {
+            self.chat.acp_prompt_blocks = None;
+            self.finish_chat_error(message);
+        } else {
+            self.chat.acp_prewarm_seq = None;
+            self.chat.acp_pending_prompt = None;
+            self.chat.session.notice = Some(message);
+            if self.chat.open {
+                self.render_chat_full();
+            }
+        }
+    }
+
+    fn send_acp_prompt_on_session(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
+        let Some((session_id, conn, capabilities)) = self.chat.acp.as_ref().and_then(|rt| {
+            rt.session_id
+                .as_ref()
+                .map(|session_id| (session_id.clone(), rt.conn.clone(), rt.capabilities.clone()))
+        }) else {
+            return false;
+        };
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.thought.clear();
+        }
+        self.sync_acp_view();
+        let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
+        let worker_tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = conn.request(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": blocks }),
+            );
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                event: AcpEvent::PromptDone { seq, result },
+            });
+        });
+        true
+    }
+
+    /// Starts the ACP connection / session setup and optionally sends the first prompt.
+    fn spawn_acp_session_setup(&mut self, seq: u64, blocks: Option<Vec<Value>>) -> bool {
+        let is_prompt = blocks.is_some();
         let Some(command) = self.config.acp_command_line() else {
             let message = self.acp_text(
                 "ACP agent command is not configured (set acpAgent or acpCommand in plugin settings).",
                 "未配置 ACP agent 命令（请在插件设置中选择 acpAgent 或填写 acpCommand）。",
             );
-            self.finish_chat_error(message);
+            self.acp_setup_failed(is_prompt, message);
             return false;
         };
         let cwd = self
@@ -1047,43 +1094,41 @@ impl Engine {
                     .map(|dir| dir.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| ".".to_owned());
-        self.chat.acp_prompt_blocks = Some(blocks.clone());
-        self.chat.acp_auth_retry = None;
-
         if self.chat.acp.is_none() {
             let mcp_servers = self.acp_workspace_mcp_servers();
             let resume_candidate = self.chat.acp_resume_candidate.take();
             let launch = match launch_for_command(&command) {
                 Ok(launch) => launch,
                 Err(err) => {
-                    self.chat.acp_prompt_blocks = None;
                     let message = match self.locale {
                         UiLocale::En => format!("Invalid ACP agent command: {err}"),
                         UiLocale::Zh => format!("ACP agent 命令无效：{err}"),
                     };
-                    self.finish_chat_error(message);
+                    self.acp_setup_failed(is_prompt, message);
                     return false;
                 }
             };
             let worker_tx = self.worker_tx.clone();
+            self.chat.next_acp_conn_id = self.chat.next_acp_conn_id.wrapping_add(1);
+            let conn_id = self.chat.next_acp_conn_id;
             let conn = match Connection::spawn(&launch, &cwd, move |incoming| {
                 let _ = worker_tx.send(WorkerEvent::Acp {
-                    event: AcpEvent::Incoming { incoming },
+                    event: AcpEvent::Incoming { conn_id, incoming },
                 });
             }) {
                 Ok(conn) => conn,
                 Err(err) => {
-                    self.chat.acp_prompt_blocks = None;
                     let message = match self.locale {
                         UiLocale::En => format!("Could not start ACP agent `{command}`: {err}"),
                         UiLocale::Zh => format!("无法启动 ACP agent `{command}`：{err}"),
                     };
-                    self.finish_chat_error(message);
+                    self.acp_setup_failed(is_prompt, message);
                     return false;
                 }
             };
             self.chat.acp = Some(AcpRuntime {
                 conn: conn.clone(),
+                conn_id,
                 session_id: None,
                 capabilities: crate::acp::Capabilities::default(),
                 auth_methods: Vec::new(),
@@ -1149,33 +1194,21 @@ impl Engine {
                     resume_candidate,
                 );
             });
-            self.chat.session.notice =
-                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
-            self.render_chat_full();
-            return true;
-        }
-
-        let Some((session_id, conn, capabilities, auth_methods)) =
-            self.chat.acp.as_ref().map(|rt| {
+        } else {
+            let Some((conn, capabilities, auth_methods)) = self.chat.acp.as_ref().map(|rt| {
                 (
-                    rt.session_id.clone(),
                     rt.conn.clone(),
                     rt.capabilities.clone(),
                     rt.auth_methods.clone(),
                 )
-            })
-        else {
-            return false;
-        };
-        let Some(session_id) = session_id else {
+            }) else {
+                return false;
+            };
             let mcp_servers = self.acp_workspace_mcp_servers();
             if let Some(rt) = self.chat.acp.as_mut() {
                 rt.thought.clear();
             }
             self.sync_acp_view();
-            self.chat.session.notice =
-                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
-            self.render_chat_full();
             let worker_tx = self.worker_tx.clone();
             std::thread::spawn(move || {
                 acp_session_and_prompt(
@@ -1190,24 +1223,71 @@ impl Engine {
                     None,
                 );
             });
-            return true;
-        };
-        if let Some(rt) = self.chat.acp.as_mut() {
-            rt.thought.clear();
         }
-        self.sync_acp_view();
-        let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
-        let worker_tx = self.worker_tx.clone();
-        std::thread::spawn(move || {
-            let result = conn.request(
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": blocks }),
-            );
-            let _ = worker_tx.send(WorkerEvent::Acp {
-                event: AcpEvent::PromptDone { seq, result },
-            });
-        });
+        self.chat.session.notice =
+            Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
+        self.render_chat_full();
         true
+    }
+
+    /// Connects to the configured ACP agent and creates a session before the first prompt so
+    /// model/mode/configOptions are available in the composer.
+    pub(super) fn prewarm_acp(&mut self) {
+        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        {
+            return;
+        }
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || self.chat.acp_prewarm_seq.is_some()
+        {
+            return;
+        }
+        if self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.session_id.is_some())
+            || self.config.acp_command_line().is_none()
+        {
+            return;
+        }
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        self.chat.acp_prewarm_seq = Some(seq);
+        if !self.spawn_acp_session_setup(seq, None) {
+            self.chat.acp_prewarm_seq = None;
+        }
+    }
+
+    /// Sends a prompt to the ACP agent, starting it (and a new session) on first use.
+    pub(super) fn start_acp_prompt(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
+        self.chat.acp_prompt_blocks = Some(blocks.clone());
+        self.chat.acp_auth_retry = None;
+        if self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.session_id.is_some())
+        {
+            if self.send_acp_prompt_on_session(seq, blocks) {
+                return true;
+            }
+            self.chat.acp_prompt_blocks = None;
+            let message =
+                self.acp_text("No ACP session is available.", "当前没有可用的 ACP 会话。");
+            self.finish_chat_error(message);
+            return false;
+        }
+        if self.chat.acp_prewarm_seq.is_some() {
+            self.chat.acp_pending_prompt = Some((seq, blocks));
+            self.chat.session.notice =
+                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
+            self.render_chat_full();
+            return true;
+        }
+        self.spawn_acp_session_setup(seq, Some(blocks))
     }
 
     pub fn chat_acp_event(&mut self, event: AcpEvent) {
@@ -1217,10 +1297,17 @@ impl Engine {
                 capabilities,
                 auth_methods,
             } => {
-                if seq == self.chat.stream_seq {
+                let is_prewarm = self.chat.acp_prewarm_seq == Some(seq);
+                if seq == self.chat.stream_seq || is_prewarm {
                     if let Some(rt) = self.chat.acp.as_mut() {
                         rt.capabilities = capabilities;
                         rt.auth_methods = auth_methods;
+                    }
+                    if is_prewarm {
+                        self.sync_acp_view();
+                        if self.chat.open {
+                            self.render_chat_full();
+                        }
                     }
                 }
             }
@@ -1232,7 +1319,8 @@ impl Engine {
                 modes,
                 config_options,
             } => {
-                if seq == self.chat.stream_seq {
+                let is_prewarm = self.chat.acp_prewarm_seq == Some(seq);
+                if seq == self.chat.stream_seq || is_prewarm {
                     if let Some(rt) = self.chat.acp.as_mut() {
                         rt.session_id = Some(session_id);
                         rt.capabilities = capabilities;
@@ -1241,9 +1329,33 @@ impl Engine {
                         rt.config_options = config_options;
                         rt.usage = None;
                     }
+                    if is_prewarm {
+                        self.chat.acp_prewarm_seq = None;
+                    }
                     self.sync_acp_view();
-                    if self.chat.session.streaming {
+                    if is_prewarm {
+                        if let Some((pseq, pblocks)) = self.chat.acp_pending_prompt.take() {
+                            if pseq == self.chat.stream_seq && self.chat.session.streaming {
+                                self.chat.session.notice = None;
+                                if self.send_acp_prompt_on_session(pseq, pblocks) {
+                                    if self.chat.open {
+                                        self.render_chat_full();
+                                    }
+                                    return;
+                                }
+                                let message = self.acp_text(
+                                    "No ACP session is available.",
+                                    "当前没有可用的 ACP 会话。",
+                                );
+                                self.finish_chat_error(message);
+                                return;
+                            }
+                        }
                         self.chat.session.notice = None;
+                    } else if self.chat.session.streaming {
+                        self.chat.session.notice = None;
+                    }
+                    if self.chat.open {
                         self.render_chat_full();
                     }
                 }
@@ -1251,19 +1363,67 @@ impl Engine {
             AcpEvent::PromptDone { seq, result } => self.acp_prompt_done(seq, result),
             AcpEvent::ControlDone { kind, result } => self.acp_control_done(kind, result),
             AcpEvent::ListDone { result, append } => self.acp_list_done(result, append),
-            AcpEvent::Incoming { incoming } => match incoming {
-                Incoming::Notification { method, params } => {
-                    self.acp_notification(&method, &params);
+            AcpEvent::Incoming { conn_id, incoming } => {
+                let current = self.chat.acp.as_ref().map(|rt| rt.conn_id);
+                if current != Some(conn_id) {
+                    return;
                 }
-                Incoming::Request { id, method, params } => {
-                    self.acp_request(id, &method, &params);
+                match incoming {
+                    Incoming::Notification { method, params } => {
+                        self.acp_notification(&method, &params);
+                    }
+                    Incoming::Request { id, method, params } => {
+                        self.acp_request(id, &method, &params);
+                    }
+                    Incoming::Closed => self.acp_closed(),
                 }
-                Incoming::Closed => self.acp_closed(),
-            },
+            }
         }
     }
 
     fn acp_prompt_done(&mut self, seq: u64, result: Result<Value, AcpError>) {
+        if self.chat.acp_prewarm_seq == Some(seq) {
+            self.chat.acp_prewarm_seq = None;
+            let pending = self.chat.acp_pending_prompt.take();
+            if let Err(err) = result {
+                if let Some((pseq, _)) = pending {
+                    if pseq == self.chat.stream_seq && self.chat.session.streaming {
+                        let attempted = self.chat.acp_prompt_blocks.take();
+                        if auth_error(&err) {
+                            if self.chat.acp.is_some() {
+                                self.chat.acp_auth_retry = attempted;
+                            }
+                            self.chat.session.notice = Some(self.acp_auth_hint());
+                        }
+                        let message = match self.locale {
+                            UiLocale::En => {
+                                format!("ACP agent error ({}): {}", err.code, err.message)
+                            }
+                            UiLocale::Zh => {
+                                format!("ACP agent 错误（{}）：{}", err.code, err.message)
+                            }
+                        };
+                        self.finish_chat_error(message);
+                        return;
+                    }
+                }
+                self.chat.session.notice = Some(if auth_error(&err) {
+                    self.acp_auth_hint()
+                } else {
+                    match self.locale {
+                        UiLocale::En => format!("ACP agent error ({}): {}", err.code, err.message),
+                        UiLocale::Zh => {
+                            format!("ACP agent 错误（{}）：{}", err.code, err.message)
+                        }
+                    }
+                });
+            }
+            self.sync_acp_view();
+            if self.chat.open {
+                self.render_chat_full();
+            }
+            return;
+        }
         if seq != self.chat.stream_seq || !self.chat.session.streaming {
             return;
         }
@@ -1348,6 +1508,7 @@ impl Engine {
 
     fn acp_control_done(&mut self, kind: crate::acp::ControlKind, result: Result<Value, AcpError>) {
         use crate::acp::ControlKind;
+        let mut start_prewarm = false;
         match kind {
             ControlKind::SetMode(mode_id) => match result {
                 Ok(value) => {
@@ -1408,6 +1569,9 @@ impl Engine {
                         (UiLocale::Zh, false) => format!("ACP 认证完成：{method_id}"),
                     };
                     self.chat.session.notice = Some(message);
+                    if !retried {
+                        start_prewarm = true;
+                    }
                 }
                 Err(err) => self.acp_control_failed("authenticate", &err),
             },
@@ -1458,6 +1622,9 @@ impl Engine {
         self.sync_acp_view();
         if self.chat.open {
             self.render_chat_full();
+        }
+        if start_prewarm {
+            self.prewarm_acp();
         }
     }
 
@@ -2169,6 +2336,7 @@ impl Engine {
         page::set_acp_view(None);
         self.acp_capture_resume_candidate();
         let resumed_next = self.chat.acp_resume_candidate.is_some();
+        let was_prewarm = self.chat.acp_prewarm_seq.take().is_some();
         let Some(rt) = self.chat.acp.take() else {
             return;
         };
@@ -2176,6 +2344,7 @@ impl Engine {
         self.chat.acp_permission = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
+        self.chat.acp_pending_prompt = None;
         let detail = if stderr.trim().is_empty() {
             self.acp_text("the agent closed its output", "agent 已关闭输出")
         } else {
@@ -2193,7 +2362,12 @@ impl Engine {
             };
             self.finish_chat_error(message);
         } else if self.chat.open {
-            if resumed_next {
+            if was_prewarm {
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!("ACP agent disconnected ({detail})."),
+                    UiLocale::Zh => format!("ACP agent 已断开（{detail}）。"),
+                });
+            } else if resumed_next {
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => {
                         "ACP agent disconnected — the next message will reconnect and resume the session."
