@@ -5359,6 +5359,29 @@ async fn e2e_chat_multiple_tabs_preserve_drafts_and_background_stream() {
         "{last_closed}"
     );
 
+    // Clicking + also opens another tab from an already empty tab, with distinct labels.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_new" }
+    }))
+    .await;
+    let multiple_empty = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:3").is_some()
+                && find_node(nodes, "session_tab:4").is_some()
+                && text.contains("New chat #3")
+                && text.contains("New chat #4")
+        })
+        .await;
+    assert!(
+        multiple_empty.to_string().contains("session_tab:4"),
+        "{multiple_empty}"
+    );
+
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let status = timeout(Duration::from_secs(5), host.child.wait())

@@ -1022,10 +1022,10 @@ impl Engine {
                 self.render_chat_full();
             }
             "new" => {
-                self.open_new_chat_tab(self.chat.agent_mode);
+                self.open_new_chat_tab(self.chat.agent_mode, false);
             }
             "session_tab_new" => {
-                self.open_new_chat_tab(self.chat.agent_mode);
+                self.open_new_chat_tab(self.chat.agent_mode, false);
             }
             "clear" => {
                 if busy {
@@ -1897,13 +1897,13 @@ impl Engine {
                 if busy {
                     return;
                 }
-                self.open_new_chat_tab(self.chat.agent_mode);
+                self.open_new_chat_tab(self.chat.agent_mode, false);
             }
             page::NewMenuAction::NewAcpChat => {
                 if busy {
                     return;
                 }
-                self.open_new_chat_tab(true);
+                self.open_new_chat_tab(true, false);
             }
             page::NewMenuAction::UseBuiltinAgent => {
                 if busy {
@@ -3493,7 +3493,7 @@ impl Engine {
                 self.rebuild_config_with_overrides();
                 self.reset_all_acp();
                 self.clear_all_background_terminals();
-                self.open_new_chat_tab(true);
+                self.open_new_chat_tab(true, true);
                 if self.config.agent_backend == crate::config::AgentBackend::Builtin {
                     self.chat.session.notice = Some(match self.locale {
                         UiLocale::En => "Switched to Built-in Agent.".to_owned(),

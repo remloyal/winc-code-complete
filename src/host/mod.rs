@@ -519,11 +519,10 @@ impl Engine {
         self.chat.session.current().messages.is_empty()
             && !self.chat.session.streaming
             && !self.chat.agent_turn_active
-            && self
-                .chat
-                .acp
-                .as_ref()
-                .is_none_or(|rt| rt.session_id.is_none())
+            && self.chat.acp.is_none()
+            && self.chat.session.draft.trim().is_empty()
+            && self.chat.session.attached.is_empty()
+            && self.chat.session.attached_images.is_empty()
     }
 
     fn clear_ui_modes(&mut self) {
@@ -538,13 +537,20 @@ impl Engine {
     }
 
     pub(super) fn session_tab_views(&self) -> Vec<page::SessionTabView> {
+        let tab_title = |id: u64, title: String| {
+            if title.trim() == "New chat" {
+                format!("New chat #{id}")
+            } else {
+                title
+            }
+        };
         self.tab_order
             .iter()
             .filter_map(|id| {
                 if *id == self.active_tab_id {
                     Some(page::SessionTabView {
                         id: *id,
-                        title: self.chat.session.current().title.clone(),
+                        title: tab_title(*id, self.chat.session.current().title.clone()),
                         active: true,
                         streaming: self.chat.session.streaming
                             || self.chat.agent_turn_active
@@ -556,7 +562,7 @@ impl Engine {
                         .find(|tab| tab.id == *id)
                         .map(|tab| page::SessionTabView {
                             id: *id,
-                            title: self.conversation_title(tab.conversation_id),
+                            title: tab_title(*id, self.conversation_title(tab.conversation_id)),
                             active: false,
                             streaming: tab.ui.streaming
                                 || tab.tab.agent_turn_active
@@ -674,9 +680,10 @@ impl Engine {
         }
     }
 
-    /// Creates a new session tab (or resets the current empty tab) with a fresh conversation.
-    pub(super) fn open_new_chat_tab(&mut self, agent_mode: bool) {
-        if self.current_tab_is_reusable() {
+    /// Creates a new session tab with a fresh conversation. When `reuse_empty` is true, a
+    /// completely untouched empty tab is reset instead (used by backend switching).
+    pub(super) fn open_new_chat_tab(&mut self, agent_mode: bool, reuse_empty: bool) {
+        if reuse_empty && self.current_tab_is_reusable() {
             self.reuse_current_tab(agent_mode, true);
             return;
         }
