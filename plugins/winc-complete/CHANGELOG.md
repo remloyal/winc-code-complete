@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Internal module split
+- Split the former large `acp`, `mcp`, `chat/page`, `chat/session`, `chat/tools`, `chat/llm`, `config`, `chat/panel_settings`, `host/engine`, `host/acp_panel`, `host/chat_panel`, `mcp_oauth`, `crossfile` and `embeddings` files into focused submodules. Public paths, method signatures, runtime behavior and tests are unchanged; the largest Rust source file is now under 1000 lines.
+- Tests: 226 unit + 72 e2e = 298 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### ACP remembered config options and concise chat
 - **Remembered ACP options per agent preset**: successful `session/set_config_option` choices (model, thought level, verbosity, fast mode and other non-`mode` config options) are persisted in panel settings as `acp_prefs[agent][option]`. Fresh `session/new` / `session/resume` setup applies matching remembered values before the session becomes ready or a pending prompt is sent, validates them against the agent's advertised option values, and ignores failures without blocking setup. Legacy session mode (`session/set_mode` and config options categorized as `mode`) stays chat-local and is not remembered. Other panel-setting saves preserve these preferences; reset clears them.
 - **Concise chat**: added `conciseChat` / `set_concise_chat` in Agent & context settings. When enabled, the main transcript hides ACP thought text, tool-call cards and tool-result messages while keeping user messages, assistant replies/images and approval cards; subagent cards remain available with their own details. The setting follows the existing page-settings save/reset flow.

@@ -1,0 +1,66 @@
+use super::*;
+use crate::chat::session::ChatMessage;
+
+mod tests_acp;
+mod tests_chat;
+mod tests_images;
+mod tests_settings;
+mod tests_subagents;
+
+static EMPTY_PRICING: std::sync::LazyLock<HashMap<String, ModelPrice>> =
+    std::sync::LazyLock::new(HashMap::new);
+static EMPTY_TERMINAL_EXITS: std::sync::LazyLock<HashMap<u64, String>> =
+    std::sync::LazyLock::new(HashMap::new);
+
+fn sample_session() -> ChatSession {
+    let mut s = ChatSession::load(std::env::temp_dir().join("winc_complete_page_test.json"));
+    s.current_mut().messages.clear();
+    s.current_mut()
+        .messages
+        .push(ChatMessage::new("user", "hello"));
+    s.current_mut()
+        .messages
+        .push(ChatMessage::new("assistant", "```python\nreturn 1\n```"));
+    s
+}
+
+fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
+    ChatViewOptions {
+        model_label: model,
+        locale,
+        history_mode: false,
+        settings_mode: false,
+        agent_mode: false,
+        concise_chat: false,
+        pending_approval: None,
+        edited_paths: &[],
+        settings_draft: None,
+        settings_tab: 0,
+        session_tabs: &[],
+        log_path: None,
+        log_text: None,
+        model_picker: None,
+        acp_option_picker: None,
+        acp_session_picker: None,
+        acp_queue: &[],
+        acp_subagents: &[],
+        acp_subagent_open: None,
+        has_overrides: false,
+        api_key_present: false,
+        approval_policy: Some("ask"),
+        quick_models: &[],
+        quick_model_index: 0,
+        reasoning_levels: &[],
+        reasoning_effort: None,
+        connection_test: None,
+        todo_items: &[],
+        acp_compaction: None,
+        background_terminals: &[],
+        background_terminal_exits: &EMPTY_TERMINAL_EXITS,
+        mcp_servers: &[],
+        pricing_overrides: &EMPTY_PRICING,
+        acp_menu: None,
+        workspace_root: None,
+        context_window_override: 0,
+    }
+}

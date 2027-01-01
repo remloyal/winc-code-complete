@@ -1,0 +1,497 @@
+use super::stream::{parse_chat_stream_line, parse_usage, ChatStreamEvent, StreamState};
+use super::types::resolve_models_endpoint;
+use super::*;
+
+use crate::chat::panel_settings::ReasoningLevel;
+use crate::config::{CODESTRAL_DEFAULT_BASE, PluginConfig, Provider};
+
+use serde_json::json;
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= pos + 4 + content_length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+async fn spawn_models_server(
+    status: &'static str,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(response.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+        request
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn resolves_model_listing_endpoints() {
+    assert_eq!(
+        resolve_models_endpoint(Provider::DeepSeek, DEEPSEEK_CHAT_BASE),
+        "https://api.deepseek.com/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Codestral, CODESTRAL_DEFAULT_BASE),
+        "https://api.mistral.ai/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Custom, "http://localhost:8000/v1/"),
+        "http://localhost:8000/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Custom, "http://localhost:8000/v1/models"),
+        "http://localhost:8000/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Anthropic, "https://api.anthropic.com"),
+        "https://api.anthropic.com/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Anthropic, "https://api.anthropic.com/v1"),
+        "https://api.anthropic.com/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Anthropic, "http://host/gateway/v1/"),
+        "http://host/gateway/v1/models"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Ollama, "http://localhost:11434"),
+        "http://localhost:11434/api/tags"
+    );
+    assert_eq!(
+        resolve_models_endpoint(Provider::Ollama, "http://localhost:11434/api/chat"),
+        "http://localhost:11434/api/tags"
+    );
+}
+
+fn model_ids(models: &[ModelInfo]) -> Vec<String> {
+    models.iter().map(|model| model.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn lists_openai_compatible_models_with_bearer_key() {
+    let (base, server) = spawn_models_server(
+        "200 OK",
+        r#"{"data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-b"},{"id":""}]}"#,
+    )
+    .await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": format!("{base}/v1")
+    }));
+    let models = list_models(&cfg, Some("sk-secret")).await.unwrap();
+    assert_eq!(
+        model_ids(&models),
+        vec!["model-b".to_owned(), "model-a".to_owned()]
+    );
+    let request = server.await.unwrap();
+    assert!(
+        request.starts_with("GET /v1/models "),
+        "unexpected request: {request}"
+    );
+    let lower = request.to_ascii_lowercase();
+    assert!(
+        lower.contains("authorization: bearer") && lower.contains("sk-secret"),
+        "missing bearer key: {request}"
+    );
+
+    // No key means no Authorization header.
+    let (base, server) = spawn_models_server("200 OK", r#"{"data":[{"id":"m"}]}"#).await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": base
+    }));
+    assert_eq!(
+        model_ids(&list_models(&cfg, None).await.unwrap()),
+        vec!["m".to_owned()]
+    );
+    let request = server.await.unwrap();
+    assert!(
+        !request.to_ascii_lowercase().contains("authorization:"),
+        "unexpected auth header: {request}"
+    );
+}
+
+#[tokio::test]
+async fn parses_model_metadata_from_models_response() {
+    let body = r#"{"data":[
+        {
+            "id":"group/deepseek-flash",
+            "display_name":"永不卡住",
+            "name":"永不卡住",
+            "context_length":1000000,
+            "context_window":1000000,
+            "max_input_tokens":1000000,
+            "max_output_tokens":393216,
+            "modalities":{"input":["text","image","pdf"],"output":["text"]},
+            "reasoning":true,
+            "reasoning_levels":["low","high","max"],
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"max"}],
+            "supported_parameters":["tools","tool_choice","reasoning"],
+            "tool_call":true
+        },
+        {
+            "id":"group/translate",
+            "display_name":"翻译",
+            "context_window":1048576,
+            "max_output_tokens":524288,
+            "modalities":{"input":["image"]}
+        },
+        {
+            "id":"plain"
+        },
+        {
+            "id":"or/model",
+            "name":"OR Model",
+            "context_length":128000,
+            "top_provider":{"max_completion_tokens":4096},
+            "architecture":{"modality":"text+image->text"},
+            "supported_reasoning_levels":[{"effort":"high"}],
+            "vision":true
+        }
+    ]}"#;
+    let (base, server) = spawn_models_server("200 OK", body).await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": format!("{base}/v1")
+    }));
+    let models = list_models(&cfg, None).await.unwrap();
+    let _ = server.await;
+    assert_eq!(
+        models[0],
+        ModelInfo {
+            id: "group/deepseek-flash".into(),
+            display_name: "永不卡住".into(),
+            context_window: 1_000_000,
+            max_output_tokens: 393_216,
+            input_text: true,
+            input_image: true,
+            reasoning: true,
+            reasoning_levels: vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("high"),
+                ReasoningLevel::from_tier("max"),
+            ],
+            supported_parameters: vec![
+                "tools".into(),
+                "tool_choice".into(),
+                "reasoning".into(),
+            ],
+        }
+    );
+    assert_eq!(
+        models[1],
+        ModelInfo {
+            id: "group/translate".into(),
+            display_name: "翻译".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 524_288,
+            input_text: false,
+            input_image: true,
+            reasoning: false,
+            reasoning_levels: vec![],
+            supported_parameters: vec![],
+        }
+    );
+    assert_eq!(
+        models[2],
+        ModelInfo {
+            id: "plain".into(),
+            display_name: "plain".into(),
+            context_window: 0,
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: false,
+            reasoning: false,
+            reasoning_levels: vec![],
+            supported_parameters: vec![],
+        }
+    );
+    assert_eq!(
+        models[3],
+        ModelInfo {
+            id: "or/model".into(),
+            display_name: "OR Model".into(),
+            context_window: 128_000,
+            max_output_tokens: 4096,
+            input_text: true,
+            input_image: true,
+            reasoning: true,
+            reasoning_levels: vec![ReasoningLevel::from_tier("high")],
+            supported_parameters: vec![],
+        }
+    );
+}
+
+#[tokio::test]
+async fn lists_anthropic_models_with_anthropic_headers() {
+    let (base, server) = spawn_models_server(
+        "200 OK",
+        r#"{"data":[{"id":"claude-a","display_name":"Claude A"},{"id":"claude-b"}]}"#,
+    )
+    .await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "anthropic",
+        "baseUrl": base
+    }));
+    let models = list_models(&cfg, Some("sk-ant")).await.unwrap();
+    assert_eq!(
+        model_ids(&models),
+        vec!["claude-a".to_owned(), "claude-b".to_owned()]
+    );
+    assert_eq!(models[0].display_name, "Claude A");
+    assert_eq!(models[1].display_name, "claude-b");
+    let request = server.await.unwrap();
+    assert!(
+        request.starts_with("GET /v1/models "),
+        "unexpected request: {request}"
+    );
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("x-api-key: sk-ant"), "{request}");
+    assert!(lower.contains("anthropic-version: 2023-06-01"), "{request}");
+}
+
+#[tokio::test]
+async fn lists_ollama_models_without_auth() {
+    let (base, server) = spawn_models_server(
+        "200 OK",
+        r#"{"models":[{"name":"qwen2.5-coder:7b"},{"name":"llama3"},{"name":"qwen2.5-coder:7b"}]}"#,
+    )
+    .await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "ollama",
+        "baseUrl": base
+    }));
+    let models = list_models(&cfg, Some("ignored")).await.unwrap();
+    assert_eq!(
+        model_ids(&models),
+        vec!["qwen2.5-coder:7b".to_owned(), "llama3".to_owned()]
+    );
+    let request = server.await.unwrap();
+    assert!(
+        request.starts_with("GET /api/tags "),
+        "unexpected request: {request}"
+    );
+    assert!(
+        !request.to_ascii_lowercase().contains("authorization:"),
+        "unexpected auth header: {request}"
+    );
+}
+
+#[tokio::test]
+async fn list_models_reports_readable_errors_without_key() {
+    let (base, server) = spawn_models_server(
+        "401 Unauthorized",
+        r#"{"error":{"message":"invalid api key"}}"#,
+    )
+    .await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": format!("{base}/v1")
+    }));
+    let err = list_models(&cfg, Some("sk-super-secret"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(err.contains("invalid api key"), "{err}");
+    assert!(!err.contains("sk-super-secret"), "{err}");
+    let _ = server.await;
+
+    let (base, server) = spawn_models_server("200 OK", r#"{"data":[]}"#).await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": base
+    }));
+    let err = list_models(&cfg, None).await.unwrap_err();
+    assert!(err.contains("no models"), "{err}");
+    let _ = server.await;
+
+    let (base, server) = spawn_models_server("200 OK", "not json").await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": base
+    }));
+    let err = list_models(&cfg, None).await.unwrap_err();
+    assert!(err.contains("invalid JSON"), "{err}");
+    let _ = server.await;
+
+    let (base, server) = spawn_models_server("200 OK", r#"{"foo":1}"#).await;
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": base
+    }));
+    let err = list_models(&cfg, None).await.unwrap_err();
+    assert!(err.contains("model list"), "{err}");
+    let _ = server.await;
+}
+
+#[test]
+fn resolves_chat_endpoints() {
+    assert_eq!(
+        resolve_chat_endpoint(Provider::DeepSeek, DEEPSEEK_CHAT_BASE),
+        "https://api.deepseek.com/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Codestral, CODESTRAL_DEFAULT_BASE),
+        "https://api.mistral.ai/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Ollama, "http://localhost:11434"),
+        "http://localhost:11434/api/chat"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Custom, "http://localhost:8000/v1/"),
+        "http://localhost:8000/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Anthropic, "https://api.anthropic.com"),
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Anthropic, "https://api.anthropic.com/v1"),
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(Provider::Anthropic, "http://localhost:9000/v1/messages"),
+        "http://localhost:9000/v1/messages"
+    );
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "anthropic",
+        "chatModel": "claude-sonnet-4-5"
+    }));
+    let chat = ChatModelConfig::resolve(&cfg);
+    assert_eq!(chat.provider, Provider::Anthropic);
+    assert_eq!(chat.api_key_secret.as_deref(), Some("anthropicApiKey"));
+    assert_eq!(chat.model, "claude-sonnet-4-5");
+}
+
+#[test]
+fn resolves_chat_model_config_from_settings_and_roles() {
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "deepseek",
+        "chatModel": "custom-chat"
+    }));
+    let chat = ChatModelConfig::resolve(&cfg);
+    assert_eq!(chat.provider, Provider::DeepSeek);
+    assert_eq!(chat.model, "custom-chat");
+    assert_eq!(chat.api_key_secret.as_deref(), Some("deepseekApiKey"));
+    assert!(!chat.fallback_models.contains(&"custom-chat".to_owned()));
+
+    let path = std::env::temp_dir().join(format!(
+        "winc_complete_chat_role_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r#"{"models":[{"roles":["chat"],"provider":"ollama","model":"qwen3:8b","apiKey":"deepseekApiKey"}]}"#,
+    )
+    .unwrap();
+    let cfg = PluginConfig::from_settings(&json!({
+        "provider": "deepseek",
+        "configFile": path.to_string_lossy()
+    }));
+    let chat = ChatModelConfig::resolve(&cfg);
+    assert_eq!(chat.provider, Provider::Ollama);
+    assert_eq!(chat.model, "qwen3:8b");
+    assert_eq!(chat.api_key_secret.as_deref(), Some("deepseekApiKey"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn accumulates_streamed_tool_call_deltas() {
+    let mut state = StreamState::default();
+    let mut deltas = String::new();
+    let mut cb = |d: &str| deltas.push_str(d);
+    let line1 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#;
+    let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+    assert!(!state.push(parse_chat_stream_line(line1, false), &mut cb));
+    assert!(!state.push(parse_chat_stream_line(line2, false), &mut cb));
+    let turn = state.finish(None);
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert_eq!(turn.tool_calls[0].id, "call_9");
+    assert_eq!(turn.tool_calls[0].name, "read_file");
+    assert_eq!(turn.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+    assert!(deltas.is_empty());
+}
+
+#[test]
+fn parses_openai_cache_usage_details() {
+    let usage = parse_usage(Some(&json!({
+        "prompt_tokens": 34,
+        "completion_tokens": 9,
+        "prompt_cache_hit_tokens": 16,
+        "prompt_cache_miss_tokens": 18
+    })))
+    .unwrap();
+    assert_eq!(usage.cache_hit_tokens, 16);
+    assert_eq!(usage.cache_miss_tokens, 18);
+    let usage = parse_usage(Some(&json!({
+        "prompt_tokens": 20,
+        "completion_tokens": 2,
+        "prompt_tokens_details": { "cached_tokens": 5 }
+    })))
+    .unwrap();
+    assert_eq!(usage.cache_hit_tokens, 5);
+    assert_eq!(usage.cache_miss_tokens, 15);
+    let usage = parse_usage(Some(&json!({
+        "prompt_tokens": 10,
+        "completion_tokens": 3
+    })))
+    .unwrap();
+    assert_eq!(usage.cache_hit_tokens, 0);
+    assert_eq!(usage.cache_miss_tokens, 10);
+}
+
+#[test]
+fn parses_sse_and_ollama_chat_chunks() {
+    match parse_chat_stream_line(
+        r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#,
+        false,
+    ) {
+        ChatStreamEvent::Chunk { delta, .. } => assert_eq!(delta.as_deref(), Some("hello")),
+        _ => panic!("expected chunk"),
+    }
+    assert!(matches!(
+        parse_chat_stream_line("data: [DONE]", false),
+        ChatStreamEvent::Done
+    ));
+    match parse_chat_stream_line(
+        r#"{"message":{"content":"hi"},"done":true,"prompt_eval_count":3,"eval_count":1}"#,
+        true,
+    ) {
+        ChatStreamEvent::Chunk { delta, done, .. } => {
+            assert_eq!(delta.as_deref(), Some("hi"));
+            assert!(done);
+        }
+        _ => panic!("expected ollama chunk"),
+    }
+}

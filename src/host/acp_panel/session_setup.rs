@@ -1,0 +1,763 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::acp::{
+    launch_for_command, launch_for_shell_line, AcpError, AcpEvent, Connection, INTERNAL,
+};
+use crate::autocomplete::WorkerEvent;
+use crate::chat::page;
+use crate::chat::AcpRuntime;
+use crate::i18n::UiLocale;
+use crate::{log_debug, log_warn};
+
+use super::Engine;
+
+const ACP_SETUP_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn acp_setup_timeout() -> Duration {
+    std::env::var("WINC_COMPLETE_ACP_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(50, 600_000)))
+        .unwrap_or(ACP_SETUP_TIMEOUT)
+}
+
+fn filter_acp_prompt_blocks(
+    blocks: Vec<Value>,
+    capabilities: &crate::acp::Capabilities,
+) -> Vec<Value> {
+    let keep_images = capabilities.image;
+    let keep_resources = capabilities.embedded_context;
+    if keep_images && keep_resources {
+        return blocks;
+    }
+    blocks
+        .into_iter()
+        .map(|block| match block.get("type").and_then(Value::as_str) {
+            Some("image") if !keep_images => json!({
+                "type": "text",
+                "text": "[image omitted: ACP agent does not advertise image prompt support]"
+            }),
+            Some("resource") if !keep_resources => {
+                let uri = block
+                    .pointer("/resource/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("context");
+                let text = block
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                json!({
+                    "type": "text",
+                    "text": format!("<code uri=\"{uri}\">\n{text}\n</code>")
+                })
+            }
+            _ => block,
+        })
+        .collect()
+}
+
+fn filter_acp_mcp_servers(
+    servers: Vec<Value>,
+    capabilities: &crate::acp::Capabilities,
+) -> Vec<Value> {
+    servers
+        .into_iter()
+        .filter(|server| match server.get("type").and_then(Value::as_str) {
+            Some("http") => capabilities.mcp_http,
+            Some("sse") => capabilities.mcp_sse,
+            _ => true,
+        })
+        .collect()
+}
+
+/// Applies remembered config-option values for this agent on a freshly created/resumed session.
+/// Session mode (category `mode`) is intentionally not remembered across chats.
+fn apply_remembered_acp_options(
+    conn: &Connection,
+    session_id: &str,
+    options: &mut Vec<crate::acp::ConfigOption>,
+    prefs: &[(String, String)],
+) {
+    let ids: Vec<String> = options
+        .iter()
+        .filter(|option| option.category.as_deref() != Some("mode"))
+        .map(|option| option.id.clone())
+        .collect();
+    for id in ids {
+        let Some(wanted) = prefs.iter().find(|(known, _)| known == &id).map(|(_, value)| value) else {
+            continue;
+        };
+        let Some(option) = options.iter().find(|option| option.id == id).cloned() else {
+            continue;
+        };
+        let value = match option.kind {
+            crate::acp::ConfigOptionKind::Boolean => {
+                let Ok(flag) = wanted.parse::<bool>() else {
+                    continue;
+                };
+                if option.boolean_value == flag {
+                    continue;
+                }
+                Value::Bool(flag)
+            }
+            crate::acp::ConfigOptionKind::Select => {
+                if option.current_value == *wanted
+                    || !option.options.iter().any(|choice| choice.value == *wanted)
+                {
+                    continue;
+                }
+                Value::String(wanted.clone())
+            }
+        };
+        match crate::acp::session_set_config_option(conn, session_id, &id, &value) {
+            Ok(result) => {
+                let updated = crate::acp::config_options(&result["configOptions"]);
+                if !updated.is_empty() {
+                    *options = updated;
+                } else if let Some(option) = options.iter_mut().find(|option| option.id == id) {
+                    match option.kind {
+                        crate::acp::ConfigOptionKind::Boolean => {
+                            option.boolean_value = value.as_bool().unwrap_or(false);
+                            option.current_value = option.boolean_value.to_string();
+                        }
+                        crate::acp::ConfigOptionKind::Select => {
+                            if let Some(text) = value.as_str() {
+                                option.current_value = text.to_owned();
+                            }
+                        }
+                    }
+                }
+                crate::log_debug!(
+                    "acp remembered option {}={} applied to {}",
+                    id,
+                    wanted,
+                    session_id
+                );
+            }
+            Err(err) => crate::log_debug!(
+                "acp remembered option {}={} could not be applied: {}",
+                id,
+                wanted,
+                err.message
+            ),
+        }
+    }
+}
+
+/// Creates a session on an initialized connection and optionally sends a prompt.
+#[allow(clippy::too_many_arguments)]
+fn acp_session_and_prompt(
+    conn: Arc<Connection>,
+    worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
+    tab_id: u64,
+    seq: u64,
+    cwd: String,
+    mcp_servers: Vec<Value>,
+    additional_directories: Vec<String>,
+    blocks: Option<Vec<Value>>,
+    capabilities: crate::acp::Capabilities,
+    auth_methods: Vec<crate::acp::AuthMethod>,
+    resume: Option<crate::chat::AcpResumeCandidate>,
+    prefs: Vec<(String, String)>,
+) {
+    let auth_methods = if auth_methods.is_empty() {
+        resume
+            .as_ref()
+            .map(|candidate| candidate.auth_methods.clone())
+            .unwrap_or_default()
+    } else {
+        auth_methods
+    };
+    let additional_directories = if capabilities.additional_directories {
+        additional_directories
+    } else {
+        Vec::new()
+    };
+    let mcp_servers = filter_acp_mcp_servers(mcp_servers, &capabilities);
+    let started = (|| -> Result<String, AcpError> {
+        let mut resumed = None;
+        if capabilities.resume {
+            if let Some(candidate) = resume
+                .as_ref()
+                .filter(|candidate| !candidate.session_id.trim().is_empty())
+            {
+                crate::log_debug!(
+                    "acp session/resume start session={} cwd={}",
+                    candidate.session_id,
+                    cwd
+                );
+                match conn.request_timeout(
+                    "session/resume",
+                    crate::acp::session_resume_params_with_dirs(
+                        &candidate.session_id,
+                        &cwd,
+                        &mcp_servers,
+                        &additional_directories,
+                    ),
+                    acp_setup_timeout(),
+                ) {
+                    Ok(value) => {
+                        let session_id = value
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| candidate.session_id.clone());
+                        let modes = crate::acp::session_modes(&value["modes"])
+                            .or_else(|| candidate.modes.clone());
+                        let mut config_options =
+                            crate::acp::config_options(&value["configOptions"]);
+                        if config_options.is_empty() {
+                            config_options = candidate.config_options.clone();
+                        }
+                        crate::log_debug!(
+                            "acp session/resume ok session={} modes={} configs={}",
+                            session_id,
+                            modes.as_ref().map_or(0, |m| m.available_modes.len()),
+                            config_options.len()
+                        );
+                        resumed = Some((session_id, modes, config_options));
+                    }
+                    Err(err) if err.code == crate::acp::TIMEOUT => return Err(err),
+                    Err(err) => {
+                        log_warn!("acp session/resume failed ({}): {}", err.code, err.message);
+                    }
+                }
+            }
+        }
+        let (session_id, modes, mut config_options) = if let Some(resumed) = resumed {
+            resumed
+        } else {
+            crate::log_debug!(
+                "acp session/new start cwd={} mcp_servers={}",
+                cwd,
+                mcp_servers.len()
+            );
+            let session = conn.request_timeout(
+                "session/new",
+                crate::acp::session_new_params_with_dirs(
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                ),
+                acp_setup_timeout(),
+            )?;
+            let session_id = session
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| AcpError::new(INTERNAL, "session/new did not return a sessionId"))?;
+            let modes = crate::acp::session_modes(&session["modes"]);
+            let config_options = crate::acp::config_options(&session["configOptions"]);
+            crate::log_debug!(
+                "acp session/new ok session={} modes={} configs={}",
+                session_id,
+                modes.as_ref().map_or(0, |m| m.available_modes.len()),
+                config_options.len()
+            );
+            (session_id, modes, config_options)
+        };
+        apply_remembered_acp_options(&conn, &session_id, &mut config_options, &prefs);
+        let _ = worker_tx.send(WorkerEvent::Acp {
+            tab_id,
+            event: AcpEvent::SessionReady {
+                seq,
+                session_id: session_id.clone(),
+                capabilities: capabilities.clone(),
+                auth_methods,
+                modes,
+                config_options,
+            },
+        });
+        Ok(session_id)
+    })();
+    match started {
+        Ok(session_id) => {
+            if let Some(blocks) = blocks {
+                let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
+                let result = conn.request(
+                    "session/prompt",
+                    json!({ "sessionId": session_id, "prompt": blocks }),
+                );
+                let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id,
+                    event: AcpEvent::PromptDone { seq, result },
+                });
+            }
+        }
+        Err(err) => {
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
+                event: AcpEvent::PromptDone {
+                    seq,
+                    result: Err(err),
+                },
+            });
+        }
+    }
+}
+
+impl Engine {
+    /// Re-sends the ACP prompt that failed with an auth error once sign-in succeeds.
+    pub(super) fn retry_acp_after_auth(&mut self, blocks: Vec<Value>) -> bool {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || !self.chat.agent_mode
+            || !self.active_acp_backend()
+        {
+            self.chat.acp_auth_retry = Some(blocks);
+            return false;
+        }
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        self.chat.stream_seq = seq;
+        self.chat.session.begin_stream();
+        self.chat.agent_turn_active = false;
+        self.chat.agent_steps = 0;
+        self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
+        self.chat.pending_approval = None;
+        self.chat.acp_permission = None;
+        self.chat.history_mode = false;
+        self.chat.settings_mode = false;
+        log_debug!("acp auth retry seq={}", seq);
+        self.start_acp_prompt(seq, blocks)
+    }
+
+    fn acp_setup_failed(&mut self, is_prompt: bool, message: String) {
+        if is_prompt {
+            self.chat.acp_prompt_blocks = None;
+            self.finish_chat_error(message);
+        } else {
+            self.chat.acp_prewarm_seq = None;
+            self.chat.acp_pending_prompt = None;
+            self.chat.session.notice = Some(message);
+            if self.chat.open {
+                self.render_chat_full();
+            }
+        }
+    }
+
+    pub(super) fn send_acp_prompt_on_session(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
+        let Some((session_id, conn, capabilities)) = self.chat.acp.as_ref().and_then(|rt| {
+            rt.session_id
+                .as_ref()
+                .map(|session_id| (session_id.clone(), rt.conn.clone(), rt.capabilities.clone()))
+        }) else {
+            return false;
+        };
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.thought.clear();
+        }
+        self.sync_acp_view();
+        let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
+        let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
+        std::thread::spawn(move || {
+            let result = conn.request(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": blocks }),
+            );
+            let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
+                event: AcpEvent::PromptDone { seq, result },
+            });
+        });
+        true
+    }
+
+    /// Starts the ACP connection / session setup and optionally sends the first prompt.
+    pub(super) fn spawn_acp_session_setup(&mut self, seq: u64, blocks: Option<Vec<Value>>) -> bool {
+        let is_prompt = blocks.is_some();
+        let prefs = self.acp_prefs_for_active_agent();
+        let acp_config = self.active_acp_config();
+        let Some(command) = acp_config.acp_command_line() else {
+            let message = self.acp_text(
+                "ACP agent command is not configured (set acpAgent or acpCommand in plugin settings).",
+                "未配置 ACP agent 命令（请在插件设置中选择 acpAgent 或填写 acpCommand）。",
+            );
+            self.acp_setup_failed(is_prompt, message);
+            return false;
+        };
+        let cwd = self
+            .workspace_root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| ".".to_owned());
+        let additional_directories = self.acp_additional_directories();
+        if self.chat.acp.is_none() {
+            let mcp_servers = self.acp_workspace_mcp_servers();
+            let resume_candidate = self
+                .chat
+                .acp_resume_candidate
+                .take()
+                .or_else(|| self.stored_resume_candidate());
+            let launch_line = acp_config.acp_launch_line(&command);
+            let launch = if let Some(line) = &launch_line {
+                launch_for_shell_line(line)
+            } else {
+                match launch_for_command(&command) {
+                    Ok(launch) => launch,
+                    Err(err) => {
+                        let message = match self.locale {
+                            UiLocale::En => format!("Invalid ACP agent command: {err}"),
+                            UiLocale::Zh => format!("ACP agent 命令无效：{err}"),
+                        };
+                        self.acp_setup_failed(is_prompt, message);
+                        return false;
+                    }
+                }
+            };
+            let mut launch = launch;
+            launch.env.extend(acp_config.acp_environment());
+            let display_line = launch_line.as_deref().unwrap_or(&command);
+            log_debug!(
+                "acp launch: preset={} command={} launch={} cwd={} env={:?}",
+                acp_config.acp_agent,
+                command,
+                display_line,
+                cwd,
+                launch.env
+            );
+            let tab_id = self.active_tab_id;
+            let worker_tx = self.worker_tx.clone();
+            self.chat.next_acp_conn_id = self.chat.next_acp_conn_id.wrapping_add(1);
+            let conn_id = self.chat.next_acp_conn_id;
+            let conn = match Connection::spawn(&launch, &cwd, move |incoming| {
+                let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id,
+                    event: AcpEvent::Incoming { conn_id, incoming },
+                });
+            }) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    log_warn!("acp spawn failed: {}", err);
+                    let display = launch_line.as_deref().unwrap_or(&command);
+                    let message = match self.locale {
+                        UiLocale::En => format!("Could not start ACP agent `{display}`: {err}"),
+                        UiLocale::Zh => format!("无法启动 ACP agent `{display}`：{err}"),
+                    };
+                    self.acp_setup_failed(is_prompt, message);
+                    return false;
+                }
+            };
+            log_debug!("acp connection ready: conn_id={}", conn_id);
+            self.chat.acp = Some(AcpRuntime {
+                conn: conn.clone(),
+                conn_id,
+                session_id: None,
+                capabilities: crate::acp::Capabilities::default(),
+                auth_methods: Vec::new(),
+                modes: None,
+                config_options: Vec::new(),
+                commands: Vec::new(),
+                thought: String::new(),
+                usage: None,
+                sessions: Vec::new(),
+                sessions_next: None,
+                reopen_backup: None,
+            });
+            page::set_acp_view(None);
+            let worker_tx = self.worker_tx.clone();
+            let thread_conn = conn.clone();
+            let thread_tab_id = tab_id;
+            let thread_cwd = cwd.clone();
+            let thread_mcp = mcp_servers;
+            let thread_additional = additional_directories.clone();
+            std::thread::spawn(move || {
+                log_debug!("acp initialize start seq={}", seq);
+                let init = match thread_conn.request_timeout(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": { "readTextFile": true, "writeTextFile": true },
+                            "terminal": true,
+                            "auth": { "terminal": true },
+                            "plan": {},
+                            "session": {
+                                "notices": {},
+                                "compaction": {},
+                                "configOptions": { "boolean": {} }
+                            }
+                        },
+                        "clientInfo": {
+                            "name": "winc-complete",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                    acp_setup_timeout(),
+                ) {
+                    Ok(init) => init,
+                    Err(err) => {
+                        log_warn!("acp initialize failed ({}): {}", err.code, err.message);
+                        let _ = worker_tx.send(WorkerEvent::Acp {
+                            tab_id: thread_tab_id,
+                            event: AcpEvent::PromptDone {
+                                seq,
+                                result: Err(err),
+                            },
+                        });
+                        return;
+                    }
+                };
+                log_debug!("acp initialize ok: {}", init);
+                let capabilities = crate::acp::capabilities(&init);
+                let auth_methods = crate::acp::auth_methods(&init["authMethods"]);
+                let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id: thread_tab_id,
+                    event: AcpEvent::Initialized {
+                        seq,
+                        capabilities: capabilities.clone(),
+                        auth_methods: auth_methods.clone(),
+                    },
+                });
+                if blocks.is_none() && !capabilities.resume && capabilities.load {
+                    if let Some(candidate) = resume_candidate
+                        .as_ref()
+                        .filter(|candidate| !candidate.session_id.trim().is_empty())
+                    {
+                        log_debug!(
+                            "acp deferred session/load start session={}",
+                            candidate.session_id
+                        );
+                        let _ = worker_tx.send(WorkerEvent::Acp {
+                            tab_id: thread_tab_id,
+                            event: AcpEvent::DeferredLoad {
+                                seq,
+                                session_id: candidate.session_id.clone(),
+                                cwd: thread_cwd.clone(),
+                            },
+                        });
+                        return;
+                    }
+                }
+                acp_session_and_prompt(
+                    thread_conn,
+                    worker_tx,
+                    thread_tab_id,
+                    seq,
+                    thread_cwd,
+                    thread_mcp,
+                    thread_additional,
+                    blocks,
+                    capabilities,
+                    auth_methods,
+                    resume_candidate,
+                    prefs.clone(),
+                );
+            });
+        } else {
+            let Some((conn, capabilities, auth_methods)) = self.chat.acp.as_ref().map(|rt| {
+                (
+                    rt.conn.clone(),
+                    rt.capabilities.clone(),
+                    rt.auth_methods.clone(),
+                )
+            }) else {
+                return false;
+            };
+            let mcp_servers = self.acp_workspace_mcp_servers();
+            if let Some(rt) = self.chat.acp.as_mut() {
+                rt.thought.clear();
+            }
+            self.sync_acp_view();
+            log_debug!(
+                "acp reuse connection: conn_id={} seq={} session={:?}",
+                self.chat
+                    .acp
+                    .as_ref()
+                    .map(|rt| rt.conn_id)
+                    .unwrap_or_default(),
+                seq,
+                self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
+            );
+            let worker_tx = self.worker_tx.clone();
+            let tab_id = self.active_tab_id;
+            let resume = self
+                .chat
+                .acp_resume_candidate
+                .take()
+                .or_else(|| self.stored_resume_candidate());
+            if blocks.is_none() && !capabilities.resume && capabilities.load {
+                if let Some(candidate) = resume
+                    .as_ref()
+                    .filter(|candidate| !candidate.session_id.trim().is_empty())
+                {
+                    log_debug!(
+                        "acp deferred session/load start session={} (reused connection)",
+                        candidate.session_id
+                    );
+                    self.chat.acp_prewarm_seq = Some(seq);
+                    let _ = self.worker_tx.send(WorkerEvent::Acp {
+                        tab_id,
+                        event: AcpEvent::DeferredLoad {
+                            seq,
+                            session_id: candidate.session_id.clone(),
+                            cwd,
+                        },
+                    });
+                    return true;
+                }
+            }
+            std::thread::spawn(move || {
+                acp_session_and_prompt(
+                    conn,
+                    worker_tx,
+                    tab_id,
+                    seq,
+                    cwd,
+                    mcp_servers,
+                    additional_directories,
+                    blocks,
+                    capabilities,
+                    auth_methods,
+                    resume,
+                    prefs,
+                );
+            });
+        }
+        self.chat.session.notice =
+            Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
+        self.render_chat_full();
+        true
+    }
+
+    /// Connects to the configured ACP agent and creates a session before the first prompt so
+    /// model/mode/configOptions are available in the composer.
+    pub(in crate::host) fn prewarm_acp(&mut self) {
+        if !(self.chat.agent_mode && self.active_acp_backend()) {
+            return;
+        }
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || self.chat.acp_prewarm_seq.is_some()
+        {
+            return;
+        }
+        if self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.session_id.is_some())
+            || self.active_acp_command_line().is_none()
+        {
+            return;
+        }
+        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
+        let seq = self.chat.next_seq;
+        log_debug!("acp prewarm start seq={}", seq);
+        self.chat.acp_prewarm_seq = Some(seq);
+        if !self.spawn_acp_session_setup(seq, None) {
+            self.chat.acp_prewarm_seq = None;
+        }
+    }
+
+    /// Sends a prompt to the ACP agent, starting it (and a new session) on first use.
+    pub(in crate::host) fn start_acp_prompt(&mut self, seq: u64, blocks: Vec<Value>) -> bool {
+        self.chat.acp_prompt_blocks = Some(blocks.clone());
+        self.chat.acp_auth_retry = None;
+        if self.chat.acp_prewarm_seq.is_some() {
+            self.chat.acp_pending_prompt = Some((seq, blocks));
+            self.chat.session.notice =
+                Some(self.acp_text("Connecting to the ACP agent…", "正在连接 ACP agent…"));
+            self.render_chat_full();
+            return true;
+        }
+        if self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.session_id.is_some())
+        {
+            if self.send_acp_prompt_on_session(seq, blocks) {
+                return true;
+            }
+            self.chat.acp_prompt_blocks = None;
+            let message =
+                self.acp_text("No ACP session is available.", "当前没有可用的 ACP 会话。");
+            self.finish_chat_error(message);
+            return false;
+        }
+        self.spawn_acp_session_setup(seq, Some(blocks))
+    }
+
+    /// Builds a resume candidate from the ACP session id persisted on the current conversation,
+    /// used when reopening a history conversation or after a plugin restart.
+    fn stored_resume_candidate(&self) -> Option<crate::chat::AcpResumeCandidate> {
+        let session_id = self
+            .chat
+            .session
+            .current()
+            .acp_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        Some(crate::chat::AcpResumeCandidate {
+            session_id,
+            modes: None,
+            config_options: Vec::new(),
+            auth_methods: self
+                .chat
+                .acp
+                .as_ref()
+                .map(|rt| rt.auth_methods.clone())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_acp_prompt_blocks;
+    use serde_json::json;
+
+    #[test]
+    fn converts_resource_blocks_to_text_without_embedded_context() {
+        let blocks = vec![crate::acp::context_resource_block(
+            "codebase",
+            "fn x() {}",
+            None,
+        )];
+        let filtered = filter_acp_prompt_blocks(blocks.clone(), &crate::acp::Capabilities::default());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["type"], "text");
+        let text = filtered[0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("winc-complete://context/codebase"), "{text}");
+        assert!(text.contains("fn x() {}"), "{text}");
+
+        let supported = crate::acp::Capabilities {
+            image: true,
+            embedded_context: true,
+            ..Default::default()
+        };
+        let kept = filter_acp_prompt_blocks(blocks.clone(), &supported);
+        assert_eq!(kept[0]["type"], "resource");
+        assert_eq!(kept[0]["resource"]["text"], json!("fn x() {}"));
+
+        let with_image = vec![
+            json!({ "type": "image", "mimeType": "image/png", "data": "AA==" }),
+            blocks[0].clone(),
+        ];
+        let only_image_supported = crate::acp::Capabilities {
+            image: true,
+            embedded_context: false,
+            ..Default::default()
+        };
+        let mixed = filter_acp_prompt_blocks(with_image, &only_image_supported);
+        assert_eq!(mixed[0]["type"], "image");
+        assert_eq!(mixed[1]["type"], "text");
+    }
+}

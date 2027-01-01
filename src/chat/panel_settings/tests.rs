@@ -1,0 +1,594 @@
+use super::*;
+use crate::chat::llm::ModelInfo;
+use crate::config::{AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig, Provider};
+use std::fs;
+
+    #[test]
+    fn merges_picked_model_metadata_and_backfills_existing() {
+        let existing = vec![
+            ModelProfile {
+                id: "group/a".into(),
+                display_name: "group/a".into(),
+                context_window: 0,
+                max_output_tokens: 0,
+                input_text: true,
+                input_image: false,
+                reasoning: false,
+                reasoning_levels: vec![],
+                reasoning_selected: None,
+                supported_parameters: vec![],
+            },
+            ModelProfile {
+                id: "custom".into(),
+                display_name: "My Name".into(),
+                context_window: 4096,
+                max_output_tokens: 1024,
+                input_text: true,
+                input_image: false,
+                reasoning: true,
+                reasoning_levels: vec![ReasoningLevel::from_tier("medium")],
+                reasoning_selected: Some("medium".into()),
+                supported_parameters: vec!["tools".into()],
+            },
+        ];
+        let picked = vec![
+            ModelInfo {
+                id: "group/a".into(),
+                display_name: "Model A".into(),
+                context_window: 1_000_000,
+                max_output_tokens: 393_216,
+                input_text: true,
+                input_image: true,
+                reasoning: true,
+                reasoning_levels: vec![
+                    ReasoningLevel::from_tier("low"),
+                    ReasoningLevel::from_tier("high"),
+                    ReasoningLevel::from_tier("max"),
+                ],
+                supported_parameters: vec![
+                    "tools".into(),
+                    "tool_choice".into(),
+                    "reasoning".into(),
+                ],
+            },
+            ModelInfo {
+                id: "custom".into(),
+                display_name: "API Name".into(),
+                context_window: 8192,
+                max_output_tokens: 0,
+                input_text: true,
+                input_image: false,
+                reasoning: false,
+                reasoning_levels: vec![],
+                supported_parameters: vec![],
+            },
+            ModelInfo {
+                id: "new/b".into(),
+                display_name: String::new(),
+                context_window: 0,
+                max_output_tokens: 2048,
+                input_text: true,
+                input_image: false,
+                reasoning: true,
+                reasoning_levels: vec![ReasoningLevel::from_tier("high")],
+                supported_parameters: vec!["tools".into()],
+            },
+        ];
+        let merged = merge_picked_models(&existing, &picked);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "group/a");
+        assert_eq!(merged[0].display_name, "Model A");
+        assert_eq!(merged[0].context_window, 1_000_000);
+        assert_eq!(merged[0].max_output_tokens, 393_216);
+        assert!(merged[0].input_image);
+        assert!(merged[0].reasoning);
+        assert_eq!(
+            merged[0].reasoning_levels,
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("high"),
+                ReasoningLevel::from_tier("max"),
+            ]
+        );
+        assert_eq!(
+            merged[0].supported_parameters,
+            vec!["tools", "tool_choice", "reasoning"]
+        );
+        // User display name is kept, API context window backfills, omitted max output stays.
+        assert_eq!(merged[1].display_name, "My Name");
+        assert_eq!(merged[1].context_window, 8192);
+        assert_eq!(merged[1].max_output_tokens, 1024);
+        assert!(merged[1].reasoning);
+        assert_eq!(
+            merged[1].reasoning_levels,
+            vec![ReasoningLevel::from_tier("medium")]
+        );
+        assert_eq!(merged[1].reasoning_selected.as_deref(), Some("medium"));
+        assert_eq!(merged[1].supported_parameters, vec!["tools"]);
+        // New model falls back to its id and uses the API values.
+        assert_eq!(merged[2].display_name, "new/b");
+        assert_eq!(merged[2].max_output_tokens, 2048);
+        assert_eq!(merged[2].context_window, 0);
+        assert!(merged[2].input_text);
+        assert!(!merged[2].input_image);
+        assert!(merged[2].reasoning);
+        assert_eq!(
+            merged[2].reasoning_levels,
+            vec![ReasoningLevel::from_tier("high")]
+        );
+        assert_eq!(merged[2].supported_parameters, vec!["tools"]);
+    }
+
+    #[test]
+    fn applies_model_metadata_to_config_and_validates_reasoning_selection() {
+        let profile = ProviderProfile {
+            id: "p1".into(),
+            name: "svc".into(),
+            provider: "custom".into(),
+            base_url: "http://localhost:1/v1".into(),
+            chat_model: "m1".into(),
+            completion_model: String::new(),
+            models: vec![ModelProfile {
+                id: "m1".into(),
+                display_name: "Model One".into(),
+                context_window: 128_000,
+                max_output_tokens: 8192,
+                input_text: false,
+                input_image: true,
+                reasoning: true,
+                reasoning_levels: vec![
+                    ReasoningLevel::from_tier("low"),
+                    ReasoningLevel::from_tier("high"),
+                ],
+                reasoning_selected: Some("high".into()),
+                supported_parameters: vec!["tools".into(), "reasoning".into()],
+            }],
+        };
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&profile, &mut config);
+        assert_eq!(config.context_window, 128_000);
+        assert_eq!(config.max_output_tokens, 8192);
+        assert!(!config.input_text);
+        assert!(config.input_image);
+        assert_eq!(config.supported_parameters, vec!["tools", "reasoning"]);
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+        assert!(config.supports_tools());
+
+        let mut invalid = profile.clone();
+        invalid.models[0].reasoning_selected = Some("max".into());
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&invalid, &mut config);
+        assert_eq!(config.reasoning_effort, None);
+
+        let mut disabled = profile;
+        disabled.models[0].reasoning = false;
+        let mut config = PluginConfig::default();
+        apply_profile_to_config(&disabled, &mut config);
+        assert_eq!(config.reasoning_effort, None);
+    }
+
+    #[test]
+    fn parses_and_formats_metadata_tag_lists() {
+        assert_eq!(
+            parse_tag_list(" Low, HIGH, low ,  max "),
+            vec!["low", "high", "max"]
+        );
+        assert!(parse_tag_list(" , ").is_empty());
+        assert_eq!(
+            format_tag_list(&["low".into(), "high".into(), "max".into()]),
+            "low, high, max"
+        );
+    }
+
+    #[test]
+    fn reasoning_levels_support_legacy_strings_and_custom_api_values() {
+        let legacy: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning_levels": ["low", "high"]
+        }))
+        .unwrap();
+        assert!(legacy.reasoning);
+        assert_eq!(
+            legacy.reasoning_levels,
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("high")
+            ]
+        );
+
+        let custom: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning": true,
+            "reasoning_levels": [{"tier": "high", "api_value": "high-2025"}]
+        }))
+        .unwrap();
+        assert!(custom.reasoning);
+        assert_eq!(custom.reasoning_levels[0].tier, "high");
+        assert_eq!(custom.reasoning_levels[0].api_value, "high-2025");
+
+        let serialized = serde_json::to_string(&custom).unwrap();
+        assert!(serialized.contains("\"api_value\":\"high-2025\""));
+
+        let disabled: ModelProfile = serde_json::from_value(serde_json::json!({
+            "id": "m",
+            "reasoning": false,
+            "reasoning_levels": [{"tier": "low", "api_value": "low"}]
+        }))
+        .unwrap();
+        assert!(!disabled.reasoning);
+
+        let options = reasoning_tier_options(&[ReasoningLevel::from_tier("ultra")]);
+        assert!(options.contains(&"off".to_owned()));
+        assert!(options.contains(&"xhigh".to_owned()));
+        assert!(options.contains(&"ultra".to_owned()));
+        assert!(options.ends_with(&["ultra".to_owned()]));
+        assert_eq!(
+            default_reasoning_levels(),
+            vec![
+                ReasoningLevel::from_tier("low"),
+                ReasoningLevel::from_tier("medium"),
+                ReasoningLevel::from_tier("high"),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_overrides_only_changed_fields_and_apply() {
+        let base = PluginConfig::default();
+        let mut draft = SettingsDraft::from_config(&base);
+        assert!(draft.to_overrides(&base).is_empty());
+
+        let profile = &mut draft.profiles[0];
+        profile.provider = "custom".into();
+        profile.base_url = "http://127.0.0.1:1234/v1".into();
+        profile.chat_model = "mock-model".into();
+        profile.completion_model = "mock-model".into();
+        profile.models[0].id = "mock-model".into();
+        profile.models[0].display_name = "mock-model".into();
+        draft.approval_policy = "auto".into();
+        draft.auto_context = false;
+        draft.agent_backend = "acp".into();
+        draft.acp_command = "my-agent --acp".into();
+        draft.acp_init_command = "fnm use 26".into();
+        let overrides = draft.to_overrides(&base);
+        assert!(overrides.provider_profiles.is_some());
+        assert_eq!(overrides.active_profile.as_deref(), Some("p1"));
+        assert_eq!(overrides.approval_policy.as_deref(), Some("auto"));
+        assert_eq!(overrides.auto_context, Some(false));
+        assert_eq!(overrides.agent_backend.as_deref(), Some("acp"));
+        assert_eq!(overrides.acp_command.as_deref(), Some("my-agent --acp"));
+        assert_eq!(overrides.acp_init_command.as_deref(), Some("fnm use 26"));
+        assert!(overrides.provider.is_none());
+        assert!(overrides.base_url.is_none());
+        assert!(overrides.rules_file.is_none());
+
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.provider, Provider::Custom);
+        assert_eq!(merged.base_url, "http://127.0.0.1:1234/v1");
+        assert_eq!(merged.chat_model, "mock-model");
+        assert_eq!(merged.model_override, "mock-model");
+        assert_eq!(merged.approval_policy, ApprovalPolicy::Auto);
+        assert!(!merged.auto_context);
+        assert_eq!(merged.agent_backend, AgentBackend::Acp);
+        assert_eq!(merged.acp_command, "my-agent --acp");
+        assert_eq!(merged.acp_init_command, "fnm use 26");
+        // Untouched fields keep the Winc settings.
+        assert_eq!(merged.rules_file, base.rules_file);
+    }
+
+    #[test]
+    fn saves_and_loads_override_file_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_panel_settings_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        assert!(SavedPanelSettings::load_from(&path).is_none());
+        let saved = SavedPanelSettings {
+            approval_policy: Some("edits".into()),
+            ..Default::default()
+        };
+        saved.save_to(&path).unwrap();
+        assert_eq!(SavedPanelSettings::load_from(&path), Some(saved));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("edits"), "{text}");
+        assert!(!text.contains("chat_model"), "{text}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn diff_saves_extended_fields_and_applies_consistently() {
+        let base = PluginConfig::default();
+        let mut draft = SettingsDraft::from_config(&base);
+        assert!(draft.to_overrides(&base).is_empty());
+
+        draft.context_size = "large".into();
+        draft.template = " Qwen-Coder ".into();
+        draft.multiline = "always".into();
+        draft.debounce_ms = "10".into();
+        draft.candidates = "9".into();
+        draft.context_window = "32768".into();
+        draft.disabled_languages = " JSON, Markdown ".into();
+        draft.config_file = " models.json ".into();
+        draft.embedding_model = " nomic-embed-text ".into();
+        draft.embedding_base_url = " http://localhost:11434/v1/ ".into();
+        draft.terminal_context = false;
+        draft.clipboard_context = true;
+
+        let overrides = draft.to_overrides(&base);
+        assert!(!overrides.is_empty());
+        assert_eq!(overrides.context_size.as_deref(), Some("large"));
+        assert_eq!(overrides.template.as_deref(), Some("qwen-coder"));
+        assert_eq!(overrides.multiline.as_deref(), Some("always"));
+        assert_eq!(overrides.debounce_ms, Some(50));
+        assert_eq!(overrides.candidates, Some(4));
+        assert_eq!(overrides.context_window, Some(32_768));
+        assert_eq!(
+            overrides.disabled_languages.as_deref(),
+            Some("json, markdown")
+        );
+        assert_eq!(overrides.config_file.as_deref(), Some("models.json"));
+        assert_eq!(
+            overrides.embedding_model.as_deref(),
+            Some("nomic-embed-text")
+        );
+        assert_eq!(
+            overrides.embedding_base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(overrides.terminal_context, Some(false));
+        assert_eq!(overrides.clipboard_context, Some(true));
+        // Existing fields stay untouched when unchanged.
+        assert!(overrides.provider.is_none());
+        assert!(overrides.chat_model.is_none());
+
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.context_size, ContextSize::Large);
+        assert_eq!(merged.template, "qwen-coder");
+        assert_eq!(merged.multiline, MultilineMode::Always);
+        assert_eq!(merged.debounce_ms, 50);
+        assert_eq!(merged.candidate_count, 4);
+        assert_eq!(merged.context_window, 32_768);
+        assert_eq!(merged.disabled_languages, vec!["json", "markdown"]);
+        assert_eq!(merged.config_file, "models.json");
+        assert_eq!(merged.embedding_model, "nomic-embed-text");
+        assert_eq!(merged.embedding_base_url, "http://localhost:11434/v1");
+        assert!(!merged.terminal_context);
+        assert!(merged.clipboard_context);
+
+        // Applying the saved draft directly onto config yields the same values.
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied, merged);
+        // A roundtripped draft still reports no further differences.
+        assert!(SettingsDraft::from_config(&applied)
+            .to_overrides(&applied)
+            .is_empty());
+    }
+
+    #[test]
+    fn applied_config_keeps_untouched_extended_fields() {
+        let base = PluginConfig::from_settings(&serde_json::json!({
+            "template": "codestral",
+            "contextSize": "compact",
+            "multiline": "never",
+            "debounceMs": 500,
+            "candidates": 2,
+            "contextWindow": 16384,
+            "disabledLanguages": "markdown, json",
+            "configFile": "base.json",
+            "embeddingModel": "embed-a",
+            "embeddingBaseUrl": "http://base/",
+            "terminalContext": false,
+            "clipboardContext": true
+        }));
+        let mut draft = SettingsDraft::from_config(&base);
+        assert!(draft.to_overrides(&base).is_empty());
+        draft.candidates = "3".into();
+        draft.clipboard_context = false;
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(overrides.candidates, Some(3));
+        assert_eq!(overrides.clipboard_context, Some(false));
+        assert!(overrides.context_size.is_none());
+        assert!(overrides.template.is_none());
+        assert!(overrides.multiline.is_none());
+        assert!(overrides.debounce_ms.is_none());
+        assert!(overrides.context_window.is_none());
+        assert!(overrides.disabled_languages.is_none());
+        assert!(overrides.config_file.is_none());
+        assert!(overrides.embedding_model.is_none());
+        assert!(overrides.embedding_base_url.is_none());
+        assert!(overrides.terminal_context.is_none());
+
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(merged, applied);
+        assert_eq!(merged.candidate_count, 3);
+        assert!(!merged.clipboard_context);
+        assert_eq!(merged.template, "codestral");
+        assert_eq!(merged.debounce_ms, 500);
+        assert_eq!(merged.context_window, 16_384);
+    }
+
+    #[test]
+    fn clamps_enums_and_ranges_when_saving_and_applying() {
+        let base = PluginConfig::from_settings(&serde_json::json!({ "candidates": 2 }));
+        let mut draft = SettingsDraft::from_config(&base);
+        draft.context_size = "nonsense".into();
+        draft.multiline = "sometimes".into();
+        draft.debounce_ms = "99999".into();
+        draft.candidates = "0".into();
+        draft.context_window = "not-a-number".into();
+        let overrides = draft.to_overrides(&base);
+        assert!(overrides.context_size.is_none());
+        assert!(overrides.multiline.is_none());
+        assert_eq!(overrides.debounce_ms, Some(3000));
+        assert_eq!(overrides.candidates, Some(1));
+        assert!(overrides.context_window.is_none());
+
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied.context_size, ContextSize::Balanced);
+        assert_eq!(applied.multiline, MultilineMode::Auto);
+        assert_eq!(applied.debounce_ms, 3000);
+        assert_eq!(applied.candidate_count, 1);
+        assert_eq!(applied.context_window, 0);
+
+        // Raw SavedPanelSettings values are clamped too.
+        let raw = SavedPanelSettings {
+            context_size: Some("LARGE".into()),
+            multiline: Some("Never".into()),
+            debounce_ms: Some(1),
+            candidates: Some(99),
+            context_window: Some(65_536),
+            ..Default::default()
+        };
+        let mut config = base;
+        raw.apply_to(&mut config);
+        assert_eq!(config.context_size, ContextSize::Large);
+        assert_eq!(config.multiline, MultilineMode::Never);
+        assert_eq!(config.debounce_ms, 50);
+        assert_eq!(config.candidate_count, 4);
+        assert_eq!(config.context_window, 65_536);
+    }
+
+    #[test]
+    fn extended_override_file_roundtrips() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_panel_ext_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let saved = SavedPanelSettings {
+            context_size: Some("compact".into()),
+            template: Some("deepseek".into()),
+            multiline: Some("always".into()),
+            debounce_ms: Some(750),
+            candidates: Some(3),
+            context_window: Some(131_072),
+            disabled_languages: Some("markdown".into()),
+            config_file: Some("cfg.json".into()),
+            embedding_model: Some("embed".into()),
+            embedding_base_url: Some("http://localhost:1234/v1".into()),
+            terminal_context: Some(true),
+            clipboard_context: Some(true),
+            ..Default::default()
+        };
+        saved.save_to(&path).unwrap();
+        assert_eq!(SavedPanelSettings::load_from(&path), Some(saved.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("context_window"), "{text}");
+        assert!(text.contains("clipboard_context"), "{text}");
+        assert!(!text.contains("provider"), "{text}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn always_allow_tools_diff_apply_and_clear() {
+        let base = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file", "run_command"]
+        }));
+        let mut draft = SettingsDraft::from_config(&base);
+        assert_eq!(draft.always_allow_tools, "read_file, run_command");
+        assert!(draft.to_overrides(&base).is_empty());
+
+        // Whitespace or duplicate edits normalize to the same list and save nothing.
+        draft.always_allow_tools = " read_file , run_command, READ_FILE ".into();
+        assert!(draft.to_overrides(&base).is_empty());
+
+        // Adding a tool saves only the normalized list.
+        draft.always_allow_tools = " read_file , edit_file, BAD TOOL, edit_file ".into();
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(
+            overrides.always_allow_tools,
+            Some(vec!["read_file".to_owned(), "edit_file".to_owned()])
+        );
+        assert!(overrides.provider.is_none());
+        assert!(overrides.disabled_languages.is_none());
+        let mut merged = base.clone();
+        overrides.apply_to(&mut merged);
+        assert_eq!(merged.always_allow_tools, vec!["read_file", "edit_file"]);
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert_eq!(applied.always_allow_tools, merged.always_allow_tools);
+        assert!(SettingsDraft::from_config(&merged)
+            .to_overrides(&merged)
+            .is_empty());
+
+        // Clearing the text field stores an empty list override that clears the base.
+        draft.always_allow_tools = "  ".into();
+        let cleared = draft.to_overrides(&base);
+        assert_eq!(cleared.always_allow_tools, Some(vec![]));
+        let mut cleared_config = base.clone();
+        cleared.apply_to(&mut cleared_config);
+        assert!(cleared_config.always_allow_tools.is_empty());
+
+        // An empty field against a base without tools saves no override.
+        let base_empty = PluginConfig::default();
+        let mut empty_draft = SettingsDraft::from_config(&base_empty);
+        empty_draft.always_allow_tools = "".into();
+        assert!(empty_draft
+            .to_overrides(&base_empty)
+            .always_allow_tools
+            .is_none());
+    }
+
+    #[test]
+    fn always_allow_tools_saved_settings_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "winc_complete_panel_always_allow_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let saved = SavedPanelSettings {
+            always_allow_tools: Some(vec!["run_command".into(), "edit_file".into()]),
+            ..Default::default()
+        };
+        assert!(!saved.is_empty());
+        saved.save_to(&path).unwrap();
+        assert_eq!(SavedPanelSettings::load_from(&path), Some(saved.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("always_allow_tools"), "{text}");
+        let _ = fs::remove_file(&path);
+
+        let mut config = PluginConfig::default();
+        saved.apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["run_command", "edit_file"]);
+
+        // An explicit empty list is persisted and clears the config.
+        let empty = SavedPanelSettings {
+            always_allow_tools: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(!empty.is_empty());
+        let mut config = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file"]
+        }));
+        empty.apply_to(&mut config);
+        assert!(config.always_allow_tools.is_empty());
+
+        // Saved entries are normalized on apply.
+        let raw = SavedPanelSettings {
+            always_allow_tools: Some(vec![
+                " Run_Command ".into(),
+                "bad tool".into(),
+                "run_command".into(),
+            ]),
+            ..Default::default()
+        };
+        let mut config = PluginConfig::default();
+        raw.apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["run_command"]);
+
+        // A saved file without the field leaves the configured list untouched.
+        let mut config = PluginConfig::from_settings(&serde_json::json!({
+            "alwaysAllowTools": ["read_file"]
+        }));
+        SavedPanelSettings::default().apply_to(&mut config);
+        assert_eq!(config.always_allow_tools, vec!["read_file"]);
+    }
