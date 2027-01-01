@@ -42,6 +42,8 @@ impl Engine {
         };
         self.chat.session.show_help = false;
         self.chat.session.draft = text.clone();
+        self.chat.session.slash_selected = 0;
+        self.chat.session.slash_closed = false;
         self.set_chat_input(&text);
         self.render_chat_full();
         self.focus_chat_input();
@@ -82,9 +84,71 @@ impl Engine {
         let text = format!("/{} {} ", command.name, choice);
         self.chat.session.show_help = false;
         self.chat.session.draft = text.clone();
+        self.chat.session.slash_selected = 0;
+        self.chat.session.slash_closed = false;
         self.set_chat_input(&text);
         self.render_chat_full();
         self.focus_chat_input();
+    }
+
+    /// Handles Up/Down/Tab/Enter/Escape forwarded by Winc while the slash palette is active.
+    pub(super) fn handle_chat_input_key(&mut self, key: &str) {
+        if !self.chat.open || self.chat.session.streaming {
+            return;
+        }
+        let ids = page::slash_button_ids(&self.chat.session, self.locale);
+        if ids.is_empty() {
+            if key == "enter" {
+                self.start_chat_turn();
+            }
+            return;
+        }
+        let last = ids.len() - 1;
+        let at = self.chat.session.slash_selected.min(last);
+        match key {
+            "up" | "down" => {
+                let next = if key == "up" {
+                    if at == 0 {
+                        last
+                    } else {
+                        at - 1
+                    }
+                } else if at == last {
+                    0
+                } else {
+                    at + 1
+                };
+                self.chat.session.slash_selected = next;
+                if self.chat.open {
+                    self.rpc.notify(
+                        "winc/update",
+                        json!({
+                            "page": page::PAGE_ID,
+                            "id": "slash_panel",
+                            "node": page::slash_panel_node(&self.chat.session, self.locale),
+                        }),
+                    );
+                }
+                self.reveal_chat_node(&ids[next]);
+            }
+            "tab" | "enter" => {
+                let id = ids[at].clone();
+                self.chat.session.slash_selected = 0;
+                // Keyboard selection has no Winc click/activate pair, so do not let the
+                // click-dedupe guard swallow this action or the next deliberate click.
+                self.chat.last_action = None;
+                self.handle_chat_action(&id);
+                self.chat.last_action = None;
+                self.focus_chat_input();
+            }
+            "escape" => {
+                self.chat.session.slash_closed = true;
+                self.chat.session.slash_selected = 0;
+                self.render_chat_full();
+                self.focus_chat_input();
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn acp_can_queue(&self) -> bool {
@@ -93,14 +157,15 @@ impl Engine {
             && (self.chat.acp.is_some() || self.chat.acp_prewarm_seq.is_some())
     }
 
-    /// Queues the current composer content while an ACP turn is running.
+    /// Queues the current composer content while an ACP turn is running. Image-only and
+    /// context-only follow-ups are allowed, matching ACP prompt blocks.
     pub(super) fn enqueue_acp_followup(&mut self) {
         let text = self.chat.session.draft.trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
         let context = std::mem::take(&mut self.chat.session.attached);
         let images = std::mem::take(&mut self.chat.session.attached_images);
+        if text.is_empty() && context.is_empty() && images.is_empty() {
+            return;
+        }
         self.chat.session.draft.clear();
         self.chat.acp_queue_next_id = self.chat.acp_queue_next_id.wrapping_add(1).max(1);
         let id = self.chat.acp_queue_next_id;
@@ -759,6 +824,8 @@ impl Engine {
                     let text = format!("/{name} ");
                     self.chat.session.show_help = false;
                     self.chat.session.draft = text.clone();
+                    self.chat.session.slash_selected = 0;
+                    self.chat.session.slash_closed = false;
                     self.set_chat_input(&text);
                     self.render_chat_full();
                     self.focus_chat_input();

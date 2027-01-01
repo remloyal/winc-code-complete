@@ -59,6 +59,12 @@ pub struct ChatSession {
     pub custom_command_entries: Vec<(String, String)>,
     /// Whether the `/help` command card is currently shown in the composer.
     pub show_help: bool,
+    /// Highlighted slash-palette entry for keyboard navigation (not persisted).
+    pub slash_selected: usize,
+    /// True after Escape closed the slash palette until the draft changes again.
+    pub slash_closed: bool,
+    /// Whether the last rendered composer input declared slash navigation keys.
+    pub slash_keys_declared: bool,
     history_path: PathBuf,
 }
 

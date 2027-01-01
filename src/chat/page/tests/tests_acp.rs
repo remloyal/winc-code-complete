@@ -713,6 +713,95 @@ fn shows_next_level_argument_choices_for_enumerated_acp_commands() {
 
 
 #[test]
+fn slash_palette_keyboard_targets_selection_and_close() {
+    fn button<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+        let object = node.as_object()?;
+        if object.get("type").and_then(Value::as_str) == Some("button")
+            && object.get("id").and_then(Value::as_str) == Some(id)
+        {
+            return Some(node);
+        }
+        object
+            .get("children")
+            .and_then(Value::as_array)?
+            .iter()
+            .find_map(|child| button(child, id))
+    }
+    set_acp_view(Some(AcpView {
+        commands: vec![
+            crate::acp::AcpCommand {
+                name: "goal".into(),
+                description: "Start a goal".into(),
+                input_hint: None,
+            },
+            crate::acp::AcpCommand {
+                name: "goal-status".into(),
+                description: "Show goal status".into(),
+                input_hint: None,
+            },
+        ],
+        ..Default::default()
+    }));
+    let mut session = sample_session();
+    session.draft = "/goal".into();
+    let ids = slash_button_ids(&session, UiLocale::En);
+    assert_eq!(ids, vec!["insertcmd:goal", "insertcmd:goal-status"]);
+    assert!(slash_keys_active(&session, UiLocale::En));
+    let input = composer_input_node(&session, UiLocale::En);
+    assert_eq!(
+        input["keys"],
+        json!(["up", "down", "tab", "enter", "escape"])
+    );
+
+    session.slash_selected = 1;
+    let node = slash_panel_node(&session, UiLocale::En);
+    assert_eq!(button(&node, "insertcmd:goal").unwrap()["primary"], false);
+    assert_eq!(
+        button(&node, "insertcmd:goal-status").unwrap()["primary"],
+        true
+    );
+    assert_eq!(
+        button(&node, "insertcmd:goal-status").unwrap()["subtle"],
+        false
+    );
+
+    session.slash_closed = true;
+    assert!(!slash_keys_active(&session, UiLocale::En));
+    let closed = slash_panel_node(&session, UiLocale::En);
+    assert_eq!(closed["children"], json!([]));
+    assert!(composer_input_node(&session, UiLocale::En)
+        .get("keys")
+        .is_none());
+
+    session.slash_closed = false;
+    session.draft = "/zzz".into();
+    assert!(!slash_keys_active(&session, UiLocale::En));
+    set_acp_view(None);
+}
+
+#[test]
+fn renders_attachment_only_acp_queue_items() {
+    let queue = vec![
+        crate::chat::AcpQueuedMessage {
+            id: 3,
+            text: String::new(),
+            context: vec![crate::chat::session::ContextItem {
+                label: "notes.txt".into(),
+                code: "notes content\n".into(),
+                target: None,
+            }],
+            images: Vec::new(),
+            paused: false,
+        },
+    ];
+    let en = acp_queue_card(&queue, true, UiLocale::En).to_string();
+    assert!(en.contains("Queued · 1 context item(s)"), "{en}");
+    assert!(en.contains("acp_queue_stop_send:3"), "{en}");
+    let zh = acp_queue_card(&queue, true, UiLocale::Zh).to_string();
+    assert!(zh.contains("排队中 · 1 个上下文"), "{zh}");
+}
+
+#[test]
 fn renders_acp_queue_card_with_actions_and_queue_placeholder() {
     let queue = vec![
         crate::chat::AcpQueuedMessage {

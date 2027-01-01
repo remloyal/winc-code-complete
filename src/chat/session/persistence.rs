@@ -77,6 +77,9 @@ impl ChatSession {
             custom_commands: Vec::new(),
             custom_command_entries: Vec::new(),
             show_help: false,
+            slash_selected: 0,
+            slash_closed: false,
+            slash_keys_declared: false,
             history_path,
         };
         if let Some(file) = session.read_stored() {

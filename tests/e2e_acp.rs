@@ -6269,3 +6269,148 @@ async fn e2e_acp_close_running_tab_requires_confirmation() {
     assert!(status.success(), "plugin exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_acp_queues_attachment_only_followup() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_queue_ctx_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/notes.txt"), "notes content\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_SLOW_MS", "1500")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText", "winc/drop"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "input",
+            "value": "ACP_SLOW first turn"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/drop",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "chat_root",
+            "paths": [root.join("src/notes.txt").to_string_lossy()]
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("notes.txt")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "send" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Queued · 1 context item(s)")
+            && text.contains("acp_queue_stop_send:1")
+            && !text.contains("rmctx:0")
+    })
+    .await;
+    let log = wait_log(&mock_log, &["prompt blocks: resource"]).await;
+    assert!(
+        log.lines().any(|line| line == "prompt: "),
+        "context-only queued prompt should have no text blocks: {log}"
+    );
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !text.contains("Queued · 1 context item(s)")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}

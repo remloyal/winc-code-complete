@@ -43,6 +43,8 @@ impl Engine {
                         .to_owned();
                     if id == Some(page::INPUT_ID) {
                         self.chat.session.draft = value;
+                        self.chat.session.slash_selected = 0;
+                        self.chat.session.slash_closed = false;
                         if self.chat.open {
                             self.rpc.notify(
                                 "winc/update",
@@ -73,6 +75,7 @@ impl Engine {
                                 }),
                             );
                         }
+                        self.sync_slash_input_keys();
                     } else if id == Some("chat_search") {
                         page::set_chat_search(true, value);
                         if self.chat.open {
@@ -167,6 +170,15 @@ impl Engine {
                 self.attach_dropped_paths(&paths);
                 true
             }
+            "winc/key" => {
+                if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID)
+                    && params.get("id").and_then(Value::as_str) == Some(page::INPUT_ID)
+                {
+                    let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+                    self.handle_chat_input_key(key);
+                }
+                true
+            }
             "winc/submit" => {
                 if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID)
                     && params.get("id").and_then(Value::as_str) == Some(page::INPUT_ID)
@@ -174,6 +186,8 @@ impl Engine {
                     if let Some(value) = params.get("value").and_then(Value::as_str) {
                         self.chat.session.draft = value.to_owned();
                     }
+                    self.chat.session.slash_selected = 0;
+                    self.chat.session.slash_closed = false;
                     self.start_chat_turn();
                 }
                 true

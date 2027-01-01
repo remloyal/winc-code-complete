@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### ACP attachment-only follow-ups and slash keyboard navigation
+- **Attachment-only follow-ups**: ACP prompts and queued follow-ups may now contain only attached context items or images without text (`prepare_user_turn_raw` allows attachment-only turns; the composer/queue accept an empty draft when images/context are attached). Queue cards show fallback labels such as `1 context item(s)` / `1 个上下文` instead of an empty text; attachment items are still cleared from the composer when queued and sent as embedded `resource`/image prompt blocks. E2E queues a context-only follow-up during a slow turn and verifies the agent receives a `resource` block with no text.
+- **Slash palette keyboard navigation**: while the slash palette shows actionable entries, the composer input declares `keys` (`up`, `down`, `tab`, `enter`, `escape`) and the palette marks the selected button with primary styling. Up/Down wrap the highlight (with `winc/reveal`), Tab/Enter activate the highlighted command/group/argument option without sending (clearing the click-dedupe guard), and Escape closes the palette until the draft changes again. Input node updates are sent only when key declaration toggles. Unit and chat e2e cover target order, selection styling, key declaration, Down/Up/Enter insertion and Escape closing.
+- Tests: 269 unit + 79 e2e (31 ACP, 18 Agent, 24 Chat, 6 protocol) = 348 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### ACP permission queue, reopen option restore and tab close confirmation
 - **Concurrent permission queue**: `session/request_permission` requests are kept in a per-tab queue instead of cancelling the previous request; the approval card answers the oldest request and shows `(+N more pending)` / `（另有 N 个等待审批）`. Cancel/Stop/subagent cancellation resolve matching queued requests as `cancelled` without dropping unrelated ones. E2E covers two concurrent requests answered Allow once then Deny.
 - **Remembered options after reopen**: `session/load`, `session/resume` and `session/fork` now re-apply remembered per-agent config options (except legacy mode) when the reopened session reports different values, chaining `session/set_config_option` requests until settled. E2E resumes a stored session with reset agent defaults and verifies model/fast options are restored and logged after `session/resume`.

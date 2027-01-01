@@ -178,6 +178,10 @@ pub fn run_mock_agent() {
     let reset_config_on_reopen = std::env::var("WINC_ACP_MOCK_RESET_CONFIG_ON_REOPEN")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let slow_ms = std::env::var("WINC_ACP_MOCK_SLOW_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(400);
     let protocol_version = std::env::var("WINC_ACP_MOCK_PROTOCOL_VERSION")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -788,7 +792,7 @@ pub fn run_mock_agent() {
                 }
                 if prompt.contains("ACP_SLOW") {
                     log("slow trigger");
-                    thread::sleep(Duration::from_millis(400));
+                    thread::sleep(Duration::from_millis(slow_ms));
                     log("slow done");
                 }
                 chunk(&mut out, &session, "Hello from ACP.");

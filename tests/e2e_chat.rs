@@ -2924,6 +2924,93 @@ async fn e2e_chat_slash_help_pins_branch_and_import_history() {
             && msg["params"]["id"] == "slash_panel"
             && text.contains("insertcmd:help")
             && text.contains("insertcmd:explain")
+            && find_node(&msg["params"]["node"], "insertcmd:explain")
+                .is_some_and(|button| button["primary"] == true)
+    })
+    .await;
+
+    // While the palette shows, the composer input declares slash navigation keys.
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "input"
+            && msg["params"]["node"]["keys"]
+                .as_array()
+                .is_some_and(|keys| {
+                    ["up", "down", "tab", "enter", "escape"]
+                        .iter()
+                        .all(|key| keys.iter().any(|item| item == key))
+                })
+    })
+    .await;
+    // Down/Up move the highlight, Enter inserts the selected command without sending, and
+    // Escape closes the palette until the draft changes.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/key",
+        "params": { "page": "chat", "tab": 42, "id": "input", "key": "down" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+            && find_node(&msg["params"]["node"], "insertcmd:fix")
+                .is_some_and(|button| button["primary"] == true)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/key",
+        "params": { "page": "chat", "tab": 42, "id": "input", "key": "up" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+            && find_node(&msg["params"]["node"], "insertcmd:explain")
+                .is_some_and(|button| button["primary"] == true)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/key",
+        "params": { "page": "chat", "tab": 42, "id": "input", "key": "enter" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "input")
+                .is_some_and(|input| input["value"] == "/explain ")
+    })
+    .await;
+    assert!(
+        host.set_inputs.iter().any(|value| value == "/explain "),
+        "Enter should insert the highlighted command: {:?}",
+        host.set_inputs
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+            && find_node(&msg["params"]["node"], "insertcmd:explain").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/key",
+        "params": { "page": "chat", "tab": 42, "id": "input", "key": "escape" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "input")
+                .is_some_and(|input| input.get("keys").is_none())
+            && find_node(&msg["params"]["nodes"], "slash_panel")
+                .is_some_and(|panel| panel["children"] == json!([]))
     })
     .await;
 

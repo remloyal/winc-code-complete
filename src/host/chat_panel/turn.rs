@@ -2,24 +2,29 @@ use super::*;
 
 impl Engine {
     pub(super) fn start_chat_turn(&mut self) {
+        let acp_backend = self.chat.agent_mode && self.active_acp_backend();
+        let input = self.chat.session.draft.trim().to_owned();
+        let has_images = !self.chat.session.attached_images.is_empty();
+        let has_context = !self.chat.session.attached.is_empty();
+        let can_send_empty = has_images || (acp_backend && has_context);
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
             || self.chat.subagents_active()
         {
-            if self.chat.session.streaming && self.acp_can_queue() {
+            if self.chat.session.streaming
+                && self.acp_can_queue()
+                && (!input.is_empty() || can_send_empty)
+            {
                 self.enqueue_acp_followup();
             }
             return;
         }
         self.chat.acp_option_picker = None;
         self.chat.acp_session_picker = None;
-        let input = self.chat.session.draft.trim().to_owned();
-        if input.is_empty() && self.chat.session.attached_images.is_empty() {
+        if input.is_empty() && !can_send_empty {
             return;
         }
-        let acp_backend =
-            self.chat.agent_mode && self.active_acp_backend();
         let acp_command = self.acp_advertises_command(&input);
         if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
@@ -387,7 +392,7 @@ impl Engine {
             self.chat.session.auto_compact_if_needed()
         };
         let turn_target = self.chat.session.attached.iter().find_map(|i| i.target);
-        let prepared = if acp_command {
+        let prepared = if acp_command || (acp_backend && input.trim().is_empty()) {
             self.chat.session.prepare_user_turn_raw(&input)
         } else {
             self.chat

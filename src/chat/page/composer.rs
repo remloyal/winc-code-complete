@@ -244,64 +244,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         locale,
     ));
 
-    let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
-    let placeholder = if session.streaming && acp.is_some() {
-        match locale {
-            UiLocale::En => {
-                "Queue a follow-up… (Enter to queue, Shift+Enter newline)".to_owned()
-            }
-            UiLocale::Zh => "输入后续消息…（Enter 排队，Shift+Enter 换行）".to_owned(),
-        }
-    } else if acp_command_count > 0 {
-        match locale {
-            UiLocale::En => format!(
-                "Describe what to build… (Enter to send, Shift+Enter newline; type / for {acp_command_count} ACP commands)"
-            ),
-            UiLocale::Zh => format!(
-                "描述要构建的内容…（Enter 发送，Shift+Enter 换行；输入 / 查看 {acp_command_count} 个 ACP 命令）"
-            ),
-        }
-    } else {
-        let mut command_list =
-            "/explain /fix /test /doc /refactor /export /compact /clear /help".to_owned();
-        if !session.custom_commands.is_empty() {
-            let extra = session
-                .custom_commands
-                .iter()
-                .take(4)
-                .map(|name| format!("/{name}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            command_list.push(' ');
-            command_list.push_str(&extra);
-            if session.custom_commands.len() > 4 {
-                command_list.push_str(" …");
-            }
-        }
-        match locale {
-            UiLocale::En => {
-                format!(
-                    "Describe what to build… (Enter to send, Shift+Enter newline; {command_list})"
-                )
-            }
-            UiLocale::Zh => {
-                format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
-            }
-        }
-    };
-    let mut input_node = json!({
-        "type": "input",
-        "id": INPUT_ID,
-        "multiline": true,
-        "minLines": 5,
-        "submit": "enter",
-        "placeholder": placeholder,
-        "value": session.draft
-    });
-    if image_previews() {
-        input_node["images"] = json!(true);
-    }
-    children.push(input_node);
+    children.push(input_node(session, locale));
 
     let mut actions = vec![
         icon_button(
@@ -623,5 +566,72 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         bottom["drop"] = json!(true);
     }
     bottom
+}
+
+/// Composer input node. It also declares the keys Winc forwards while the slash palette shows
+/// actionable entries, so Up/Down/Tab/Enter/Escape can drive selection without sending.
+pub fn input_node(session: &ChatSession, locale: UiLocale) -> Value {
+    let acp = acp_view();
+    let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
+    let placeholder = if session.streaming && acp.is_some() {
+        match locale {
+            UiLocale::En => {
+                "Queue a follow-up… (Enter to queue, Shift+Enter newline)".to_owned()
+            }
+            UiLocale::Zh => "输入后续消息…（Enter 排队，Shift+Enter 换行）".to_owned(),
+        }
+    } else if acp_command_count > 0 {
+        match locale {
+            UiLocale::En => format!(
+                "Describe what to build… (Enter to send, Shift+Enter newline; type / for {acp_command_count} ACP commands)"
+            ),
+            UiLocale::Zh => format!(
+                "描述要构建的内容…（Enter 发送，Shift+Enter 换行；输入 / 查看 {acp_command_count} 个 ACP 命令）"
+            ),
+        }
+    } else {
+        let mut command_list =
+            "/explain /fix /test /doc /refactor /export /compact /clear /help".to_owned();
+        if !session.custom_commands.is_empty() {
+            let extra = session
+                .custom_commands
+                .iter()
+                .take(4)
+                .map(|name| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            command_list.push(' ');
+            command_list.push_str(&extra);
+            if session.custom_commands.len() > 4 {
+                command_list.push_str(" …");
+            }
+        }
+        match locale {
+            UiLocale::En => {
+                format!(
+                    "Describe what to build… (Enter to send, Shift+Enter newline; {command_list})"
+                )
+            }
+            UiLocale::Zh => {
+                format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
+            }
+        }
+    };
+    let mut input_node = json!({
+        "type": "input",
+        "id": INPUT_ID,
+        "multiline": true,
+        "minLines": 5,
+        "submit": "enter",
+        "placeholder": placeholder,
+        "value": session.draft
+    });
+    if image_previews() {
+        input_node["images"] = json!(true);
+    }
+    if super::commands::slash_keys_active(session, locale) {
+        input_node["keys"] = json!(["up", "down", "tab", "enter", "escape"]);
+    }
+    input_node
 }
 

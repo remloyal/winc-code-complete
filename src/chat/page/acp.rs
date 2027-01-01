@@ -768,7 +768,31 @@ pub fn acp_queue_card(queue: &[AcpQueuedMessage], streaming: bool, locale: UiLoc
                 UiLocale::Zh => "排队中",
             }
         };
-        let text = clip_chars(item.text.trim(), 120);
+        let text = if !item.text.trim().is_empty() {
+            clip_chars(item.text.trim(), 120)
+        } else {
+            let mut parts = Vec::new();
+            if !item.images.is_empty() {
+                parts.push(match locale {
+                    UiLocale::En => format!("{} image(s)", item.images.len()),
+                    UiLocale::Zh => format!("{} 张图片", item.images.len()),
+                });
+            }
+            if !item.context.is_empty() {
+                parts.push(match locale {
+                    UiLocale::En => format!("{} context item(s)", item.context.len()),
+                    UiLocale::Zh => format!("{} 个上下文", item.context.len()),
+                });
+            }
+            if parts.is_empty() {
+                match locale {
+                    UiLocale::En => "(empty)".to_owned(),
+                    UiLocale::Zh => "（空）".to_owned(),
+                }
+            } else {
+                parts.join(", ")
+            }
+        };
         let mut buttons = Vec::new();
         if item.paused || !streaming {
             let label = match locale {

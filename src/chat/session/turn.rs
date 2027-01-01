@@ -15,6 +15,9 @@ impl ChatSession {
             usage: std::mem::take(&mut self.usage),
             pending_delete: self.pending_delete.take(),
             show_help: std::mem::replace(&mut self.show_help, false),
+            slash_selected: std::mem::take(&mut self.slash_selected),
+            slash_closed: std::mem::replace(&mut self.slash_closed, false),
+            slash_keys_declared: std::mem::replace(&mut self.slash_keys_declared, false),
         }
     }
 
@@ -29,6 +32,9 @@ impl ChatSession {
         self.usage = state.usage;
         self.pending_delete = state.pending_delete;
         self.show_help = state.show_help;
+        self.slash_selected = state.slash_selected;
+        self.slash_closed = state.slash_closed;
+        self.slash_keys_declared = state.slash_keys_declared;
     }
 
     /// Attaches usage to the most recent assistant message (after a reply/tool call was pushed).
@@ -113,22 +119,25 @@ impl ChatSession {
         input: &str,
         custom: &[crate::chat::commands::CustomCommand],
     ) -> Option<(String, Vec<ContextItem>)> {
-        self.prepare_user_turn_inner(input, Some(custom))
+        self.prepare_user_turn_inner(input, Some(custom), false)
     }
 
     /// Records a user turn without expanding plugin slash commands (used for commands owned by
-    /// an external ACP agent).
+    /// an external ACP agent). ACP prompts may also be attachment-only (images or context).
     pub fn prepare_user_turn_raw(&mut self, input: &str) -> Option<(String, Vec<ContextItem>)> {
-        self.prepare_user_turn_inner(input, None)
+        self.prepare_user_turn_inner(input, None, true)
     }
 
     fn prepare_user_turn_inner(
         &mut self,
         input: &str,
         custom: Option<&[crate::chat::commands::CustomCommand]>,
+        allow_attachment_only: bool,
     ) -> Option<(String, Vec<ContextItem>)> {
         let raw = input.trim();
-        if (raw.is_empty() && self.attached_images.is_empty()) || self.streaming {
+        let has_attachments = !self.attached_images.is_empty()
+            || (allow_attachment_only && !self.attached.is_empty());
+        if (raw.is_empty() && !has_attachments) || self.streaming {
             return None;
         }
         let expanded = match custom {
@@ -148,6 +157,8 @@ impl ChatSession {
         self.last_error = None;
         self.notice = None;
         self.show_help = false;
+        self.slash_selected = 0;
+        self.slash_closed = false;
         self.trim_messages();
         self.save();
         Some((expanded, context))

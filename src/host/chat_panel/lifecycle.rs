@@ -433,9 +433,34 @@ impl Engine {
             json!({ "page": page::PAGE_ID, "nodes": nodes }),
         );
         self.sync_pictures_after_render();
+        self.chat.session.slash_keys_declared =
+            page::slash_keys_active(&self.chat.session, self.locale);
         self.chat.dirty_full = false;
         self.chat.dirty_stream = false;
         self.chat.flush_at = None;
+    }
+
+    /// Updates only the composer input node when slash keyboard keys become active/inactive.
+    pub(super) fn sync_slash_input_keys(&mut self) {
+        if !self.chat.open {
+            return;
+        }
+        let active = page::slash_keys_active(&self.chat.session, self.locale);
+        if active == self.chat.session.slash_keys_declared {
+            return;
+        }
+        self.chat.session.slash_keys_declared = active;
+        if self.background_dispatch {
+            return;
+        }
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": page::INPUT_ID,
+                "node": page::composer_input_node(&self.chat.session, self.locale),
+            }),
+        );
     }
 
     /// Re-renders only the message list (`chat_root`) so typing in the search box does not

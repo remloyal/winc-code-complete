@@ -472,7 +472,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
     let draft = session.draft.trim_start();
     let show_help = session.show_help && draft.is_empty();
     let command_fragment = draft.starts_with('/') && !draft.contains(char::is_whitespace);
-    if !show_help && !command_fragment {
+    if !show_help && (!command_fragment || session.slash_closed) {
         return empty;
     }
     let mut children = Vec::new();
@@ -770,13 +770,77 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
             }));
         }
     }
-    json!({
+    let mut node = json!({
         "type": "box",
         "id": "slash_panel",
         "style": "card",
         "gap": 2,
         "children": children
-    })
+    });
+    if !show_help {
+        mark_selected_button(&mut node, session.slash_selected);
+    }
+    node
+}
+
+fn collect_button_ids(node: &Value, ids: &mut Vec<String>) {
+    let Some(object) = node.as_object() else {
+        return;
+    };
+    if object.get("type").and_then(Value::as_str) == Some("button") {
+        if let Some(id) = object.get("id").and_then(Value::as_str) {
+            ids.push(id.to_owned());
+        }
+    }
+    if let Some(Value::Array(children)) = object.get("children") {
+        for child in children {
+            collect_button_ids(child, ids);
+        }
+    }
+}
+
+fn mark_selected_button(node: &mut Value, selected: usize) {
+    fn visit(node: &mut Value, selected: usize, index: &mut usize) {
+        let Some(object) = node.as_object_mut() else {
+            return;
+        };
+        let is_button = object.get("type").and_then(Value::as_str) == Some("button");
+        if is_button {
+            if *index == selected {
+                object.insert("primary".to_owned(), Value::Bool(true));
+                object.insert("subtle".to_owned(), Value::Bool(false));
+            }
+            *index += 1;
+        }
+        if let Some(Value::Array(children)) = object.get_mut("children") {
+            for child in children {
+                visit(child, selected, index);
+            }
+        }
+    }
+    let mut index = 0;
+    visit(node, selected, &mut index);
+}
+
+/// Actionable button ids of the current slash palette in render order (keyboard targets).
+pub fn slash_button_ids(session: &ChatSession, locale: UiLocale) -> Vec<String> {
+    let node = slash_panel_node(session, locale);
+    let mut ids = Vec::new();
+    collect_button_ids(&node, &mut ids);
+    ids.retain(|id| id != "help_close");
+    ids
+}
+
+/// Whether the composer input should declare up/down/tab/enter/escape for the palette.
+pub fn slash_keys_active(session: &ChatSession, locale: UiLocale) -> bool {
+    if session.streaming || session.show_help || session.slash_closed {
+        return false;
+    }
+    let draft = session.draft.trim_start();
+    if !(draft.starts_with('/') && !draft.contains(char::is_whitespace)) {
+        return false;
+    }
+    !slash_button_ids(session, locale).is_empty()
 }
 
 /// `@` mention suggestion palette shown above the composer while typing a mention token.

@@ -38,7 +38,10 @@ pub use acp::{
 #[allow(unused_imports)]
 pub use acp::NewMenuItem;
 pub use chat::chat_root_node;
-pub use commands::{mention_panel_node, slash_panel_node};
+pub use commands::{
+    mention_panel_node, slash_button_ids, slash_keys_active, slash_panel_node,
+};
+pub use composer::input_node as composer_input_node;
 #[allow(unused_imports)]
 pub use history::format_relative_time;
 pub use history::history_list_node;

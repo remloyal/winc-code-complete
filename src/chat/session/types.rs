@@ -192,5 +192,8 @@ pub struct SessionUiState {
     pub usage: TokenUsage,
     pub pending_delete: Option<u64>,
     pub show_help: bool,
+    pub slash_selected: usize,
+    pub slash_closed: bool,
+    pub slash_keys_declared: bool,
 }
 
