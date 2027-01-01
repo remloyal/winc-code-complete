@@ -738,6 +738,40 @@ pub fn available_commands(value: &Value) -> Vec<AcpCommand> {
         .collect()
 }
 
+/// Selectable argument values parsed from an enumerated `input.hint` such as
+/// `"on|off|toggle"` or `"(no args to show) all | one-at-a-time"`. Free-form hints return empty.
+pub fn command_argument_choices(command: &AcpCommand) -> Vec<String> {
+    let Some(hint) = command
+        .input_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+    else {
+        return Vec::new();
+    };
+    if !hint.contains('|') {
+        return Vec::new();
+    }
+    let mut choices = Vec::new();
+    for part in hint.split('|') {
+        let mut text = part.trim();
+        while let Some(rest) = text.strip_prefix('(') {
+            let Some(close) = rest.find(')') else { break };
+            text = rest[close + 1..].trim();
+        }
+        let text = text.trim_matches(|c: char| matches!(c, '`' | '"' | '\''));
+        if text.is_empty() || text.chars().count() > 40 {
+            return Vec::new();
+        }
+        choices.push(text.to_owned());
+    }
+    if (2..=8).contains(&choices.len()) {
+        choices
+    } else {
+        Vec::new()
+    }
+}
+
 /// Reads the select and boolean entries of a `configOptions` array.
 pub fn config_options(value: &Value) -> Vec<ConfigOption> {
     value
@@ -2349,6 +2383,16 @@ pub fn run_mock_agent() {
                                 { "name": "export", "description": "Export agent session" },
                                 { "name": "session", "description": "Show session stats" },
                                 {
+                                    "name": "autocompact",
+                                    "description": "Toggle automatic context compaction",
+                                    "input": { "hint": "on|off|toggle" }
+                                },
+                                { "name": "morph:plan", "description": "Plan with morph" },
+                                { "name": "morph:work", "description": "Work with morph" },
+                                { "name": "goal", "description": "Start a goal workflow" },
+                                { "name": "goal-contract", "description": "Create a goal contract" },
+                                { "name": "goal-status", "description": "Show goal status" },
+                                {
                                     "name": "longcmd",
                                     "description": long_description.as_str()
                                 },
@@ -3337,5 +3381,25 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         assert_eq!(session_id_params("s1"), json!({ "sessionId": "s1" }));
         assert_eq!(authenticate_params("login"), json!({ "methodId": "login" }));
+    }
+
+    #[test]
+    fn parses_enumerated_argument_choices_from_input_hints() {
+        let command = |hint: Option<&str>| AcpCommand {
+            name: "demo".into(),
+            description: "Demo".into(),
+            input_hint: hint.map(str::to_owned),
+        };
+        assert_eq!(
+            command_argument_choices(&command(Some("on|off|toggle"))),
+            vec!["on", "off", "toggle"]
+        );
+        assert_eq!(
+            command_argument_choices(&command(Some("(no args to show) all | one-at-a-time"))),
+            vec!["all", "one-at-a-time"]
+        );
+        assert!(command_argument_choices(&command(Some("<name>"))).is_empty());
+        assert!(command_argument_choices(&command(Some("optional arguments"))).is_empty());
+        assert!(command_argument_choices(&command(None)).is_empty());
     }
 }

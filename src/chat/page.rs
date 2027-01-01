@@ -3434,6 +3434,348 @@ fn acp_command_row(command: &crate::acp::AcpCommand, locale: UiLocale) -> Value 
     })
 }
 
+/// One node in the hierarchical slash-command tree. Colon-separated names (`morph:plan`) always
+/// nest under their namespace, and hyphen-suffixed commands (`goal-contract`) nest under an
+/// existing parent command (`goal`) so both styles expose a clickable next level.
+struct AcpCommandGroup<'a> {
+    segment: String,
+    prefix: String,
+    command: Option<&'a crate::acp::AcpCommand>,
+    children: Vec<AcpCommandGroup<'a>>,
+    count: usize,
+}
+
+fn acp_command_tree<'a>(commands: &'a [crate::acp::AcpCommand]) -> Vec<AcpCommandGroup<'a>> {
+    fn insert<'a>(
+        nodes: &mut Vec<AcpCommandGroup<'a>>,
+        parent_prefix: &str,
+        segments: &[&str],
+        command: &'a crate::acp::AcpCommand,
+    ) {
+        let Some((segment, rest)) = segments.split_first() else {
+            return;
+        };
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return;
+        }
+        let prefix = if parent_prefix.is_empty() {
+            segment.to_owned()
+        } else {
+            format!("{parent_prefix}:{segment}")
+        };
+        let index = match nodes
+            .iter()
+            .position(|node| node.segment.eq_ignore_ascii_case(segment))
+        {
+            Some(index) => index,
+            None => {
+                nodes.push(AcpCommandGroup {
+                    segment: segment.to_owned(),
+                    prefix,
+                    command: None,
+                    children: Vec::new(),
+                    count: 0,
+                });
+                nodes.len() - 1
+            }
+        };
+        if rest.is_empty() {
+            nodes[index].command = Some(command);
+        } else {
+            let parent = nodes[index].prefix.clone();
+            insert(&mut nodes[index].children, &parent, rest, command);
+        }
+    }
+    fn merge_hyphen_children<'a>(nodes: &mut Vec<AcpCommandGroup<'a>>) {
+        loop {
+            let mut found = None;
+            'outer: for (parent, parent_node) in nodes.iter().enumerate() {
+                if parent_node.command.is_none() {
+                    continue;
+                }
+                let parent_prefix = format!("{}-", parent_node.segment.to_ascii_lowercase());
+                for (child, node) in nodes.iter().enumerate() {
+                    if child == parent {
+                        continue;
+                    }
+                    let lower = node.segment.to_ascii_lowercase();
+                    if lower.starts_with(&parent_prefix) && lower.len() > parent_prefix.len() {
+                        let rest = node.segment[parent_prefix.len()..].to_owned();
+                        found = Some((parent, child, rest));
+                        break 'outer;
+                    }
+                }
+            }
+            let Some((parent, child, rest)) = found else {
+                break;
+            };
+            let mut moved = nodes.remove(child);
+            let parent_index = if child < parent { parent - 1 } else { parent };
+            moved.segment = rest;
+            nodes[parent_index].children.push(moved);
+        }
+        for node in nodes.iter_mut() {
+            merge_hyphen_children(&mut node.children);
+        }
+    }
+    fn count(node: &mut AcpCommandGroup<'_>) -> usize {
+        let mut total = usize::from(node.command.is_some());
+        for child in &mut node.children {
+            total += count(child);
+        }
+        node.count = total;
+        total
+    }
+    let mut roots = Vec::new();
+    for command in commands {
+        let segments = command
+            .name
+            .split(':')
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        if !segments.is_empty() {
+            insert(&mut roots, "", &segments, command);
+        }
+    }
+    merge_hyphen_children(&mut roots);
+    for root in &mut roots {
+        count(root);
+    }
+    roots
+}
+
+enum AcpPaletteView<'a> {
+    Level {
+        nodes: &'a [AcpCommandGroup<'a>],
+        prefix: String,
+        filter: Option<String>,
+        command: Option<&'a crate::acp::AcpCommand>,
+    },
+    SingleCommand(&'a crate::acp::AcpCommand),
+}
+
+fn find_acp_group<'a>(
+    nodes: &'a [AcpCommandGroup<'a>],
+    prefix: &str,
+) -> Option<&'a AcpCommandGroup<'a>> {
+    for node in nodes {
+        if node.prefix.eq_ignore_ascii_case(prefix) {
+            return Some(node);
+        }
+        if let Some(found) = find_acp_group(&node.children, prefix) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_acp_parent<'a>(
+    nodes: &'a [AcpCommandGroup<'a>],
+    raw_lower: &str,
+) -> Option<(&'a AcpCommandGroup<'a>, String)> {
+    fn visit<'a>(
+        nodes: &'a [AcpCommandGroup<'a>],
+        raw_lower: &str,
+        best: &mut Option<(&'a AcpCommandGroup<'a>, String)>,
+    ) {
+        for node in nodes {
+            if node.children.is_empty() {
+                continue;
+            }
+            let prefix_lower = node.prefix.to_ascii_lowercase();
+            for separator in [':', '-'] {
+                let needle = format!("{prefix_lower}{separator}");
+                if let Some(rest) = raw_lower.strip_prefix(&needle) {
+                    let longer = best
+                        .as_ref()
+                        .is_none_or(|(existing, _)| {
+                            existing.prefix.chars().count() < node.prefix.chars().count()
+                        });
+                    if longer {
+                        *best = Some((node, rest.to_owned()));
+                    }
+                }
+            }
+            visit(&node.children, raw_lower, best);
+        }
+    }
+    let mut best = None;
+    visit(nodes, raw_lower, &mut best);
+    best
+}
+
+fn resolve_acp_palette_view<'a>(
+    roots: &'a [AcpCommandGroup<'a>],
+    raw: &str,
+) -> AcpPaletteView<'a> {
+    let raw_lower = raw.to_ascii_lowercase();
+    let ends_colon = raw.ends_with(':');
+    let trimmed = raw.trim_end_matches(':');
+    if trimmed.is_empty() {
+        return AcpPaletteView::Level {
+            nodes: roots,
+            prefix: String::new(),
+            filter: None,
+            command: None,
+        };
+    }
+    if let Some(node) = find_acp_group(roots, trimmed) {
+        if !node.children.is_empty() {
+            if ends_colon || node.command.is_none() {
+                return AcpPaletteView::Level {
+                    nodes: &node.children,
+                    prefix: node.prefix.clone(),
+                    filter: None,
+                    command: None,
+                };
+            }
+            return AcpPaletteView::Level {
+                nodes: &node.children,
+                prefix: node.prefix.clone(),
+                filter: None,
+                command: node.command,
+            };
+        }
+        if let Some(command) = node.command {
+            return AcpPaletteView::SingleCommand(command);
+        }
+        return AcpPaletteView::Level {
+            nodes: &roots[..0],
+            prefix: String::new(),
+            filter: None,
+            command: None,
+        };
+    }
+    if let Some((node, rest)) = find_acp_parent(roots, &raw_lower) {
+        return AcpPaletteView::Level {
+            nodes: &node.children,
+            prefix: node.prefix.clone(),
+            filter: (!rest.is_empty()).then_some(rest),
+            command: None,
+        };
+    }
+    if ends_colon {
+        return AcpPaletteView::Level {
+            nodes: &roots[..0],
+            prefix: String::new(),
+            filter: None,
+            command: None,
+        };
+    }
+    AcpPaletteView::Level {
+        nodes: roots,
+        prefix: String::new(),
+        filter: Some(raw_lower),
+        command: None,
+    }
+}
+
+fn acp_argument_choice_row(
+    command: &crate::acp::AcpCommand,
+    draft: &str,
+    locale: UiLocale,
+) -> Option<Value> {
+    let choices = crate::acp::command_argument_choices(command);
+    if choices.is_empty() {
+        return None;
+    }
+    let current = draft.split_whitespace().nth(1);
+    let mut children = vec![muted_text(match locale {
+        UiLocale::En => "Next options:",
+        UiLocale::Zh => "下一级选项：",
+    })];
+    for (index, choice) in choices.iter().enumerate() {
+        let selected = current.is_some_and(|value| value.eq_ignore_ascii_case(choice));
+        children.push(button(
+            &format!("acp_arg:{index}"),
+            choice,
+            selected,
+            true,
+            true,
+            &format!("/{} {}", command.name, choice),
+        ));
+    }
+    Some(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": children
+    }))
+}
+
+fn acp_group_row(group: &AcpCommandGroup<'_>, locale: UiLocale) -> Value {
+    let sub_count: usize = group.children.iter().map(|child| child.count).sum();
+    let detail = match locale {
+        UiLocale::En if group.command.is_some() => format!(
+            "main command + {sub_count} subcommands · open next level"
+        ),
+        UiLocale::En => format!("{} commands · open next level", group.count),
+        UiLocale::Zh if group.command.is_some() => {
+            format!("主命令 + {sub_count} 个下一级 · 展开")
+        }
+        UiLocale::Zh => format!("下一级 · {} 个命令", group.count),
+    };
+    let action_id = format!("acp_cmd_group:{}", group.prefix);
+    if action_id.chars().count() > 120 {
+        return json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 6,
+            "children": [muted_text(&format!("/{} — {detail}", group.prefix))]
+        });
+    }
+    let tooltip = clip_chars(
+        &match locale {
+            UiLocale::En => format!(
+                "/{} — open next-level commands ({})",
+                group.prefix, group.count
+            ),
+            UiLocale::Zh => format!("/{} — 展开下一级命令（{}）", group.prefix, group.count),
+        },
+        ACP_COMMAND_TOOLTIP_MAX_CHARS,
+    );
+    json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            button(
+                &action_id,
+                &format!("/{}", group.prefix),
+                false,
+                true,
+                true,
+                &tooltip
+            ),
+            muted_text(&detail)
+        ]
+    })
+}
+
+fn acp_palette_rows(nodes: &[&AcpCommandGroup<'_>], locale: UiLocale) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for node in nodes {
+        if !node.children.is_empty() {
+            rows.push(acp_group_row(node, locale));
+        } else if let Some(command) = node.command {
+            rows.push(acp_command_row(command, locale));
+        }
+    }
+    rows
+}
+
+fn acp_palette_scroll(rows: Vec<Value>, max_height: u32) -> Value {
+    json!({
+        "type": "box",
+        "id": "slash_panel_acp",
+        "maxHeight": max_height,
+        "gap": 2,
+        "children": rows
+    })
+}
+
 fn acp_commands_scroll(
     commands: &[&crate::acp::AcpCommand],
     locale: UiLocale,
@@ -3488,6 +3830,12 @@ pub fn acp_command_bar(session: &ChatSession, locale: UiLocale) -> Value {
         "id": "acp_command_bar",
         "children": []
     });
+    let draft = session.draft.trim_start();
+    // Keep the bar hidden while the command token is still being chosen in the slash palette;
+    // it appears once the command is inserted (with a trailing space) or arguments are typed.
+    if !draft.starts_with('/') || !draft.contains(char::is_whitespace) {
+        return empty;
+    }
     let view = acp_view();
     let Some(command) = view
         .as_ref()
@@ -3515,22 +3863,24 @@ pub fn acp_command_bar(session: &ChatSession, locale: UiLocale) -> Value {
         UiLocale::En => "Cancel",
         UiLocale::Zh => "取消",
     };
+    let mut rows = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            muted_text(&title),
+            button("acp_cmd_cancel", cancel, false, true, true, cancel)
+        ]
+    })];
+    if let Some(choice_row) = acp_argument_choice_row(command, &session.draft, locale) {
+        rows.push(choice_row);
+    }
     json!({
         "type": "box",
         "id": "acp_command_bar",
         "style": "surface",
         "gap": 4,
-        "children": [
-            json!({
-                "type": "box",
-                "direction": "row",
-                "gap": 4,
-                "children": [
-                    muted_text(&title),
-                    button("acp_cmd_cancel", cancel, false, true, true, cancel)
-                ]
-            })
-        ]
+        "children": rows
     })
 }
 
@@ -4010,18 +4360,66 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
         }));
     } else {
         let query = draft.to_ascii_lowercase();
-        let acp_matching = acp_commands
-            .iter()
-            .filter(|command| format!("/{}", command.name).starts_with(&query))
-            .collect::<Vec<_>>();
-        let acp_count = acp_matching.len();
-        if !acp_matching.is_empty() {
-            children.push(muted_text(&match locale {
-                UiLocale::En => format!("ACP commands ({acp_count})"),
-                UiLocale::Zh => format!("ACP 命令（{acp_count}）"),
-            }));
-            children.push(acp_commands_scroll(&acp_matching, locale, 300));
-        }
+        let acp_roots = acp_command_tree(&acp_commands);
+        let raw_query = query.strip_prefix('/').unwrap_or("");
+        let acp_has_matches = match resolve_acp_palette_view(&acp_roots, raw_query) {
+            AcpPaletteView::SingleCommand(command) => {
+                children.push(muted_text(&match locale {
+                    UiLocale::En => "ACP commands (1)".to_owned(),
+                    UiLocale::Zh => "ACP 命令（1）".to_owned(),
+                }));
+                let mut rows = vec![acp_command_row(command, locale)];
+                if let Some(choice_row) = acp_argument_choice_row(command, draft, locale) {
+                    rows.push(choice_row);
+                }
+                children.push(acp_palette_scroll(rows, 300));
+                true
+            }
+            AcpPaletteView::Level {
+                nodes,
+                prefix,
+                filter,
+                command,
+            } => {
+                let lower_filter = filter.as_deref().map(str::to_ascii_lowercase);
+                let matched = nodes
+                    .iter()
+                    .filter(|node| {
+                        lower_filter.as_ref().is_none_or(|filter| {
+                            node.segment.to_ascii_lowercase().starts_with(filter)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let total: usize = matched.iter().map(|node| node.count).sum::<usize>()
+                    + usize::from(command.is_some());
+                if total > 0 {
+                    let header = if prefix.is_empty() {
+                        match locale {
+                            UiLocale::En => format!("ACP commands ({total})"),
+                            UiLocale::Zh => format!("ACP 命令（{total}）"),
+                        }
+                    } else {
+                        match locale {
+                            UiLocale::En => format!("Subcommands · /{prefix} ({total})"),
+                            UiLocale::Zh => format!("下一级命令 · /{prefix}（{total}）"),
+                        }
+                    };
+                    children.push(muted_text(&header));
+                    let mut rows = Vec::new();
+                    if let Some(command) = command {
+                        rows.push(acp_command_row(command, locale));
+                        if let Some(choice_row) =
+                            acp_argument_choice_row(command, draft, locale)
+                        {
+                            rows.push(choice_row);
+                        }
+                    }
+                    rows.extend(acp_palette_rows(&matched, locale));
+                    children.push(acp_palette_scroll(rows, 300));
+                }
+                total > 0
+            }
+        };
         let mut shown = 0usize;
         for (name, description) in &session.custom_command_entries {
             if acp_names
@@ -4119,7 +4517,7 @@ pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
                 ]
             }));
         }
-        if shown == 0 && acp_matching.is_empty() {
+        if shown == 0 && !acp_has_matches {
             children.push(muted_text(match locale {
                 UiLocale::En => "No matching commands",
                 UiLocale::Zh => "没有匹配的命令",
@@ -5923,6 +6321,172 @@ mod tests {
         let text = panel.to_string();
         assert!(!text.contains(&long_description), "full description leaked into node");
         assert!(text.contains("args: arg"), "argument hint lost: {text}");
+        set_acp_view(None);
+    }
+
+    #[test]
+    fn builds_grouped_acp_command_palette_and_drills_into_subcommands() {
+        set_acp_view(Some(AcpView {
+            commands: vec![
+                crate::acp::AcpCommand {
+                    name: "review".into(),
+                    description: "Review changes".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "morph:plan".into(),
+                    description: "Plan work".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "morph:work".into(),
+                    description: "Execute work".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "mcp:github:list".into(),
+                    description: "List GitHub items".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "goal".into(),
+                    description: "Start a goal workflow".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "goal-contract".into(),
+                    description: "Create a goal contract".into(),
+                    input_hint: None,
+                },
+                crate::acp::AcpCommand {
+                    name: "goal-status".into(),
+                    description: "Show goal status".into(),
+                    input_hint: None,
+                },
+            ],
+            ..Default::default()
+        }));
+        let mut session = sample_session();
+
+        session.draft = "/".into();
+        let root = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(root.contains("ACP commands (7)"), "{root}");
+        assert!(root.contains("acp_cmd_group:morph"), "{root}");
+        assert!(root.contains("acp_cmd_group:mcp"), "{root}");
+        assert!(root.contains("acp_cmd_group:goal"), "{root}");
+        assert!(root.contains("insertcmd:review"), "{root}");
+        assert!(!root.contains("insertcmd:morph:plan"), "{root}");
+        assert!(!root.contains("insertcmd:mcp:github:list"), "{root}");
+        assert!(!root.contains("insertcmd:goal-contract"), "{root}");
+        assert!(!root.contains("insertcmd:goal"), "{root}");
+
+        session.draft = "/goal".into();
+        let goal = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(goal.contains("Subcommands · /goal (3)"), "{goal}");
+        assert!(goal.contains("insertcmd:goal"), "{goal}");
+        assert!(goal.contains("insertcmd:goal-contract"), "{goal}");
+        assert!(goal.contains("insertcmd:goal-status"), "{goal}");
+
+        session.draft = "/goal-c".into();
+        let goal_filtered = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(goal_filtered.contains("insertcmd:goal-contract"), "{goal_filtered}");
+        assert!(!goal_filtered.contains("insertcmd:goal-status"), "{goal_filtered}");
+
+        session.draft = "/goal-".into();
+        let goal_children = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(goal_children.contains("insertcmd:goal-contract"), "{goal_children}");
+        assert!(goal_children.contains("insertcmd:goal-status"), "{goal_children}");
+        assert!(!goal_children.contains("insertcmd:goal\""), "{goal_children}");
+
+        session.draft = "/morph".into();
+        let first = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(first.contains("Subcommands · /morph (2)"), "{first}");
+        assert!(first.contains("insertcmd:morph:plan"), "{first}");
+        assert!(first.contains("insertcmd:morph:work"), "{first}");
+
+        session.draft = "/morph:".into();
+        let first_colon = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(first_colon.contains("insertcmd:morph:plan"), "{first_colon}");
+
+        session.draft = "/morph:p".into();
+        let filtered = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(filtered.contains("insertcmd:morph:plan"), "{filtered}");
+        assert!(!filtered.contains("insertcmd:morph:work"), "{filtered}");
+
+        session.draft = "/mcp:".into();
+        let nested = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(nested.contains("acp_cmd_group:mcp:github"), "{nested}");
+        assert!(!nested.contains("insertcmd:mcp:github:list"), "{nested}");
+
+        session.draft = "/mcp:github:".into();
+        let nested_leaf = slash_panel_node(&session, UiLocale::En).to_string();
+        assert!(nested_leaf.contains("insertcmd:mcp:github:list"), "{nested_leaf}");
+        set_acp_view(None);
+    }
+
+    #[test]
+    fn shows_next_level_argument_choices_for_enumerated_acp_commands() {
+        set_acp_view(Some(AcpView {
+            commands: vec![
+                crate::acp::AcpCommand {
+                    name: "autocompact".into(),
+                    description: "Toggle automatic compaction".into(),
+                    input_hint: Some("on|off|toggle".into()),
+                },
+                crate::acp::AcpCommand {
+                    name: "steering".into(),
+                    description: "Steering mode".into(),
+                    input_hint: Some("(no args to show) all | one-at-a-time".into()),
+                },
+                crate::acp::AcpCommand {
+                    name: "name".into(),
+                    description: "Set session name".into(),
+                    input_hint: Some("<name>".into()),
+                },
+            ],
+            ..Default::default()
+        }));
+        fn find_button<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+            if node.get("id").and_then(Value::as_str) == Some(id) {
+                return Some(node);
+            }
+            node.get("children")?
+                .as_array()?
+                .iter()
+                .find_map(|child| find_button(child, id))
+        }
+        let mut session = sample_session();
+
+        session.draft = "/autocompact".into();
+        let palette = slash_panel_node(&session, UiLocale::En);
+        let text = palette.to_string();
+        assert!(text.contains("Next options:"), "{text}");
+        for (index, label) in ["on", "off", "toggle"].iter().enumerate() {
+            let choice = find_button(&palette, &format!("acp_arg:{index}"))
+                .unwrap_or_else(|| panic!("missing choice {label}: {text}"));
+            assert_eq!(choice["text"], *label, "{text}");
+        }
+        let early_bar = acp_command_bar(&session, UiLocale::En).to_string();
+        assert!(!early_bar.contains("acp_arg:"), "{early_bar}");
+
+        session.draft = "/autocompact off".into();
+        let bar = acp_command_bar(&session, UiLocale::En);
+        let selected = find_button(&bar, "acp_arg:1").expect("selected choice");
+        assert_eq!(selected["primary"], true, "{bar}");
+        assert!(bar.to_string().contains("Input: on|off|toggle"), "{bar}");
+
+        session.draft = "/steering ".into();
+        let bar = acp_command_bar(&session, UiLocale::En);
+        assert_eq!(find_button(&bar, "acp_arg:0").unwrap()["text"], "all");
+        assert_eq!(
+            find_button(&bar, "acp_arg:1").unwrap()["text"],
+            "one-at-a-time"
+        );
+
+        session.draft = "/name ".into();
+        let bar = acp_command_bar(&session, UiLocale::En).to_string();
+        assert!(bar.contains("Input: <name>"), "{bar}");
+        assert!(!bar.contains("acp_arg:"), "{bar}");
         set_acp_view(None);
     }
 }

@@ -1207,6 +1207,161 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         slash.to_string().contains("insertcmd:longcmd"),
         "long-description command must stay in the slash palette: {slash}"
     );
+    assert!(
+        slash.to_string().contains("acp_cmd_group:morph"),
+        "colon-separated ACP commands should collapse into a next-level group at the root: {slash}"
+    );
+    assert!(
+        !slash.to_string().contains("insertcmd:morph:plan"),
+        "grouped commands should not be listed flat at the root: {slash}"
+    );
+    assert!(
+        slash.to_string().contains("acp_cmd_group:goal"),
+        "hyphen-suffixed commands should group under their parent command: {slash}"
+    );
+    assert!(
+        !slash.to_string().contains("insertcmd:goal-contract"),
+        "hyphen subcommands should not be listed flat at the root: {slash}"
+    );
+
+    // Choosing a command group drills into its next-level commands inside the slash palette.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_cmd_group:morph" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/morph:\"")
+            && text.contains("insertcmd:morph:plan")
+            && text.contains("insertcmd:morph:work")
+            && text.contains("Subcommands")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "insertcmd:morph:plan" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/morph:plan \"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+            && text.contains("insertcmd:name")
+    })
+    .await;
+
+    // A hyphen group with a parent command opens the next level with both the main command and
+    // its subcommands.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_cmd_group:goal" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/goal\"")
+            && text.contains("insertcmd:goal")
+            && text.contains("insertcmd:goal-contract")
+            && text.contains("insertcmd:goal-status")
+            && text.contains("Subcommands · /goal (3)")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "insertcmd:goal-contract" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/goal-contract \"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+            && text.contains("acp_cmd_group:goal")
+    })
+    .await;
+
+    // Enumerated argument hints expose clickable next-level options; picking one inserts the
+    // completed command without sending.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "insertcmd:autocompact" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/autocompact \"")
+            && text.contains("Next options:")
+            && text.contains("\"id\":\"acp_arg:0\"")
+            && text.contains("\"id\":\"acp_arg:1\"")
+            && text.contains("\"id\":\"acp_arg:2\"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_arg:1" }
+    }))
+    .await;
+    let picked = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("\"value\":\"/autocompact off \"")
+        })
+        .await;
+    assert!(
+        find_node(&picked["params"]["nodes"], "acp_arg:1")
+            .is_some_and(|node| node["primary"] == true),
+        "selected argument option should be highlighted: {picked}"
+    );
+    let before_autocompact_submit = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !before_autocompact_submit.contains("prompt: /autocompact"),
+        "picking an argument option must not auto-send: {before_autocompact_submit}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "slash_panel"
+    })
+    .await;
 
     // Selecting a command with an input hint inserts it and shows the argument bar.
     host.send(json!({

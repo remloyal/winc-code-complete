@@ -973,6 +973,92 @@ impl Engine {
         }
     }
 
+    /// Drills into a command group (`/morph:`, `/goal`, `/dcp-` …), keeping the slash palette
+    /// open with the next-level commands.
+    fn open_acp_command_group(&mut self, prefix: &str) {
+        if self.chat.session.streaming || self.chat.agent_turn_active {
+            return;
+        }
+        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        {
+            return;
+        }
+        let lower = prefix.to_ascii_lowercase();
+        let Some((has_command, colon_children, hyphen_children)) =
+            self.chat.acp.as_ref().map(|rt| {
+                let colon_needle = format!("{lower}:");
+                let hyphen_needle = format!("{lower}-");
+                let mut exact = false;
+                let mut colon = false;
+                let mut hyphen = false;
+                for command in &rt.commands {
+                    let name = command.name.to_ascii_lowercase();
+                    exact |= name == lower;
+                    colon |= name.starts_with(&colon_needle);
+                    hyphen |= name.starts_with(&hyphen_needle);
+                }
+                (exact, colon, hyphen)
+            })
+        else {
+            return;
+        };
+        if !colon_children && !hyphen_children {
+            return;
+        }
+        let text = if has_command {
+            format!("/{prefix}")
+        } else if colon_children {
+            format!("/{prefix}:")
+        } else {
+            format!("/{prefix}-")
+        };
+        self.chat.session.show_help = false;
+        self.chat.session.draft = text.clone();
+        self.set_chat_input(&text);
+        self.render_chat_full();
+        self.focus_chat_input();
+    }
+
+    /// Applies a clickable argument choice from an enumerated ACP command hint, inserting the
+    /// completed command into the composer without sending it.
+    fn apply_acp_argument_choice(&mut self, index: usize) {
+        if self.chat.session.streaming || self.chat.agent_turn_active {
+            return;
+        }
+        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        {
+            return;
+        }
+        let draft = self.chat.session.draft.trim().to_owned();
+        let Some(name) = draft
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.strip_prefix('/'))
+        else {
+            return;
+        };
+        let Some(command) = self.chat.acp.as_ref().and_then(|rt| {
+            rt.commands
+                .iter()
+                .find(|command| command.name.eq_ignore_ascii_case(name))
+                .cloned()
+        }) else {
+            return;
+        };
+        let Some(choice) = crate::acp::command_argument_choices(&command)
+            .into_iter()
+            .nth(index)
+        else {
+            return;
+        };
+        let text = format!("/{} {} ", command.name, choice);
+        self.chat.session.show_help = false;
+        self.chat.session.draft = text.clone();
+        self.set_chat_input(&text);
+        self.render_chat_full();
+        self.focus_chat_input();
+    }
+
     fn apply_mention_suggestion(&mut self, index: usize) {
         if self.chat.session.streaming {
             return;
@@ -1443,6 +1529,16 @@ impl Engine {
                     self.set_chat_input(&text);
                     self.render_chat_full();
                     self.focus_chat_input();
+                } else if let Some(prefix) = id.strip_prefix("acp_cmd_group:") {
+                    if !busy {
+                        self.open_acp_command_group(prefix);
+                    }
+                } else if let Some(index) = id.strip_prefix("acp_arg:") {
+                    if !busy {
+                        if let Ok(index) = index.parse::<usize>() {
+                            self.apply_acp_argument_choice(index);
+                        }
+                    }
                 } else if let Some(idx_str) = id.strip_prefix("mention:") {
                     if let Ok(index) = idx_str.parse::<usize>() {
                         self.apply_mention_suggestion(index);
