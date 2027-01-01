@@ -660,6 +660,9 @@ impl Engine {
         tab.tab.acp_auth_retry = None;
         tab.tab.acp_prewarm_seq = None;
         tab.tab.acp_pending_prompt = None;
+        tab.tab.acp_prompt_in_flight = false;
+        tab.tab.acp_stop_sent_at = None;
+        tab.tab.acp_stop_deadline = None;
         tab.tab.todo_items.clear();
         tab.tab.acp_plans.clear();
         tab.tab.acp_compaction = None;
@@ -705,6 +708,9 @@ impl Engine {
         self.chat.acp_auth_retry = None;
         self.chat.acp_prewarm_seq = None;
         self.chat.acp_pending_prompt = None;
+        self.chat.acp_prompt_in_flight = false;
+        self.chat.acp_stop_sent_at = None;
+        self.chat.acp_stop_deadline = None;
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
@@ -823,6 +829,9 @@ impl Engine {
             tab.tab.acp_auth_retry = None;
             tab.tab.acp_prewarm_seq = None;
             tab.tab.acp_pending_prompt = None;
+            tab.tab.acp_prompt_in_flight = false;
+            tab.tab.acp_stop_sent_at = None;
+            tab.tab.acp_stop_deadline = None;
             if let Some(id) = tab.tab.acp_auth_terminal.take() {
                 auth_terminals.push(id);
             }

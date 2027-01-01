@@ -236,14 +236,24 @@ impl Engine {
     }
 
     pub fn chat_next_wake_deadline(&self) -> Option<Instant> {
-        self.chat.flush_at
+        match (self.chat.flush_at, self.chat.acp_stop_deadline) {
+            (Some(flush), Some(stop)) => Some(flush.min(stop)),
+            (flush, stop) => flush.or(stop),
+        }
     }
 
     pub fn chat_on_timer_tick(&mut self) {
+        let now = Instant::now();
+        if let Some(deadline) = self.chat.acp_stop_deadline {
+            if now >= deadline {
+                self.chat.acp_stop_deadline = None;
+                self.acp_stop_watchdog();
+            }
+        }
         let Some(due) = self.chat.flush_at else {
             return;
         };
-        if Instant::now() < due {
+        if now < due {
             return;
         }
         self.chat.flush_at = None;

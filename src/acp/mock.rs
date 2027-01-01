@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::types::METHOD_NOT_FOUND;
+use super::types::{INVALID_PARAMS, METHOD_NOT_FOUND};
 
 /// Hidden mock ACP agent used by the e2e tests (`winc-complete --acp-mock`).
 pub fn run_mock_agent() {
@@ -172,6 +172,21 @@ pub fn run_mock_agent() {
     let hang_init = std::env::var("WINC_ACP_MOCK_HANG_INIT")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let fail_mcp = std::env::var("WINC_ACP_MOCK_FAIL_MCP")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let protocol_version = std::env::var("WINC_ACP_MOCK_PROTOCOL_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value)))
+        .unwrap_or_else(|| json!(1));
+    let mcp_servers_present = |params: &Value| {
+        params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .is_some_and(|servers| !servers.is_empty())
+    };
     let mut next_id = 100u64;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -196,7 +211,7 @@ pub fn run_mock_agent() {
                     &mut out,
                     &id,
                     json!({
-                            "protocolVersion": 1,
+                            "protocolVersion": protocol_version.clone(),
                             "agentCapabilities": {
                                 "loadSession": true,
                     "sessionCapabilities": {
@@ -237,6 +252,16 @@ pub fn run_mock_agent() {
                 if !authenticated && !auth_marker.is_file() {
                     log("session/new auth required");
                     error_reply(&mut out, &id, -32000, "Authentication required");
+                    continue;
+                }
+                if fail_mcp && mcp_servers_present(&params) {
+                    log("session/new mcp servers rejected");
+                    error_reply(
+                        &mut out,
+                        &id,
+                        INVALID_PARAMS,
+                        "MCP servers are not supported by the mock agent",
+                    );
                     continue;
                 }
                 session = "mock-session-1".to_owned();
@@ -347,6 +372,16 @@ pub fn run_mock_agent() {
             }
             "session/load" | "session/resume" => {
                 log(&format!("{method}: {params}"));
+                if fail_mcp && mcp_servers_present(&params) {
+                    log(&format!("{method} mcp servers rejected"));
+                    error_reply(
+                        &mut out,
+                        &id,
+                        INVALID_PARAMS,
+                        "MCP servers are not supported by the mock agent",
+                    );
+                    continue;
+                }
                 if let Some(s) = params.get("sessionId").and_then(Value::as_str) {
                     session = s.to_owned();
                 }
@@ -384,6 +419,16 @@ pub fn run_mock_agent() {
             }
             "session/fork" => {
                 log(&format!("session/fork: {params}"));
+                if fail_mcp && mcp_servers_present(&params) {
+                    log("session/fork mcp servers rejected");
+                    error_reply(
+                        &mut out,
+                        &id,
+                        INVALID_PARAMS,
+                        "MCP servers are not supported by the mock agent",
+                    );
+                    continue;
+                }
                 let forked = "mock-session-forked".to_owned();
                 session = forked.clone();
                 reply(
@@ -726,6 +771,12 @@ pub fn run_mock_agent() {
                             ]
                         }),
                     );
+                }
+                if prompt.contains("ACP_STUCK") {
+                    log("stuck trigger");
+                    chunk(&mut out, &session, "Stuck working.");
+                    thread::sleep(Duration::from_secs(60));
+                    log("stuck done");
                 }
                 if prompt.contains("ACP_SLOW") {
                     log("slow trigger");

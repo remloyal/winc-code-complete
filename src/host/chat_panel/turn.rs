@@ -5,6 +5,7 @@ impl Engine {
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
+            || self.chat.subagents_active()
         {
             if self.chat.session.streaming && self.acp_can_queue() {
                 self.enqueue_acp_followup();

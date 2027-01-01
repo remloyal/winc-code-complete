@@ -308,7 +308,12 @@ impl Engine {
                 self.acp_apply_session_info(title, updated);
             }
             Update::Subagent(report) => {
-                self.acp_report_subagent(report);
+                let parent_session = self
+                    .chat
+                    .acp
+                    .as_ref()
+                    .and_then(|rt| rt.session_id.clone());
+                self.acp_report_subagent(report, parent_session);
             }
             // Directed session messages are handled on the child session that receives them.
             Update::Directed { .. } => {}

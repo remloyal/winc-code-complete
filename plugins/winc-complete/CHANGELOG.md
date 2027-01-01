@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### ACP P0 hardening and agent registry foundation
+- **MCP wire format and fallback**: ACP `mcpServers` entries now serialize `env`/`headers` as sorted `[{name,value}]` arrays. `session/new` and `session/resume` retry once with `mcpServers: []` after a clear agent error (excluding auth/closed/timeout), logging the first error. `initialize` advertises `clientCapabilities.subagents: {}` and rejects unsupported `protocolVersion` values; auth-method `env` accepts both object and `[{name,value}]` forms.
+- **Session isolation and subagent metadata**: `fs/read_text_file`, `fs/write_text_file` and `terminal/*` requests now reject unknown session ids (`Unknown session.`); writes require a string `content`, reads require a path. ACP terminals record their owning session, validate `sessionId` on lookup/release, and default to a subagent's reported `cwd`. `AcpSubagent` now tracks `parent_session`, `cwd` and `turn`, and active subagents count as busy for new turns.
+- **Safer auth retry and Stop watchdog**: auth errors after tools already ran in the current turn no longer auto-retry the prompt (user signs in and resends); tools-free turns still retry. Stop starts a watchdog (`WINC_COMPLETE_ACP_STOP_TIMEOUT_MS`, default 4s); when the prompt is still in flight it force-restarts the agent and resumes the session, and a second Stop triggers an immediate force restart.
+- **Agent registry/install module foundation**: added `src/agents/` with registry download/cache (16 MiB cap, 24h TTL, offline fallback), OS/arch distribution selection, readiness (`Cached`/`OnPath`/`Downloads`/`NeedsNode`/`Unsupported`), versioned binary/npm installs with mandatory SHA-256 for binaries, atomic `.partial` replacement, rollback and cancellation, plus `custom:<suffix>` agent CRUD. The module is covered by 25 unit tests and will be wired into the launch path and settings UI in the next batch.
+- Tests: 259 unit + 75 e2e (27 ACP, 18 Agent, 24 Chat, 6 protocol) = 334 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### Internal module split
 - Split the former large `acp`, `mcp`, `chat/page`, `chat/session`, `chat/tools`, `chat/llm`, `config`, `chat/panel_settings`, `host/engine`, `host/acp_panel`, `host/chat_panel`, `mcp_oauth`, `crossfile` and `embeddings` files into focused submodules. Public paths, method signatures, runtime behavior and tests are unchanged; the largest Rust source file is now under 1000 lines.
 - Tests: 226 unit + 72 e2e = 298 passing; clippy clean.

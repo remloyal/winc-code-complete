@@ -8,6 +8,14 @@ use crate::{log_debug, log_warn};
 
 use super::{cleanup_terminals, Engine};
 
+fn turn_has_tool_messages(messages: &[crate::chat::session::ChatMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role != "user")
+        .any(|message| message.role == "tool" || !message.tool_calls.is_empty())
+}
+
 impl Engine {
     /// Starts a deferred `session/load` for a persisted conversation whose agent supports
     /// `session/load` but not `session/resume`. Local history is backed up before replay and
@@ -242,7 +250,58 @@ impl Engine {
         message
     }
 
+    fn acp_current_turn_has_tools(&self) -> bool {
+        turn_has_tool_messages(&self.chat.session.current().messages)
+    }
+
+    fn acp_auth_tools_ran_hint(&self) -> String {
+        self.acp_text(
+            "ACP agent requires sign-in — tools already ran in this turn; sign in, then resend your message.",
+            "ACP agent 需要登录认证——本轮已有工具执行；请先登录，再重新发送消息。",
+        )
+    }
+
+    /// Called when the Stop watchdog deadline passes while the turn is still in flight.
+    pub(in crate::host) fn acp_stop_watchdog(&mut self) {
+        if !self.chat.agent_mode
+            || !self.active_acp_backend()
+            || !self.chat.acp_prompt_in_flight
+            || self.chat.acp.is_none()
+        {
+            return;
+        }
+        log_warn!("acp stop timed out; force restarting the agent");
+        self.acp_force_restart_after_stop(
+            "ACP agent did not stop — restarted.",
+            "ACP agent 未响应停止——已重启。",
+        );
+    }
+
+    /// Force-starts a fresh ACP connection/session after Stop failed, resuming the session id
+    /// when the agent supports it.
+    pub(in crate::host) fn acp_force_restart_after_stop(&mut self, en: &str, zh: &str) {
+        self.chat.acp_prompt_in_flight = false;
+        self.chat.acp_stop_sent_at = None;
+        self.chat.acp_stop_deadline = None;
+        self.acp_pause_queue();
+        self.acp_capture_resume_candidate();
+        let resume = self.chat.acp_resume_candidate.take();
+        self.chat.session.stop_stream();
+        self.chat_reset_acp();
+        self.chat.acp_resume_candidate = resume;
+        self.prewarm_acp();
+        self.chat.session.notice = Some(self.acp_text(en, zh));
+        if self.chat.open {
+            self.render_chat_full();
+        }
+    }
+
     fn acp_prompt_done(&mut self, seq: u64, result: Result<Value, AcpError>) {
+        if self.chat.acp_prompt_in_flight && self.chat.acp_prompt_seq == seq {
+            self.chat.acp_prompt_in_flight = false;
+            self.chat.acp_stop_sent_at = None;
+            self.chat.acp_stop_deadline = None;
+        }
         if self.chat.acp_prewarm_seq == Some(seq) {
             self.chat.acp_prewarm_seq = None;
             let pending = self.chat.acp_pending_prompt.take();
@@ -269,10 +328,15 @@ impl Engine {
                     if pseq == self.chat.stream_seq && self.chat.session.streaming {
                         let attempted = self.chat.acp_prompt_blocks.take();
                         if auth_error(&err) {
-                            if self.chat.acp.is_some() {
+                            let ran_tools = self.acp_current_turn_has_tools();
+                            if self.chat.acp.is_some() && !ran_tools {
                                 self.chat.acp_auth_retry = attempted;
                             }
-                            self.chat.session.notice = Some(self.acp_auth_hint());
+                            self.chat.session.notice = Some(if ran_tools {
+                                self.acp_auth_tools_ran_hint()
+                            } else {
+                                self.acp_auth_hint()
+                            });
                         }
                         self.finish_chat_error(message);
                         return;
@@ -349,10 +413,15 @@ impl Engine {
                     self.chat.acp_resume_candidate = resume;
                 }
                 if auth_error(&err) {
-                    if self.chat.acp.is_some() {
+                    let ran_tools = self.acp_current_turn_has_tools();
+                    if self.chat.acp.is_some() && !ran_tools {
                         self.chat.acp_auth_retry = attempted;
                     }
-                    self.chat.session.notice = Some(self.acp_auth_hint());
+                    self.chat.session.notice = Some(if ran_tools {
+                        self.acp_auth_tools_ran_hint()
+                    } else {
+                        self.acp_auth_hint()
+                    });
                 }
                 let message = self.acp_error_message(&err, &stderr);
                 self.finish_chat_error(message);
@@ -905,5 +974,37 @@ impl Engine {
             }
             self.render_chat_full();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_has_tool_messages;
+    use crate::chat::session::{ChatMessage, ToolCall};
+
+    #[test]
+    fn detects_tool_activity_in_the_current_turn_only() {
+        let user = ChatMessage::new("user", "hi");
+        let mut assistant_tool = ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call-1".into(),
+                name: "tool".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        assistant_tool.content.clear();
+        let tool = ChatMessage::tool_result("call-1", "ok");
+        assert!(!turn_has_tool_messages(std::slice::from_ref(&user)));
+        assert!(turn_has_tool_messages(&[
+            user.clone(),
+            assistant_tool.clone()
+        ]));
+        assert!(turn_has_tool_messages(&[user.clone(), tool]));
+        assert!(!turn_has_tool_messages(&[
+            user,
+            assistant_tool,
+            ChatMessage::new("user", "next turn"),
+        ]));
     }
 }

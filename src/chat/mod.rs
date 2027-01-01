@@ -133,6 +133,14 @@ pub enum AcpSubagentEntry {
 #[derive(Debug, Clone, Default)]
 pub struct AcpSubagent {
     pub session_id: String,
+    /// Parent session that spawned this child (the main session or a parent subagent).
+    #[allow(dead_code)]
+    pub parent_session: Option<String>,
+    /// Working directory reported for the child session.
+    pub cwd: Option<String>,
+    /// Turn (`stream_seq`) in which this child was first reported.
+    #[allow(dead_code)]
+    pub turn: u64,
     pub title: Option<String>,
     pub description: Option<String>,
     /// `in_progress` / `pending` / `completed` / `cancelled` / `failed` / `unknown`.
@@ -596,6 +604,14 @@ pub struct TabState {
     pub acp_prewarm_seq: Option<u64>,
     /// Prompt waiting for the in-flight ACP session setup to finish.
     pub acp_pending_prompt: Option<(u64, Vec<Value>)>,
+    /// True while an ACP `session/prompt` request is awaiting `PromptDone`.
+    pub acp_prompt_in_flight: bool,
+    /// Sequence id of the ACP prompt currently in flight.
+    pub acp_prompt_seq: u64,
+    /// Time the user last pressed Stop for an ACP turn.
+    pub acp_stop_sent_at: Option<Instant>,
+    /// Deadline after which a stuck ACP turn is force-restarted.
+    pub acp_stop_deadline: Option<Instant>,
     /// Winc terminal id opened for a terminal-based ACP sign-in method.
     pub acp_auth_terminal: Option<u64>,
     /// Follow-up messages queued while an ACP turn is running.
@@ -652,6 +668,10 @@ impl Default for TabState {
             acp_auth_retry: None,
             acp_prewarm_seq: None,
             acp_pending_prompt: None,
+            acp_prompt_in_flight: false,
+            acp_prompt_seq: 0,
+            acp_stop_sent_at: None,
+            acp_stop_deadline: None,
             acp_auth_terminal: None,
             acp_queue: Vec::new(),
             acp_queue_next_id: 0,
@@ -768,6 +788,11 @@ pub const CHAT_FLUSH_INTERVAL: Duration = Duration::from_millis(70);
 pub const MAX_BACKGROUND_TERMINALS: usize = 8;
 
 impl ChatRuntime {
+    /// True while any ACP subagent child session is still active.
+    pub fn subagents_active(&self) -> bool {
+        self.acp_subagents.iter().any(AcpSubagent::active)
+    }
+
     /// Records a background terminal, keeping only the most recent entries.
     pub fn track_background_terminal(&mut self, id: u64, command: &str) {
         self.background_terminal_exits.remove(&id);
@@ -842,6 +867,26 @@ mod tests {
                 text: "part two".into()
             })
         );
+    }
+
+    #[test]
+    fn subagents_active_detects_running_children() {
+        let mut runtime = ChatRuntime::default();
+        assert!(!runtime.subagents_active());
+        runtime.acp_subagents.push(AcpSubagent {
+            status: "completed".into(),
+            ..Default::default()
+        });
+        assert!(!runtime.subagents_active());
+        runtime.acp_subagents.push(AcpSubagent {
+            status: "in_progress".into(),
+            ..Default::default()
+        });
+        assert!(runtime.subagents_active());
+        runtime.acp_subagents[1].status = "cancelled".into();
+        assert!(!runtime.subagents_active());
+        runtime.acp_subagents[1].status = "pending".into();
+        assert!(runtime.subagents_active());
     }
 
     #[test]

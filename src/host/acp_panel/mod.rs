@@ -54,6 +54,9 @@ impl Engine {
         self.chat.acp_auth_retry = None;
         self.chat.acp_prewarm_seq = None;
         self.chat.acp_pending_prompt = None;
+        self.chat.acp_prompt_in_flight = false;
+        self.chat.acp_stop_sent_at = None;
+        self.chat.acp_stop_deadline = None;
         self.close_acp_auth_terminal();
         page::set_chat_search(false, String::new());
         if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
@@ -124,6 +127,9 @@ impl Engine {
         self.chat.acp_auth_retry = None;
         self.chat.acp_prewarm_seq = None;
         self.chat.acp_pending_prompt = None;
+        self.chat.acp_prompt_in_flight = false;
+        self.chat.acp_stop_sent_at = None;
+        self.chat.acp_stop_deadline = None;
         self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.thought.clear();

@@ -128,15 +128,36 @@ impl Engine {
     }
 
     pub(super) fn stop_chat_stream(&mut self) {
+        let acp_backend = self.chat.agent_mode && self.active_acp_backend();
+        let acp_streaming = acp_backend && self.chat.session.streaming;
+        if acp_backend
+            && !acp_streaming
+            && self.chat.acp_prompt_in_flight
+            && self.chat.acp_stop_sent_at.is_some()
+            && self.chat.acp.is_some()
+        {
+            // Second Stop while the agent still has not answered: force restart it.
+            self.acp_force_restart_after_stop(
+                "ACP agent was stuck and has been restarted.",
+                "ACP agent 未响应停止，已重启。",
+            );
+            return;
+        }
         if let Some(task) = self.chat.task.take() {
             task.abort();
         }
-        if self.chat.agent_mode
-            && self.active_acp_backend()
-            && self.chat.session.streaming
-        {
+        if acp_streaming {
             self.acp_pause_queue();
             self.stop_acp_turn();
+            let now = Instant::now();
+            let timeout = std::env::var("WINC_COMPLETE_ACP_STOP_TIMEOUT_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(|ms| ms.clamp(50, 60_000))
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_secs(4));
+            self.chat.acp_stop_sent_at = Some(now);
+            self.chat.acp_stop_deadline = Some(now + timeout);
         }
         let was_active = self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()

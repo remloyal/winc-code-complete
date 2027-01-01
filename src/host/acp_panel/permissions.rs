@@ -9,7 +9,7 @@ use crate::acp::{
     choose_permission_option, permission_request, AcpError, Connection, PermissionDecision, INTERNAL,
     INVALID_PARAMS, METHOD_NOT_FOUND,
 };
-use crate::chat::{tools, AcpPermission};
+use crate::chat::{tools, AcpPermission, AcpSubagent};
 
 use super::{
     terminals::{
@@ -19,7 +19,60 @@ use super::{
     Engine, PendingRpcEntry, PendingRpcRequest,
 };
 
+/// True when `session` is empty (legacy), the active main session, or a known subagent child.
+fn acp_session_known(
+    current_session: Option<&str>,
+    subagents: &[AcpSubagent],
+    session: &str,
+) -> bool {
+    session.is_empty()
+        || current_session == Some(session)
+        || subagents
+            .iter()
+            .any(|sub| !sub.session_id.is_empty() && sub.session_id == session)
+}
+
+fn acp_validate_session(
+    current_session: Option<&str>,
+    subagents: &[AcpSubagent],
+    session: &str,
+) -> Result<(), AcpError> {
+    if acp_session_known(current_session, subagents, session) {
+        Ok(())
+    } else {
+        Err(AcpError::new(INVALID_PARAMS, "Unknown session."))
+    }
+}
+
 impl Engine {
+    /// Reads and validates `params.sessionId`; empty ids stay accepted for compatibility.
+    fn acp_request_session(&self, params: &Value) -> Result<String, AcpError> {
+        let session = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| rt.session_id.as_deref());
+        acp_validate_session(current, &self.chat.acp_subagents, session)?;
+        Ok(session.to_owned())
+    }
+
+    /// Working directory reported by a subagent child session, when `session` is one.
+    fn acp_subagent_cwd(&self, session: &str) -> Option<String> {
+        if session.is_empty() {
+            return None;
+        }
+        self.chat
+            .acp_subagents
+            .iter()
+            .find(|sub| !sub.session_id.is_empty() && sub.session_id == session)
+            .and_then(|sub| sub.cwd.clone())
+            .filter(|cwd| !cwd.trim().is_empty())
+    }
+
     pub(super) fn acp_request(&mut self, id: Value, method: &str, params: &Value) {
         let Some((conn, owner)) = self
             .chat
@@ -28,6 +81,19 @@ impl Engine {
             .map(|rt| (rt.conn.clone(), rt.conn_id))
         else {
             return;
+        };
+        let request_session = if matches!(method, "fs/read_text_file" | "fs/write_text_file")
+            || method.starts_with("terminal/")
+        {
+            match self.acp_request_session(params) {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    conn.respond(&id, Err(err));
+                    return;
+                }
+            }
+        } else {
+            None
         };
         match method {
             "session/request_permission" => {
@@ -124,11 +190,17 @@ impl Engine {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let content = params
+                let Some(content) = params
                     .get("content")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                    .map(str::to_owned)
+                else {
+                    conn.respond(
+                        &id,
+                        Err(AcpError::new(INVALID_PARAMS, "content is required.")),
+                    );
+                    return;
+                };
                 match self.acp_resolve_path(&path) {
                     Ok((resolved, display)) => {
                         let root = self.workspace_root.clone().unwrap_or_default();
@@ -162,7 +234,15 @@ impl Engine {
                 }
             }
             "terminal/create" => {
-                let result = acp_terminal_create(owner, self.workspace_root.as_deref(), params);
+                let session = request_session.as_deref().unwrap_or("");
+                let subagent_cwd = self.acp_subagent_cwd(session);
+                let result = acp_terminal_create(
+                    owner,
+                    self.workspace_root.as_deref(),
+                    session,
+                    subagent_cwd.as_deref().map(std::path::Path::new),
+                    params,
+                );
                 match result {
                     Ok(value) => conn.respond(&id, Ok(value)),
                     Err(err) => conn.respond(&id, Err(err)),
@@ -224,6 +304,9 @@ impl Engine {
 
     fn acp_read_text_file(&mut self, params: &Value) -> Result<String, AcpError> {
         let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+        if path.trim().is_empty() {
+            return Err(AcpError::new(INVALID_PARAMS, "path is required."));
+        }
         let (resolved, _) = self
             .acp_resolve_path(path)
             .map_err(|message| AcpError::new(INVALID_PARAMS, message))?;
@@ -349,5 +432,42 @@ impl Engine {
                     .notify("session/cancel", json!({ "sessionId": session_id }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subagent(session_id: &str) -> AcpSubagent {
+        AcpSubagent {
+            session_id: session_id.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn session_validation_accepts_empty_main_and_known_subagents() {
+        let subagents = vec![subagent("child-1")];
+        assert!(acp_session_known(None, &subagents, ""));
+        assert!(acp_session_known(Some("main"), &subagents, "main"));
+        assert!(acp_session_known(Some("main"), &subagents, "child-1"));
+        assert!(!acp_session_known(Some("main"), &subagents, "child-2"));
+        assert!(!acp_session_known(None, &subagents, "main"));
+        assert!(!acp_session_known(
+            Some("main"),
+            &[subagent("")],
+            "child-1"
+        ));
+    }
+
+    #[test]
+    fn unknown_session_maps_to_invalid_params() {
+        let subagents = vec![subagent("child-1")];
+        assert!(acp_validate_session(Some("main"), &subagents, "").is_ok());
+        assert!(acp_validate_session(Some("main"), &subagents, "child-1").is_ok());
+        let err = acp_validate_session(Some("main"), &subagents, "unknown").unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(err.message, "Unknown session.");
     }
 }

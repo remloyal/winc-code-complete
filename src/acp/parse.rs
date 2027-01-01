@@ -26,6 +26,44 @@ pub fn capabilities(init: &Value) -> Capabilities {
     }
 }
 
+/// Validates the `protocolVersion` of an `initialize` result (ACP v1 only).
+#[allow(dead_code)]
+pub fn validate_protocol_version(init: &Value) -> Result<(), String> {
+    match init.get("protocolVersion").and_then(Value::as_u64) {
+        Some(1) => Ok(()),
+        Some(version) => Err(format!(
+            "Unsupported ACP protocolVersion {version} (expected 1)"
+        )),
+        None => Err("Missing ACP protocolVersion (expected 1)".to_owned()),
+    }
+}
+
+/// Parses auth-method `env` as either an object map or a `[{name, value}]` array.
+fn auth_method_env(value: &Value) -> Vec<(String, String)> {
+    let entry = |key: &str, value: &Value| {
+        let key = key.trim();
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return None;
+        }
+        let value = value.as_str()?;
+        Some((key.to_owned(), value.to_owned()))
+    };
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(key, value)| entry(key, value))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                let key = item.get("name")?.as_str()?;
+                entry(key, item.get("value")?)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Reads the sign-in methods of an `initialize` result.
 pub fn auth_methods(value: &Value) -> Vec<AuthMethod> {
     value
@@ -48,19 +86,7 @@ pub fn auth_methods(value: &Value) -> Vec<AuthMethod> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let env = item["env"]
-                .as_object()
-                .map(|map| {
-                    map.iter()
-                        .filter_map(|(key, value)| {
-                            let key = key.trim();
-                            let value = value.as_str()?;
-                            (!key.is_empty() && !key.contains(['=', '\0']))
-                                .then(|| (key.to_owned(), value.to_owned()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let env = auth_method_env(&item["env"]);
             Some(AuthMethod {
                 id: id.to_owned(),
                 name: if name.trim().is_empty() {

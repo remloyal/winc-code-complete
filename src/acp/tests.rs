@@ -410,6 +410,48 @@ fn parses_user_message_chunk_and_auth_errors() {
 }
 
 #[test]
+fn parses_auth_method_env_object_and_array() {
+    let methods = auth_methods(&json!([
+        {
+            "id": "obj",
+            "name": "Object env",
+            "env": { "A": "1", "BAD=KEY": "x", "N": 2 }
+        },
+        {
+            "id": "arr",
+            "name": "Array env",
+            "type": "terminal",
+            "env": [
+                { "name": "B", "value": "2" },
+                { "name": " A ", "value": "1" },
+                { "name": "BAD=KEY", "value": "x" },
+                { "name": "", "value": "x" },
+                { "name": "N", "value": 3 },
+                { "value": "missing-name" }
+            ]
+        }
+    ]));
+    assert_eq!(methods.len(), 2);
+    assert_eq!(methods[0].env, vec![("A".to_owned(), "1".to_owned())]);
+    assert_eq!(
+        methods[1].env,
+        vec![
+            ("B".to_owned(), "2".to_owned()),
+            ("A".to_owned(), "1".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn validates_initialize_protocol_version() {
+    let validate = super::parse::validate_protocol_version;
+    assert!(validate(&json!({ "protocolVersion": 1 })).is_ok());
+    assert!(validate(&json!({ "protocolVersion": 2 })).is_err());
+    assert!(validate(&json!({})).is_err());
+    assert!(validate(&json!({ "protocolVersion": "1" })).is_err());
+}
+
+#[test]
 fn parses_capabilities_modes_and_config_options() {
     let caps = capabilities(&json!({
         "agentCapabilities": {

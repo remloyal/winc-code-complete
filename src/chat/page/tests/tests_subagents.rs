@@ -10,6 +10,7 @@ fn renders_acp_subagent_cards_and_expanded_log() {
         error: None,
         can_cancel: true,
         entries: Vec::new(),
+        ..Default::default()
     };
     sub.push_message(Some("m1".into()), "Inspecting files.");
     sub.push_thought(Some("t1".into()), "Looking for entry points.");

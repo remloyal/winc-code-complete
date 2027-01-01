@@ -1519,6 +1519,10 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         "initialize should advertise plan_update support: {capability_log}"
     );
     assert!(
+        capability_log.contains("\"subagents\":{}"),
+        "initialize should advertise subagent support: {capability_log}"
+    );
+    assert!(
         capability_log.contains("\"notices\":{}") && capability_log.contains("\"compaction\":{}"),
         "initialize should advertise notices and compaction support: {capability_log}"
     );
@@ -2003,11 +2007,17 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let local = by_name("local");
     assert_eq!(local["command"], "npx");
     assert_eq!(local["args"], json!(["-y", "mcp-fs"]));
-    assert_eq!(local["env"]["TOKEN"], "secret-token");
+    assert_eq!(
+        local["env"],
+        json!([{ "name": "TOKEN", "value": "secret-token" }])
+    );
     let remote = by_name("remote");
     assert_eq!(remote["type"], "http");
     assert_eq!(remote["url"], "https://example.com/mcp");
-    assert_eq!(remote["headers"]["Authorization"], "Bearer secret");
+    assert_eq!(
+        remote["headers"],
+        json!([{ "name": "Authorization", "value": "Bearer secret" }])
+    );
     assert_eq!(
         params["additionalDirectories"],
         json!([root.join("extra").to_string_lossy()]),
@@ -2154,6 +2164,249 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     ] {
         assert!(log.contains(needle), "missing {needle}: {log}");
     }
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_session_new_mcp_failure_retries_without_mcp_servers() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_mcp_fallback_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join(".winc-complete/mcp.json"),
+        r#"{
+          "mcpServers": {
+            "local": { "command": "npx", "args": ["-y", "mcp-fs"], "env": { "TOKEN": "abc" } }
+          }
+        }"#,
+    )
+    .unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_FAIL_MCP", "1")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && msg.to_string().contains("ACP · ")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Hello from ACP.")
+            && msg.to_string().contains("Done.")
+    })
+    .await;
+
+    let log = wait_log_count(&mock_log, "session/new:", 2).await;
+    let session_news: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("session/new: "))
+        .collect();
+    assert_eq!(session_news.len(), 2, "{log}");
+    let first: Value =
+        serde_json::from_str(session_news[0].trim_start_matches("session/new: ")).unwrap();
+    let first_servers = first["mcpServers"].as_array().expect("first mcpServers");
+    assert!(!first_servers.is_empty(), "{first}");
+    let local = first_servers
+        .iter()
+        .find(|server| server["name"] == "local")
+        .unwrap_or_else(|| panic!("missing local MCP server: {first}"));
+    assert_eq!(
+        local["env"],
+        json!([{ "name": "TOKEN", "value": "abc" }]),
+        "{local}"
+    );
+    let second: Value =
+        serde_json::from_str(session_news[1].trim_start_matches("session/new: ")).unwrap();
+    assert_eq!(second["mcpServers"], json!([]), "{second}");
+    assert!(
+        log.contains("session/new mcp servers rejected"),
+        "mock should have rejected the first request: {log}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_initialize_rejects_unsupported_protocol_version() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_protover_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_PROTOCOL_VERSION", "2")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    let rejected = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg
+                    .to_string()
+                    .contains("Unsupported ACP protocolVersion 2 (expected 1)")
+        })
+        .await;
+    let rejected_text = rejected.to_string();
+    assert!(
+        rejected_text.contains("ACP agent error (-32603)"),
+        "protocol error detail missing: {rejected_text}"
+    );
+    let log = wait_log(&mock_log, &["initialize:"]).await;
+    assert!(
+        !log.contains("session/new:"),
+        "protocol version mismatch must not create a session: {log}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
@@ -5310,6 +5563,142 @@ async fn e2e_acp_remembers_model_and_boolean_options_per_agent_but_not_mode() {
                 .is_some_and(|node| node["value"] == 0)
     })
     .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_stop_watchdog_restarts_stuck_agent() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_watchdog_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_COMPLETE_ACP_STOP_TIMEOUT_MS", "250")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "input",
+            "value": "ACP_STUCK hang"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/update")
+            && msg["params"]["id"] == "stream_md"
+            && msg.to_string().contains("Stuck working.")
+    })
+    .await;
+    wait_log(&mock_log, &["stuck trigger"]).await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "stop" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Stopped.")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("ACP agent did not stop — restarted.")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    let log = wait_log(&mock_log, &["session/resume:"]).await;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("initialize:"))
+            .count(),
+        2,
+        "watchdog should start a fresh agent connection: {log}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

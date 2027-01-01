@@ -299,7 +299,8 @@ impl Engine {
         }
         let busy = self.chat.session.streaming
             || self.chat.agent_turn_active
-            || self.chat.pending_approval.is_some();
+            || self.chat.pending_approval.is_some()
+            || self.chat.subagents_active();
         match id {
             "find" => {
                 if self.chat.history_mode || self.chat.settings_mode {

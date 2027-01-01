@@ -9,12 +9,17 @@ use super::Engine;
 
 impl Engine {
     /// Registers or updates a subagent child session reported by `subagent_update`.
-    pub(super) fn acp_report_subagent(&mut self, report: crate::acp::SubagentReport) {
+    pub(super) fn acp_report_subagent(
+        &mut self,
+        report: crate::acp::SubagentReport,
+        parent_session: Option<String>,
+    ) {
         let replaying = self
             .chat
             .acp
             .as_ref()
             .is_some_and(|rt| rt.reopen_backup.is_some());
+        let turn = self.chat.stream_seq;
         let at = match self
             .chat
             .acp_subagents
@@ -25,7 +30,9 @@ impl Engine {
             None => {
                 self.chat.acp_subagents.push(crate::chat::AcpSubagent {
                     session_id: report.session,
+                    parent_session: parent_session.filter(|parent| !parent.is_empty()),
                     status: "unknown".to_owned(),
+                    turn,
                     ..Default::default()
                 });
                 self.chat.acp_subagents.len() - 1
@@ -38,6 +45,9 @@ impl Engine {
             }
             if let Some(description) = report.description {
                 sub.description = description;
+            }
+            if let Some(cwd) = report.cwd {
+                sub.cwd = cwd;
             }
             if let Some(cancel) = report.cancel {
                 sub.can_cancel = cancel && !replaying;
@@ -133,7 +143,12 @@ impl Engine {
                 }
             }
             Update::Subagent(report) => {
-                self.acp_report_subagent(report);
+                let parent_session = self
+                    .chat
+                    .acp_subagents
+                    .get(index)
+                    .map(|sub| sub.session_id.clone());
+                self.acp_report_subagent(report, parent_session);
             }
             _ => {}
         }

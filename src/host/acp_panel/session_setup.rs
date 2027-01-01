@@ -73,6 +73,55 @@ fn filter_acp_mcp_servers(
         .collect()
 }
 
+/// Sends a session request with MCP servers, retrying once with `mcpServers: []` when the agent
+/// rejects them (except auth, closed-process and timeout errors).
+fn request_session_with_mcp_fallback(
+    conn: &Connection,
+    method: &str,
+    params: impl Fn(&[Value]) -> Value,
+    mcp_servers: &[Value],
+    timeout: Duration,
+) -> Result<Value, AcpError> {
+    match conn.request_timeout(method, params(mcp_servers), timeout) {
+        Ok(value) => Ok(value),
+        Err(err)
+            if !mcp_servers.is_empty()
+                && err.code != crate::acp::AUTH_REQUIRED
+                && err.code != crate::acp::CLOSED
+                && err.code != crate::acp::TIMEOUT
+                && !crate::acp::auth_error(&err) =>
+        {
+            log_warn!(
+                "acp {} failed with {} MCP server(s) ({}): {}; retrying without MCP servers",
+                method,
+                mcp_servers.len(),
+                err.code,
+                err.message
+            );
+            let value = conn.request_timeout(method, params(&[]), timeout)?;
+            log_warn!(
+                "acp {} succeeded without MCP servers after first error ({}): {}",
+                method,
+                err.code,
+                err.message
+            );
+            Ok(value)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// ACP v1 clients only accept protocol version 1.
+fn validate_initialize_protocol(init: &Value) -> Result<(), String> {
+    match init.get("protocolVersion").and_then(Value::as_u64) {
+        Some(1) => Ok(()),
+        Some(version) => Err(format!(
+            "Unsupported ACP protocolVersion {version} (expected 1)"
+        )),
+        None => Err("Missing ACP protocolVersion (expected 1)".to_owned()),
+    }
+}
+
 /// Applies remembered config-option values for this agent on a freshly created/resumed session.
 /// Session mode (category `mode`) is intentionally not remembered across chats.
 fn apply_remembered_acp_options(
@@ -189,14 +238,18 @@ fn acp_session_and_prompt(
                     candidate.session_id,
                     cwd
                 );
-                match conn.request_timeout(
+                match request_session_with_mcp_fallback(
+                    &conn,
                     "session/resume",
-                    crate::acp::session_resume_params_with_dirs(
-                        &candidate.session_id,
-                        &cwd,
-                        &mcp_servers,
-                        &additional_directories,
-                    ),
+                    |servers| {
+                        crate::acp::session_resume_params_with_dirs(
+                            &candidate.session_id,
+                            &cwd,
+                            servers,
+                            &additional_directories,
+                        )
+                    },
+                    &mcp_servers,
                     acp_setup_timeout(),
                 ) {
                     Ok(value) => {
@@ -237,13 +290,17 @@ fn acp_session_and_prompt(
                 cwd,
                 mcp_servers.len()
             );
-            let session = conn.request_timeout(
+            let session = request_session_with_mcp_fallback(
+                &conn,
                 "session/new",
-                crate::acp::session_new_params_with_dirs(
-                    &cwd,
-                    &mcp_servers,
-                    &additional_directories,
-                ),
+                |servers| {
+                    crate::acp::session_new_params_with_dirs(
+                        &cwd,
+                        servers,
+                        &additional_directories,
+                    )
+                },
+                &mcp_servers,
                 acp_setup_timeout(),
             )?;
             let session_id = session
@@ -356,6 +413,10 @@ impl Engine {
         }
         self.sync_acp_view();
         let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
+        self.chat.acp_prompt_in_flight = true;
+        self.chat.acp_prompt_seq = seq;
+        self.chat.acp_stop_sent_at = None;
+        self.chat.acp_stop_deadline = None;
         let worker_tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
         std::thread::spawn(move || {
@@ -485,6 +546,7 @@ impl Engine {
                             "terminal": true,
                             "auth": { "terminal": true },
                             "plan": {},
+                            "subagents": {},
                             "session": {
                                 "notices": {},
                                 "compaction": {},
@@ -511,6 +573,17 @@ impl Engine {
                         return;
                     }
                 };
+                if let Err(message) = validate_initialize_protocol(&init) {
+                    log_warn!("acp initialize rejected: {}", message);
+                    let _ = worker_tx.send(WorkerEvent::Acp {
+                        tab_id: thread_tab_id,
+                        event: AcpEvent::PromptDone {
+                            seq,
+                            result: Err(AcpError::new(INTERNAL, message)),
+                        },
+                    });
+                    return;
+                }
                 log_debug!("acp initialize ok: {}", init);
                 let capabilities = crate::acp::capabilities(&init);
                 let auth_methods = crate::acp::auth_methods(&init["authMethods"]);
@@ -690,7 +763,14 @@ impl Engine {
             self.finish_chat_error(message);
             return false;
         }
-        self.spawn_acp_session_setup(seq, Some(blocks))
+        let started = self.spawn_acp_session_setup(seq, Some(blocks));
+        if started {
+            self.chat.acp_prompt_in_flight = true;
+            self.chat.acp_prompt_seq = seq;
+            self.chat.acp_stop_sent_at = None;
+            self.chat.acp_stop_deadline = None;
+        }
+        started
     }
 
     /// Builds a resume candidate from the ACP session id persisted on the current conversation,

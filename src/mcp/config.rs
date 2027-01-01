@@ -191,7 +191,7 @@ pub fn workspace_mcp_servers(workspace_root: &Path) -> Vec<Value> {
                     "url": url,
                 });
                 if !config.headers.is_empty() {
-                    entry["headers"] = json!(string_map(&config.headers));
+                    entry["headers"] = json!(name_value_pairs(&config.headers));
                 }
                 entry
             } else {
@@ -201,7 +201,7 @@ pub fn workspace_mcp_servers(workspace_root: &Path) -> Vec<Value> {
                     "args": config.args,
                 });
                 if !config.env.is_empty() {
-                    entry["env"] = json!(string_map(&config.env));
+                    entry["env"] = json!(name_value_pairs(&config.env));
                 }
                 entry
             }
@@ -264,10 +264,13 @@ pub fn builtin_winc_server_entry(workspace_root: &Path, extra_dirs: &[PathBuf]) 
     }))
 }
 
-fn string_map(pairs: &[(String, String)]) -> serde_json::Map<String, Value> {
-    pairs
-        .iter()
-        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+/// ACP `env` / `headers` wire format: `[{"name": key, "value": value}]` sorted by name.
+fn name_value_pairs(pairs: &[(String, String)]) -> Vec<Value> {
+    let mut sorted: Vec<&(String, String)> = pairs.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted
+        .into_iter()
+        .map(|(key, value)| json!({ "name": key, "value": value }))
         .collect()
 }
 

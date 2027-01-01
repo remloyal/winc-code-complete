@@ -72,9 +72,9 @@ fn builds_acp_mcp_servers_from_workspace_config() {
         root.join(".winc-complete/mcp.json"),
         r#"{
           "mcpServers": {
-            "local": { "command": "node", "args": ["server.js"], "env": { "TOKEN": "abc" } },
+            "local": { "command": "node", "args": ["server.js"], "env": { "TOKEN": "abc", "ALPHA": "1" } },
             "plain": { "command": "npx" },
-            "http": { "type": "http", "url": "https://example.com/mcp", "headers": { "X-Key": "k" } },
+            "http": { "type": "http", "url": "https://example.com/mcp", "headers": { "X-Key": "k", "A-Key": "a" } },
             "sse": { "type": "sse", "url": "https://example.com/sse" }
           }
         }"#,
@@ -86,7 +86,13 @@ fn builds_acp_mcp_servers_from_workspace_config() {
     let local = by_name("local");
     assert_eq!(local["command"], "node");
     assert_eq!(local["args"], json!(["server.js"]));
-    assert_eq!(local["env"], json!({ "TOKEN": "abc" }));
+    assert_eq!(
+        local["env"],
+        json!([
+            { "name": "ALPHA", "value": "1" },
+            { "name": "TOKEN", "value": "abc" }
+        ])
+    );
     assert!(local.get("type").is_none());
     let plain = by_name("plain");
     assert_eq!(plain["args"], json!([]));
@@ -94,7 +100,13 @@ fn builds_acp_mcp_servers_from_workspace_config() {
     let http = by_name("http");
     assert_eq!(http["type"], "http");
     assert_eq!(http["url"], "https://example.com/mcp");
-    assert_eq!(http["headers"], json!({ "X-Key": "k" }));
+    assert_eq!(
+        http["headers"],
+        json!([
+            { "name": "A-Key", "value": "a" },
+            { "name": "X-Key", "value": "k" }
+        ])
+    );
     let sse = by_name("sse");
     assert_eq!(sse["type"], "sse");
     assert_eq!(sse["url"], "https://example.com/sse");

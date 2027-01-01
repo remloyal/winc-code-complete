@@ -69,6 +69,8 @@ impl TerminalOutput {
 pub(super) struct TerminalEntry {
     /// ACP connection (tab) that created this terminal.
     owner: u64,
+    /// ACP session that created this terminal (empty when the request omitted `sessionId`).
+    session_id: String,
     child: Mutex<Child>,
     output: Mutex<TerminalOutput>,
     exit: Mutex<Option<Option<i32>>>,
@@ -115,16 +117,26 @@ fn terminals() -> &'static Mutex<TerminalMap> {
     TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn terminal_session_matches(entry_session: &str, request_session: &str) -> bool {
+    request_session.is_empty() || entry_session == request_session
+}
+
 pub(super) fn terminal_lookup(params: &Value, owner: u64) -> Result<Arc<TerminalEntry>, AcpError> {
     let id = params
         .get("terminalId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session = params
+        .get("sessionId")
         .and_then(Value::as_str)
         .unwrap_or("");
     terminals()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(id)
-        .filter(|entry| entry.owner == owner)
+        .filter(|entry| {
+            entry.owner == owner && terminal_session_matches(&entry.session_id, session)
+        })
         .cloned()
         .ok_or_else(|| AcpError::new(INVALID_PARAMS, "Unknown terminal."))
 }
@@ -211,12 +223,21 @@ pub(super) fn cleanup_terminals(owner: u64) {
     }
 }
 
-fn terminal_cwd(workspace_root: Option<&Path>, params: &Value) -> Result<PathBuf, AcpError> {
+fn terminal_cwd(
+    workspace_root: Option<&Path>,
+    subagent_cwd: Option<&Path>,
+    params: &Value,
+) -> Result<PathBuf, AcpError> {
     let root = workspace_root
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let Some(raw) = params.get("cwd").and_then(Value::as_str) else {
+        if let Some(cwd) = subagent_cwd {
+            if !cwd.as_os_str().is_empty() {
+                return Ok(cwd.to_path_buf());
+            }
+        }
         return Ok(root);
     };
     let requested = Path::new(raw);
@@ -260,7 +281,13 @@ fn read_terminal_stream(entry: &TerminalEntry, mut reader: impl Read) {
     }
 }
 
-pub(super) fn acp_terminal_create(owner: u64, workspace_root: Option<&Path>, params: &Value) -> Result<Value, AcpError> {
+pub(super) fn acp_terminal_create(
+    owner: u64,
+    workspace_root: Option<&Path>,
+    session: &str,
+    subagent_cwd: Option<&Path>,
+    params: &Value,
+) -> Result<Value, AcpError> {
     let command = params
         .get("command")
         .and_then(Value::as_str)
@@ -303,7 +330,7 @@ pub(super) fn acp_terminal_create(owner: u64, workspace_root: Option<&Path>, par
                 .collect()
         })
         .unwrap_or_default();
-    let cwd = terminal_cwd(workspace_root, params)?;
+    let cwd = terminal_cwd(workspace_root, subagent_cwd, params)?;
     let limit = params
         .get("outputByteLimit")
         .and_then(Value::as_u64)
@@ -342,6 +369,7 @@ pub(super) fn acp_terminal_create(owner: u64, workspace_root: Option<&Path>, par
     let id = format!("term-{}", NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed) + 1);
     let entry = Arc::new(TerminalEntry {
         owner,
+        session_id: session.to_owned(),
         child: Mutex::new(child),
         output: Mutex::new(TerminalOutput::new(limit)),
         exit: Mutex::new(None),
@@ -417,8 +445,14 @@ pub(super) fn acp_terminal_release(owner: u64, params: &Value) -> Result<Value, 
         .get("terminalId")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let session = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut map = terminals().lock().unwrap_or_else(PoisonError::into_inner);
-    let owned = map.get(id).is_some_and(|entry| entry.owner == owner);
+    let owned = map.get(id).is_some_and(|entry| {
+        entry.owner == owner && terminal_session_matches(&entry.session_id, session)
+    });
     let entry = map
         .remove(id)
         .filter(|_| owned)
@@ -426,4 +460,36 @@ pub(super) fn acp_terminal_release(owner: u64, params: &Value) -> Result<Value, 
     drop(map);
     entry.kill();
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_session_matching_keeps_empty_compatible() {
+        assert!(terminal_session_matches("main", ""));
+        assert!(terminal_session_matches("main", "main"));
+        assert!(terminal_session_matches("", ""));
+        assert!(!terminal_session_matches("main", "child-1"));
+        assert!(!terminal_session_matches("", "main"));
+    }
+
+    #[test]
+    fn terminal_cwd_prefers_subagent_cwd_then_workspace_root() {
+        let workspace = Path::new("workspace-root");
+        let child = Path::new("child-root");
+        assert_eq!(
+            terminal_cwd(Some(workspace), Some(child), &json!({})).unwrap(),
+            child.to_path_buf()
+        );
+        assert_eq!(
+            terminal_cwd(Some(workspace), None, &json!({})).unwrap(),
+            workspace.to_path_buf()
+        );
+        assert_eq!(
+            terminal_cwd(Some(workspace), Some(Path::new("")), &json!({})).unwrap(),
+            workspace.to_path_buf()
+        );
+    }
 }
