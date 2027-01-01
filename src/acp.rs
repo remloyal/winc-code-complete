@@ -1808,18 +1808,45 @@ pub fn run_mock_agent() {
             }
             "session/list" => {
                 log(&format!("session/list: {params}"));
+                let many_sessions = std::env::var("WINC_ACP_MOCK_MANY_SESSIONS")
+                    .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let sessions = if many_sessions {
+                    json!([
+                        {
+                            "sessionId": session,
+                            "cwd": cwd,
+                            "title": "Alpha Session",
+                            "updatedAt": "2026-01-03T00:00:00Z"
+                        },
+                        {
+                            "sessionId": "mock-session-2",
+                            "cwd": cwd,
+                            "title": "Beta Session",
+                            "updatedAt": "2026-01-02T00:00:00Z"
+                        },
+                        {
+                            "sessionId": "mock-session-3",
+                            "cwd": cwd,
+                            "title": "Gamma Session",
+                            "updatedAt": "2026-01-01T00:00:00Z"
+                        }
+                    ])
+                } else {
+                    json!([
+                        {
+                            "sessionId": session,
+                            "cwd": cwd,
+                            "title": "Mock session",
+                            "updatedAt": "2026-01-01T00:00:00Z"
+                        }
+                    ])
+                };
                 reply(
                     &mut out,
                     &id,
                     json!({
-                        "sessions": [
-                            {
-                                "sessionId": session,
-                                "cwd": cwd,
-                                "title": "Mock session",
-                                "updatedAt": "2026-01-01T00:00:00Z"
-                            }
-                        ],
+                        "sessions": sessions,
                         "nextCursor": null
                     }),
                 );

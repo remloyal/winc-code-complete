@@ -638,6 +638,7 @@ impl Engine {
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
         self.chat.acp_option_picker = None;
+        self.chat.acp_session_picker = None;
         self.chat.pending_models_profile = None;
         self.chat.agent_in_flight.clear();
         self.chat.acp_resume_candidate = None;
@@ -1967,6 +1968,7 @@ impl Engine {
     /// Clears the active session state after its `session/close`/`session/delete` succeeds.
     fn acp_clear_current_session(&mut self) {
         self.chat.session.set_current_acp_session_id(None);
+        self.chat.acp_session_picker = None;
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.session_id = None;
             rt.modes = None;

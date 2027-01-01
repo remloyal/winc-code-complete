@@ -232,6 +232,12 @@ pub enum ChatEditorPurpose {
     },
 }
 
+/// Search state for the in-page picker over ACP `session/list` results.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpSessionPickerState {
+    pub query: String,
+}
+
 /// Searchable picker for an ACP select config option with many choices (for example an agent
 /// advertising dozens of models).
 #[derive(Debug, Clone, Default)]
@@ -425,6 +431,8 @@ pub struct ChatRuntime {
     pub model_picker: Option<ModelPickerState>,
     /// Searchable picker for an ACP config option with many choices (composer popup).
     pub acp_option_picker: Option<AcpOptionPickerState>,
+    /// Searchable picker for stored ACP sessions shown over the chat panel.
+    pub acp_session_picker: Option<AcpSessionPickerState>,
     /// Profile id of an in-flight "fetch available models" request.
     pub pending_models_profile: Option<String>,
     pub connection_test: Option<ConnectionTest>,
@@ -458,6 +466,7 @@ impl Default for ChatRuntime {
             log_view: None,
             model_picker: None,
             acp_option_picker: None,
+            acp_session_picker: None,
             pending_models_profile: None,
             connection_test: None,
             connection_test_seq: 0,

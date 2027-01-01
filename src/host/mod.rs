@@ -725,6 +725,7 @@ impl Engine {
         self.chat.settings_mode = false;
         self.chat.model_picker = None;
         self.chat.acp_option_picker = None;
+        self.chat.acp_session_picker = None;
         self.chat.pending_models_profile = None;
         self.chat.connection_test = None;
         self.chat.log_view = None;

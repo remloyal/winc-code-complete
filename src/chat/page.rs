@@ -17,7 +17,8 @@ use crate::chat::panel_settings::{
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
 use crate::chat::{
-    AcpOptionPickerState, ConnectionTest, EditedFile, ModelPickerState, TodoItem, TodoStatus,
+    AcpOptionPickerState, AcpSessionPickerState, ConnectionTest, EditedFile, ModelPickerState,
+    TodoItem, TodoStatus,
 };
 use crate::i18n::UiLocale;
 
@@ -29,6 +30,8 @@ pub const MODEL_PICKER_SEARCH_ID: &str = "model_picker_search";
 pub const MODEL_PICKER_LIST_ID: &str = "model_picker_list";
 pub const ACP_OPTION_SEARCH_ID: &str = "acp_option_search";
 pub const ACP_OPTION_LIST_ID: &str = "acp_option_list";
+pub const ACP_SESSION_SEARCH_ID: &str = "acp_session_search";
+pub const ACP_SESSION_LIST_ID: &str = "acp_session_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
@@ -129,6 +132,7 @@ pub enum NewMenuAction {
     UseAcpAgent { preset: String },
     NewAcpChat,
     RefreshAcpSessions,
+    SearchAcpSessions,
     LoadAcpSession { id: String, cwd: String, load: bool },
     CloseAcpSession,
     DeleteAcpSession,
@@ -224,6 +228,18 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         });
     }
     if view.can_load || view.can_resume {
+        if !view.sessions.is_empty() {
+            let search = match locale {
+                UiLocale::En => "Search ACP sessions…",
+                UiLocale::Zh => "搜索 ACP 会话…",
+            };
+            items.push(NewMenuItem {
+                action: NewMenuAction::SearchAcpSessions,
+                label: search.to_owned(),
+                group: Some(sessions_group.to_owned()),
+                note: None,
+            });
+        }
         for session in view.sessions.iter().take(20) {
             let title = session
                 .title
@@ -383,6 +399,8 @@ pub struct ChatViewOptions<'a> {
     pub model_picker: Option<&'a ModelPickerState>,
     /// Searchable picker for an ACP config option shown above the composer.
     pub acp_option_picker: Option<&'a AcpOptionPickerState>,
+    /// Searchable picker over stored ACP sessions shown above the composer.
+    pub acp_session_picker: Option<&'a AcpSessionPickerState>,
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
@@ -3431,6 +3449,206 @@ pub fn acp_command_bar(session: &ChatSession, locale: UiLocale) -> Value {
     })
 }
 
+/// Filtered rows of the ACP session picker; refreshed through `winc/update` while typing.
+pub fn acp_session_list_node(
+    menu: &AcpMenuView,
+    picker: &AcpSessionPickerState,
+    locale: UiLocale,
+) -> Value {
+    let query = picker.query.trim().to_lowercase();
+    let filtered: Vec<(usize, &AcpSessionView)> = menu
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| {
+            if query.is_empty() {
+                return true;
+            }
+            let title = session.title.as_deref().unwrap_or("");
+            title.to_lowercase().contains(&query)
+                || session.id.to_lowercase().contains(&query)
+                || session.cwd.to_lowercase().contains(&query)
+                || session
+                    .updated
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect();
+    let total = menu.sessions.len();
+    let mut summary = match locale {
+        UiLocale::En => format!("{total} sessions · Showing {}", filtered.len()),
+        UiLocale::Zh => format!("共 {total} 个会话 · 显示 {} 个", filtered.len()),
+    };
+    let query_text = picker.query.trim();
+    if !query_text.is_empty() {
+        summary.push_str(&match locale {
+            UiLocale::En => format!(" for \"{query_text}\""),
+            UiLocale::Zh => format!("（搜索“{query_text}”）"),
+        });
+    }
+    let mut children = vec![muted_text(&summary)];
+    if filtered.is_empty() {
+        let message = if query_text.is_empty() {
+            match locale {
+                UiLocale::En => "No ACP sessions loaded yet. Refresh to fetch sessions.".to_owned(),
+                UiLocale::Zh => "尚未加载 ACP 会话，请点击刷新获取会话列表。".to_owned(),
+            }
+        } else {
+            match locale {
+                UiLocale::En => format!("No ACP sessions match \"{query_text}\"."),
+                UiLocale::Zh => format!("没有匹配“{query_text}”的 ACP 会话。"),
+            }
+        };
+        children.push(muted_text(&message));
+    } else {
+        for (index, session) in filtered {
+            let title = session
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(session.id.as_str());
+            let note = session
+                .updated
+                .as_deref()
+                .map(str::trim)
+                .filter(|updated| !updated.is_empty())
+                .or_else(|| {
+                    let cwd = session.cwd.trim();
+                    (!cwd.is_empty()).then_some(cwd)
+                })
+                .unwrap_or("");
+            let tooltip = if note.is_empty() {
+                format!("{title} ({})", session.id)
+            } else {
+                format!("{title} ({}) — {note}", session.id)
+            };
+            let mut row = vec![button(
+                &format!("acp_session_pick:{index}"),
+                &truncate_label(title, 80),
+                false,
+                true,
+                true,
+                &tooltip,
+            )];
+            if !note.is_empty() {
+                row.push(muted_text(&truncate_label(note, 60)));
+            }
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": row
+            }));
+        }
+    }
+    json!({
+        "type": "box",
+        "id": ACP_SESSION_LIST_ID,
+        "gap": 2,
+        "children": children
+    })
+}
+
+/// Searchable card above the composer for loading/resuming an ACP `session/list` entry.
+fn acp_session_popup_node(
+    menu: &AcpMenuView,
+    picker: &AcpSessionPickerState,
+    locale: UiLocale,
+) -> Value {
+    let title = match locale {
+        UiLocale::En => "Open ACP session",
+        UiLocale::Zh => "打开 ACP 会话",
+    };
+    let intro = match locale {
+        UiLocale::En => "Search sessions reported by the ACP agent, then load or resume one.",
+        UiLocale::Zh => "搜索 ACP Agent 返回的会话，然后加载或恢复。",
+    };
+    let search_placeholder = match locale {
+        UiLocale::En => "Search sessions",
+        UiLocale::Zh => "搜索会话",
+    };
+    let cancel_label = match locale {
+        UiLocale::En => "Cancel",
+        UiLocale::Zh => "取消",
+    };
+    let mut footer = Vec::new();
+    if menu.can_list {
+        let refresh = match locale {
+            UiLocale::En => "Refresh",
+            UiLocale::Zh => "刷新",
+        };
+        footer.push(button(
+            "acp_session_refresh",
+            refresh,
+            false,
+            true,
+            true,
+            refresh,
+        ));
+    }
+    if menu
+        .sessions_next
+        .as_deref()
+        .is_some_and(|cursor| !cursor.trim().is_empty())
+    {
+        let more = match locale {
+            UiLocale::En => "Load more",
+            UiLocale::Zh => "加载更多",
+        };
+        footer.push(button(
+            "acp_session_more",
+            more,
+            false,
+            true,
+            true,
+            more,
+        ));
+    }
+    let mut children = vec![
+        bold_text(title),
+        muted_text(intro),
+        json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                {
+                    "type": "input",
+                    "id": ACP_SESSION_SEARCH_ID,
+                    "value": picker.query,
+                    "placeholder": search_placeholder
+                },
+                button("acp_session_cancel", cancel_label, false, true, false, cancel_label)
+            ]
+        }),
+        json!({
+            "type": "box",
+            "id": "acp_session_list_scroll",
+            "maxHeight": 280,
+            "gap": 2,
+            "children": [acp_session_list_node(menu, picker, locale)]
+        }),
+    ];
+    if !footer.is_empty() {
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": footer
+        }));
+    }
+    json!({
+        "type": "box",
+        "id": "acp_session_popup",
+        "style": "card",
+        "gap": 4,
+        "children": children
+    })
+}
+
 /// Filtered rows of the ACP option picker; refreshed through `winc/update` while typing.
 pub fn acp_option_list_node(picker: &AcpOptionPickerState, locale: UiLocale) -> Value {
     let filtered = picker.filtered();
@@ -4108,6 +4326,12 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     {
         children.push(acp_option_popup_node(picker, locale));
     }
+    if let (Some(picker), Some(menu)) = (
+        opts.acp_session_picker.filter(|_| !session.streaming),
+        opts.acp_menu.filter(|menu| menu.enabled),
+    ) {
+        children.push(acp_session_popup_node(menu, picker, locale));
+    }
 
     let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
     let placeholder = if acp_command_count > 0 {
@@ -4542,6 +4766,7 @@ mod tests {
             log_text: None,
             model_picker: None,
             acp_option_picker: None,
+            acp_session_picker: None,
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
@@ -4952,6 +5177,69 @@ mod tests {
         assert!(text.contains("redohunk:0:0"), "{text}");
         assert!(text.contains("Redo hunk"), "{text}");
         assert!(text.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn builds_acp_session_search_popup_and_filters() {
+        let menu = AcpMenuView {
+            enabled: true,
+            current_agent: "mock".into(),
+            agent_mode: true,
+            sessions: vec![
+                AcpSessionView {
+                    id: "alpha-1".into(),
+                    title: Some("Alpha Session".into()),
+                    updated: Some("2026-01-03T00:00:00Z".into()),
+                    cwd: "/work".into(),
+                },
+                AcpSessionView {
+                    id: "beta-2".into(),
+                    title: Some("Beta Session".into()),
+                    updated: Some("2026-01-02T00:00:00Z".into()),
+                    cwd: "/work".into(),
+                },
+                AcpSessionView {
+                    id: "gamma-3".into(),
+                    title: None,
+                    updated: None,
+                    cwd: "/work/other".into(),
+                },
+            ],
+            can_load: true,
+            can_resume: false,
+            can_list: true,
+            sessions_next: Some("cursor-2".into()),
+            ..Default::default()
+        };
+        let picker = AcpSessionPickerState {
+            query: "beta".into(),
+        };
+        let list = acp_session_list_node(&menu, &picker, UiLocale::En).to_string();
+        assert!(list.contains("acp_session_pick:1"), "{list}");
+        assert!(list.contains("Beta Session"), "{list}");
+        assert!(!list.contains("acp_session_pick:0"), "{list}");
+        assert!(!list.contains("acp_session_pick:2"), "{list}");
+        assert!(list.contains("for \\\"beta\\\""), "{list}");
+
+        let s = sample_session();
+        let mut opts = base_opts("ACP · Mock", UiLocale::En);
+        opts.agent_mode = true;
+        opts.acp_menu = Some(&menu);
+        opts.acp_session_picker = Some(&picker);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        for needle in [
+            "\"id\":\"acp_session_popup\"",
+            "\"id\":\"acp_session_search\"",
+            "\"id\":\"acp_session_list\"",
+            "\"id\":\"acp_session_cancel\"",
+            "\"id\":\"acp_session_refresh\"",
+            "\"id\":\"acp_session_more\"",
+            "Open ACP session",
+        ] {
+            assert!(text.contains(needle), "missing {needle}: {text}");
+        }
+        let zh = acp_session_list_node(&menu, &picker, UiLocale::Zh).to_string();
+        assert!(zh.contains("搜索“beta”"), "{zh}");
     }
 
     #[test]
@@ -5374,6 +5662,7 @@ mod tests {
         assert!(labels.contains(&"Custom ACP"));
         assert!(labels.contains(&"New ACP conversation"));
         assert!(labels.contains(&"Refresh ACP sessions"));
+        assert!(labels.contains(&"Search ACP sessions…"));
         assert!(labels.contains(&"Session One"));
         assert!(labels.contains(&"s2"));
         assert!(labels.contains(&"Load more ACP sessions"));

@@ -418,6 +418,11 @@ impl Engine {
                             picker.query = value;
                         }
                         self.refresh_acp_option_list();
+                    } else if id == Some(page::ACP_SESSION_SEARCH_ID) {
+                        if let Some(picker) = self.chat.acp_session_picker.as_mut() {
+                            picker.query = value;
+                        }
+                        self.refresh_acp_session_list();
                     } else if let Some(id) = id {
                         self.apply_settings_input(id, &value);
                     }
@@ -1016,6 +1021,7 @@ impl Engine {
             || id.starts_with("conv:")
         {
             self.chat.acp_option_picker = None;
+            self.chat.acp_session_picker = None;
         }
         let busy = self.chat.session.streaming
             || self.chat.agent_turn_active
@@ -1408,6 +1414,15 @@ impl Engine {
                     self.render_chat_full();
                 } else if let Some(index) = id.strip_prefix("acp_option_pick:") {
                     self.pick_acp_option(index);
+                } else if id == "acp_session_cancel" {
+                    self.chat.acp_session_picker = None;
+                    self.render_chat_full();
+                } else if let Some(index) = id.strip_prefix("acp_session_pick:") {
+                    self.pick_acp_session(index);
+                } else if id == "acp_session_refresh" {
+                    self.refresh_acp_sessions();
+                } else if id == "acp_session_more" {
+                    self.load_more_acp_sessions();
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
                     if let Ok(tab) = tab_str.parse::<usize>() {
                         self.chat.settings_tab = tab.min(5);
@@ -1944,40 +1959,17 @@ impl Engine {
             page::NewMenuAction::RefreshAcpSessions => {
                 self.refresh_acp_sessions();
             }
+            page::NewMenuAction::SearchAcpSessions => {
+                if busy {
+                    return;
+                }
+                self.open_acp_session_picker();
+            }
             page::NewMenuAction::LoadAcpSession { id, cwd, load } => {
                 if busy {
                     return;
                 }
-                self.chat.agent_always_allow.clear();
-                self.clear_background_terminals();
-                self.chat.history_mode = false;
-                self.chat.settings_mode = false;
-                self.chat.agent_mode = true;
-                let cwd = if cwd.trim().is_empty() {
-                    self.workspace_root
-                        .as_ref()
-                        .map(|root| root.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ".".to_owned())
-                } else {
-                    cwd
-                };
-                let called = if load {
-                    self.acp_load_session(id.clone(), cwd)
-                } else {
-                    self.acp_resume_session(id.clone(), cwd)
-                };
-                if !called {
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => {
-                            "This ACP agent does not support session/load or session/resume."
-                                .to_owned()
-                        }
-                        UiLocale::Zh => {
-                            "当前 ACP agent 不支持 session/load 或 session/resume。".to_owned()
-                        }
-                    });
-                }
-                self.render_chat_full();
+                self.apply_acp_session_load(id, cwd, load);
             }
             page::NewMenuAction::CloseAcpSession => {
                 let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
@@ -2021,33 +2013,71 @@ impl Engine {
                 self.start_acp_auth();
             }
             page::NewMenuAction::LoadMoreAcpSessions => {
-                let Some(cursor) = self
-                    .chat
-                    .acp
-                    .as_ref()
-                    .and_then(|rt| rt.sessions_next.clone())
-                else {
-                    return;
-                };
-                let cwd = self
-                    .workspace_root
-                    .as_ref()
-                    .map(|root| root.to_string_lossy().into_owned())
-                    .or_else(|| {
-                        std::env::current_dir()
-                            .ok()
-                            .map(|dir| dir.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| ".".to_owned());
-                if self.acp_list_sessions(cwd, Some(cursor)) {
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => "Loading more ACP sessions…".to_owned(),
-                        UiLocale::Zh => "正在加载更多 ACP 会话…".to_owned(),
-                    });
-                }
-                self.render_chat_full();
+                self.load_more_acp_sessions();
             }
         }
+    }
+
+    /// Loads or resumes a session chosen from the stored-session list/picker.
+    fn apply_acp_session_load(&mut self, id: String, cwd: String, load: bool) {
+        self.chat.acp_option_picker = None;
+        self.chat.acp_session_picker = None;
+        self.chat.agent_always_allow.clear();
+        self.clear_background_terminals();
+        self.chat.history_mode = false;
+        self.chat.settings_mode = false;
+        self.chat.agent_mode = true;
+        self.save_tabs_state();
+        let cwd = if cwd.trim().is_empty() {
+            self.workspace_root
+                .as_ref()
+                .map(|root| root.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_owned())
+        } else {
+            cwd
+        };
+        let called = if load {
+            self.acp_load_session(id.clone(), cwd)
+        } else {
+            self.acp_resume_session(id.clone(), cwd)
+        };
+        if !called {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "This ACP agent does not support session/load or session/resume.".to_owned()
+                }
+                UiLocale::Zh => "当前 ACP agent 不支持 session/load 或 session/resume。".to_owned(),
+            });
+        }
+        self.render_chat_full();
+    }
+
+    fn load_more_acp_sessions(&mut self) {
+        let Some(cursor) = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| rt.sessions_next.clone())
+        else {
+            return;
+        };
+        let cwd = self
+            .workspace_root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| ".".to_owned());
+        if self.acp_list_sessions(cwd, Some(cursor)) {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Loading more ACP sessions…".to_owned(),
+                UiLocale::Zh => "正在加载更多 ACP 会话…".to_owned(),
+            });
+        }
+        self.render_chat_full();
     }
 
     fn refresh_acp_sessions(&mut self) {
@@ -2654,6 +2684,7 @@ impl Engine {
             option,
             query: String::new(),
         });
+        self.chat.acp_session_picker = None;
         self.chat.session.show_help = false;
         self.render_chat_full();
     }
@@ -2677,6 +2708,68 @@ impl Engine {
         self.chat.acp_option_picker = None;
         self.acp_set_config_option(config_id, Value::String(value));
         self.render_chat_full();
+    }
+
+    fn refresh_acp_session_list(&mut self) {
+        if !self.chat.open {
+            return;
+        }
+        let Some(picker) = self.chat.acp_session_picker.as_ref() else {
+            return;
+        };
+        let menu = self.acp_menu_view();
+        let list = page::acp_session_list_node(&menu, picker, self.locale);
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": page::ACP_SESSION_LIST_ID,
+                "node": list
+            }),
+        );
+    }
+
+    /// Opens the searchable picker over stored ACP sessions.
+    fn open_acp_session_picker(&mut self) {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
+            return;
+        }
+        let view = self.acp_menu_view();
+        if !view.enabled || (!view.can_load && !view.can_resume) {
+            return;
+        }
+        self.chat.acp_option_picker = None;
+        self.chat.acp_session_picker = Some(crate::chat::AcpSessionPickerState::default());
+        self.chat.session.show_help = false;
+        self.render_chat_full();
+    }
+
+    /// Loads/resumes the session selected from the searchable ACP session picker.
+    fn pick_acp_session(&mut self, index: &str) {
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
+            return;
+        }
+        let Ok(index) = index.parse::<usize>() else {
+            return;
+        };
+        let Some((id, cwd, load)) = self.chat.acp.as_ref().and_then(|rt| {
+            rt.sessions.get(index).map(|session| {
+                (
+                    session.id.clone(),
+                    session.cwd.clone(),
+                    rt.capabilities.load,
+                )
+            })
+        }) else {
+            return;
+        };
+        self.apply_acp_session_load(id, cwd, load);
     }
 
     fn refresh_model_picker_list(&mut self) {
@@ -3928,6 +4021,7 @@ impl Engine {
             log_text,
             model_picker: self.chat.model_picker.as_ref(),
             acp_option_picker: self.chat.acp_option_picker.as_ref(),
+            acp_session_picker: self.chat.acp_session_picker.as_ref(),
             has_overrides: self
                 .panel_settings
                 .as_ref()
@@ -4157,6 +4251,7 @@ impl Engine {
             return;
         }
         self.chat.acp_option_picker = None;
+        self.chat.acp_session_picker = None;
         let input = self.chat.session.draft.trim().to_owned();
         if input.is_empty() {
             return;
