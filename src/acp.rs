@@ -910,6 +910,23 @@ pub enum Update {
     },
     /// `plan_removed` (experimental): remove all entries of one plan id.
     PlanRemoved(String),
+    /// Experimental `compaction_update` (one entry per compaction id).
+    Compaction {
+        id: String,
+        status: String,
+        summary: Option<Option<String>>,
+        error: Option<Option<String>>,
+    },
+    /// Experimental `compaction_summary_chunk` appended to an in-progress compaction summary.
+    CompactionSummary {
+        id: String,
+        text: String,
+    },
+    /// ACP `notice` update (newer protocol): user-visible warning/info during a session.
+    Notice {
+        severity: String,
+        title: String,
+    },
     Commands(Vec<AcpCommand>),
     ConfigOptions(Vec<ConfigOption>),
     Mode(String),
@@ -1162,6 +1179,63 @@ pub fn update(update: &Value) -> Update {
         Some("usage_update") => Update::Usage(usage_report(update)),
         Some("available_commands_update") => {
             Update::Commands(available_commands(&update["availableCommands"]))
+        }
+        Some("compaction_update") => Update::Compaction {
+            id: update
+                .get("compactionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            status: update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("in_progress")
+                .to_owned(),
+            summary: update.as_object().and_then(|fields| {
+                fields
+                    .get("summary")
+                    .map(|value| content_value_text(value).filter(|text| !text.trim().is_empty()))
+            }),
+            error: update.as_object().and_then(|fields| {
+                fields.get("error").map(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|error| !error.is_empty())
+                        .map(str::to_owned)
+                })
+            }),
+        },
+        Some("compaction_summary_chunk") => {
+            let id = update
+                .get("compactionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            match update.get("content").and_then(content_value_text) {
+                Some(text) if !text.is_empty() => Update::CompactionSummary { id, text },
+                _ => Update::Ignored,
+            }
+        }
+        Some("notice") => {
+            let title = ["title", "message", "text"]
+                .iter()
+                .find_map(|key| update.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|title| !title.is_empty());
+            match title {
+                Some(title) => Update::Notice {
+                    severity: update
+                        .get("severity")
+                        .and_then(Value::as_str)
+                        .unwrap_or("info")
+                        .to_owned(),
+                    title: title.to_owned(),
+                },
+                None => Update::Ignored,
+            }
         }
         Some("session_info_update") => Update::SessionInfo {
             title: update
@@ -2196,6 +2270,47 @@ pub fn run_mock_agent() {
                         }),
                     );
                 }
+                if prompt.contains("ACP_NOTICE") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "notice",
+                            "severity": "warning",
+                            "title": "Notice from mock"
+                        }),
+                    );
+                }
+                if prompt.contains("ACP_COMPACT") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "mock-compact",
+                            "status": "in_progress"
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "compaction_summary_chunk",
+                            "compactionId": "mock-compact",
+                            "content": { "type": "text", "text": "Draft summary" }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "compaction_update",
+                            "compactionId": "mock-compact",
+                            "status": "completed",
+                            "summary": [{ "type": "text", "text": "Final summary" }]
+                        }),
+                    );
+                }
                 if prompt.contains("ACP_SESSION_TITLE") {
                     update(
                         &mut out,
@@ -2572,6 +2687,106 @@ mod tests {
             assert_eq!(npx.program, "cmd");
             assert_eq!(npx.args[0], "/C");
         }
+    }
+
+    #[test]
+    fn parses_notice_and_compaction_updates() {
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "Workspace warning"
+            })),
+            Update::Notice {
+                severity: "warning".into(),
+                title: "Workspace warning".into(),
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "notice",
+                "message": "Fallback message"
+            })),
+            Update::Notice {
+                severity: "info".into(),
+                title: "Fallback message".into(),
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-1",
+                "status": "in_progress"
+            })),
+            Update::Compaction {
+                id: "compaction-1".into(),
+                status: "in_progress".into(),
+                summary: None,
+                error: None,
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-1",
+                "status": "completed",
+                "summary": [{ "type": "text", "text": "Summary line" }]
+            })),
+            Update::Compaction {
+                id: "compaction-1".into(),
+                status: "completed".into(),
+                summary: Some(Some("Summary line".into())),
+                error: None,
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-1",
+                "status": "completed",
+                "summary": null,
+                "error": null
+            })),
+            Update::Compaction {
+                id: "compaction-1".into(),
+                status: "completed".into(),
+                summary: Some(None),
+                error: Some(None),
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-1",
+                "status": "failed",
+                "error": "budget exceeded"
+            })),
+            Update::Compaction {
+                id: "compaction-1".into(),
+                status: "failed".into(),
+                summary: None,
+                error: Some(Some("budget exceeded".into())),
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "compaction-1",
+                "content": { "type": "text", "text": "more summary" }
+            })),
+            Update::CompactionSummary {
+                id: "compaction-1".into(),
+                text: "more summary".into(),
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "compaction-1",
+                "content": null
+            })),
+            Update::Ignored
+        );
     }
 
     #[test]

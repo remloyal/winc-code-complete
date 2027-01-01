@@ -648,6 +648,7 @@ impl Engine {
         self.chat.acp_permission = None;
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
@@ -1396,7 +1397,11 @@ impl Engine {
                             "terminal": true,
                             "auth": { "terminal": true },
                             "plan": {},
-                            "session": { "configOptions": { "boolean": {} } }
+                            "session": {
+                                "notices": {},
+                                "compaction": {},
+                                "configOptions": { "boolean": {} }
+                            }
                         },
                         "clientInfo": {
                             "name": "winc-complete",
@@ -2067,6 +2072,7 @@ impl Engine {
         }
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
         self.chat.acp_resume_candidate = None;
         self.acp_clear_turn_state();
     }
@@ -2311,6 +2317,81 @@ impl Engine {
                     .retain(|(existing_id, _)| existing_id != plan_id);
                 self.rebuild_acp_plan_todos();
                 self.render_chat_full();
+            }
+            Update::Notice { severity, title } => {
+                log_debug!("acp notice ({}): {}", severity, title);
+                self.chat.session.notice = Some(title);
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::Compaction {
+                id,
+                status,
+                summary,
+                error,
+            } => {
+                let existing = self.chat.acp_compaction.take();
+                let mut state = existing
+                    .filter(|state| {
+                        id.is_empty()
+                            || state.compaction_id == id
+                            || state.compaction_id.is_empty()
+                    })
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    state.compaction_id = id;
+                }
+                state.status = status.clone();
+                if let Some(summary) = summary {
+                    state.summary = summary.unwrap_or_default();
+                }
+                if let Some(error) = error {
+                    state.error = error.unwrap_or_default();
+                }
+                let message = match status.to_ascii_lowercase().as_str() {
+                    "in_progress" => self.acp_text("Compacting context…", "正在压缩上下文…"),
+                    "completed" => self.acp_text("Context compacted.", "上下文已压缩。"),
+                    "failed" => {
+                        let detail = state.error.trim();
+                        if detail.is_empty() {
+                            self.acp_text("Context compaction failed.", "上下文压缩失败。")
+                        } else {
+                            match self.locale {
+                                UiLocale::En => format!("Context compaction failed: {detail}"),
+                                UiLocale::Zh => format!("上下文压缩失败：{detail}"),
+                            }
+                        }
+                    }
+                    "cancelled" => self.acp_text("Context compaction cancelled.", "上下文压缩已取消。"),
+                    other => format!("ACP compaction: {other}"),
+                };
+                self.chat.acp_compaction = Some(state);
+                self.chat.session.notice = Some(message);
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            Update::CompactionSummary { id, text } => {
+                let existing = self.chat.acp_compaction.take();
+                let mut state = existing
+                    .filter(|state| {
+                        id.is_empty()
+                            || state.compaction_id == id
+                            || state.compaction_id.is_empty()
+                    })
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    state.compaction_id = id;
+                }
+                if state.status.is_empty() {
+                    state.status = "in_progress".to_owned();
+                }
+                state.summary.push_str(&text);
+                self.chat.acp_compaction = Some(state);
+                if self.chat.open {
+                    self.render_chat_full();
+                }
             }
             Update::Thought(text) => {
                 if text.is_empty() {

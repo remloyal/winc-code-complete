@@ -206,6 +206,7 @@ pub fn normalize_acp_agent_preset(value: &str) -> String {
         "auggie" | "augment" => "auggie",
         "kilo" | "kilocode" => "kilo",
         "antigravity" | "antigravity-acp" | "agy" | "google-antigravity" => "antigravity",
+        "mi" | "mi-agent" | "mi-acp" | "miyu" | "miyu-agent" => "mi",
         "custom" => "custom",
         _ => return normalized,
     }
@@ -359,6 +360,7 @@ fn acp_preset_command_with(
         "auggie" => choose("auggie", "auggie --acp", "@augmentcode/auggie --acp"),
         "kilo" => choose("kilo", "kilo acp", "@kilocode/cli acp"),
         "antigravity" => "agy acp --process-per-session".to_owned(),
+        "mi" => "mi acp".to_owned(),
         _ => return None,
     };
     Some(command)
@@ -1295,9 +1297,15 @@ mod tests {
             acp_preset_command_for("antigravity", &none).as_deref(),
             Some("agy acp --process-per-session")
         );
+        assert_eq!(
+            acp_preset_command_for("mi", &none).as_deref(),
+            Some("mi acp")
+        );
         assert!(acp_preset_command_for("missing", &none).is_none());
 
         assert_eq!(normalize_acp_agent_preset("pi-acp"), "pi");
+        assert_eq!(normalize_acp_agent_preset("mi-agent"), "mi");
+        assert_eq!(normalize_acp_agent_preset("miyu-agent"), "mi");
         assert_eq!(normalize_acp_agent_preset("opencode-v2"), "opencode");
         assert_eq!(normalize_acp_agent_preset("kimi-code"), "kimi");
         assert_eq!(normalize_acp_agent_preset("antigravity-acp"), "antigravity");

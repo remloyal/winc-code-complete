@@ -232,6 +232,15 @@ pub enum ChatEditorPurpose {
     },
 }
 
+/// Experimental ACP compaction status/summary shown as a small session card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpCompactionState {
+    pub compaction_id: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
+}
+
 /// Search state for the in-page picker over ACP `session/list` results.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpSessionPickerState {
@@ -356,6 +365,8 @@ pub struct TabState {
     pub todo_items: Vec<TodoItem>,
     /// ACP `plan_update` entries by plan id, flattened into `todo_items`.
     pub acp_plans: Vec<(String, Vec<(String, String)>)>,
+    /// Latest experimental ACP context compaction state.
+    pub acp_compaction: Option<AcpCompactionState>,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -408,6 +419,7 @@ impl Default for TabState {
             turn_expanded: String::new(),
             todo_items: Vec::new(),
             acp_plans: Vec::new(),
+            acp_compaction: None,
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,

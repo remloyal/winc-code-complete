@@ -1094,6 +1094,7 @@ impl Engine {
         tab.tab.acp_pending_prompt = None;
         tab.tab.todo_items.clear();
         tab.tab.acp_plans.clear();
+        tab.tab.acp_compaction = None;
         tab.ui.streaming = false;
         tab.ui.stream_buf.clear();
         let mut ids: Vec<u64> = tab
@@ -1137,6 +1138,7 @@ impl Engine {
         self.chat.acp_pending_prompt = None;
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
         self.chat.agent_turn_active = false;
         self.chat.pending_approval = None;
         self.chat.agent_in_flight.clear();
@@ -1252,6 +1254,7 @@ impl Engine {
             }
             tab.tab.todo_items.clear();
             tab.tab.acp_plans.clear();
+            tab.tab.acp_compaction = None;
             tab.tab.stream_seq = tab.tab.stream_seq.wrapping_add(1);
             tab.tab.agent_turn_active = false;
             tab.tab.pending_approval = None;

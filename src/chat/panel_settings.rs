@@ -33,6 +33,7 @@ pub const ACP_AGENT_VALUES: &[&str] = &[
     "auggie",
     "kilo",
     "antigravity",
+    "mi",
     "custom",
 ];
 

@@ -17,8 +17,8 @@ use crate::chat::panel_settings::{
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
 use crate::chat::{
-    AcpOptionPickerState, AcpSessionPickerState, ConnectionTest, EditedFile, ModelPickerState,
-    TodoItem, TodoStatus,
+    AcpCompactionState, AcpOptionPickerState, AcpSessionPickerState, ConnectionTest, EditedFile,
+    ModelPickerState, TodoItem, TodoStatus,
 };
 use crate::i18n::UiLocale;
 
@@ -432,6 +432,8 @@ pub struct ChatViewOptions<'a> {
     pub connection_test: Option<&'a ConnectionTest>,
     /// Task list shown at the top of the chat view.
     pub todo_items: &'a [TodoItem],
+    /// Latest experimental ACP compaction state/summary card.
+    pub acp_compaction: Option<&'a AcpCompactionState>,
     /// Background terminals started by `run_background_command` (`id`, command).
     pub background_terminals: &'a [(u64, String)],
     /// Exit labels reported for background terminals (`id` -> `exit 0` / `signal 9`).
@@ -653,6 +655,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.pending_approval,
             opts.edited_paths,
             opts.todo_items,
+            opts.acp_compaction,
             opts.background_terminals,
             opts.background_terminal_exits,
             opts.model_label,
@@ -1171,6 +1174,7 @@ pub fn acp_agent_label(preset: &str, locale: UiLocale) -> String {
         "auggie" => "Auggie CLI",
         "kilo" => "Kilo",
         "antigravity" => "Google Antigravity",
+        "mi" => "mi",
         "custom" => match locale {
             UiLocale::En => "Custom ACP",
             UiLocale::Zh => "自定义 ACP",
@@ -2624,6 +2628,54 @@ fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
     }))
 }
 
+fn acp_compaction_card(
+    state: Option<&AcpCompactionState>,
+    locale: UiLocale,
+) -> Option<Value> {
+    let state = state?;
+    let status = state.status.trim().to_ascii_lowercase();
+    if state.compaction_id.is_empty() && status.is_empty() {
+        return None;
+    }
+    if status == "completed"
+        && state.summary.trim().is_empty()
+        && state.error.trim().is_empty()
+    {
+        return None;
+    }
+    let label = match (status.as_str(), locale) {
+        ("in_progress", UiLocale::En) => "compacting",
+        ("in_progress", UiLocale::Zh) => "压缩中",
+        ("completed", UiLocale::En) => "compacted",
+        ("completed", UiLocale::Zh) => "已压缩",
+        ("failed", UiLocale::En) => "compaction failed",
+        ("failed", UiLocale::Zh) => "压缩失败",
+        ("cancelled", UiLocale::En) => "compaction cancelled",
+        ("cancelled", UiLocale::Zh) => "压缩已取消",
+        ("", UiLocale::En) => "compaction",
+        ("", UiLocale::Zh) => "压缩",
+        (other, _) => other,
+    };
+    let title = match locale {
+        UiLocale::En => format!("Context: {label}"),
+        UiLocale::Zh => format!("上下文：{label}"),
+    };
+    let mut children = vec![bold_text(&title)];
+    if !state.summary.trim().is_empty() {
+        children.push(muted_text(&clip_chars(state.summary.trim(), 600)));
+    }
+    if !state.error.trim().is_empty() {
+        children.push(error_text(state.error.trim()));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "acp_compaction_card",
+        "style": "surface",
+        "gap": 2,
+        "children": children
+    }))
+}
+
 fn background_terminals_card(
     terminals: &[(u64, String)],
     exits: &HashMap<u64, String>,
@@ -2738,6 +2790,7 @@ fn build_chat(
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
+    acp_compaction: Option<&AcpCompactionState>,
     background_terminals: &[(u64, String)],
     background_terminal_exits: &HashMap<u64, String>,
     model_label: &str,
@@ -2749,6 +2802,9 @@ fn build_chat(
         .unwrap_or(model_label);
     let mut children = Vec::new();
     if let Some(card) = todo_card(todo_items, locale) {
+        children.push(card);
+    }
+    if let Some(card) = acp_compaction_card(acp_compaction, locale) {
         children.push(card);
     }
     if let Some(card) =
@@ -3268,6 +3324,7 @@ pub fn chat_root_node(
     pending_approval: Option<(&str, &str)>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
+    acp_compaction: Option<&AcpCompactionState>,
     background_terminals: &[(u64, String)],
     background_terminal_exits: &HashMap<u64, String>,
     model_label: &str,
@@ -3280,6 +3337,7 @@ pub fn chat_root_node(
         pending_approval,
         edited_paths,
         todo_items,
+        acp_compaction,
         background_terminals,
         background_terminal_exits,
         model_label,
@@ -4791,6 +4849,7 @@ mod tests {
             reasoning_effort: None,
             connection_test: None,
             todo_items: &[],
+            acp_compaction: None,
             background_terminals: &[],
             background_terminal_exits: &EMPTY_TERMINAL_EXITS,
             mcp_servers: &[],
@@ -5112,6 +5171,48 @@ mod tests {
         assert!(text.contains("term_close:12"), "{text}");
         let empty = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::Zh))).unwrap();
         assert!(!empty.contains("background_terminals_card"), "{empty}");
+
+        let compaction = AcpCompactionState {
+            compaction_id: "compact-1".into(),
+            status: "in_progress".into(),
+            summary: "Draft summary".into(),
+            error: String::new(),
+        };
+        let text = {
+            let mut opts = base_opts("m", UiLocale::En);
+            opts.acp_compaction = Some(&compaction);
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("\"id\":\"acp_compaction_card\""), "{text}");
+        assert!(text.contains("Context: compacting"), "{text}");
+        assert!(text.contains("Draft summary"), "{text}");
+
+        let failed = AcpCompactionState {
+            compaction_id: "compact-1".into(),
+            status: "failed".into(),
+            summary: String::new(),
+            error: "budget exceeded".into(),
+        };
+        let text = {
+            let mut opts = base_opts("m", UiLocale::En);
+            opts.acp_compaction = Some(&failed);
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(text.contains("Context: compaction failed"), "{text}");
+        assert!(text.contains("budget exceeded"), "{text}");
+
+        let completed_empty = AcpCompactionState {
+            compaction_id: "compact-1".into(),
+            status: "completed".into(),
+            summary: String::new(),
+            error: String::new(),
+        };
+        let text = {
+            let mut opts = base_opts("m", UiLocale::En);
+            opts.acp_compaction = Some(&completed_empty);
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(!text.contains("acp_compaction_card"), "{text}");
 
         let now = 1_000_000_000_000u64;
         assert_eq!(
@@ -5675,6 +5776,7 @@ mod tests {
         assert!(labels.contains(&"Auggie CLI"));
         assert!(labels.contains(&"Kilo"));
         assert!(labels.contains(&"Google Antigravity"));
+        assert!(labels.contains(&"mi"));
         assert!(labels.contains(&"Custom ACP"));
         assert!(labels.contains(&"New ACP conversation"));
         assert!(labels.contains(&"Refresh ACP sessions"));
@@ -5731,13 +5833,14 @@ mod tests {
 
         // Agent choices are available even when the backend view is absent.
         let plain = new_menu_items(None, UiLocale::Zh);
-        assert_eq!(plain.len(), 18);
+        assert_eq!(plain.len(), 19);
         assert_eq!(plain[0].label, "新建聊天");
         assert!(plain.iter().any(|item| item.label == "内置 Agent"));
         assert!(plain.iter().any(|item| item.label == "Claude Code"));
         assert!(plain.iter().any(|item| item.label == "OpenCode"));
         assert!(plain.iter().any(|item| item.label == "pi"));
         assert!(plain.iter().any(|item| item.label == "Kimi Code"));
+        assert!(plain.iter().any(|item| item.label == "mi"));
         assert!(plain.iter().any(|item| item.label == "自定义 ACP"));
     }
 

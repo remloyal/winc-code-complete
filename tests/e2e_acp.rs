@@ -658,6 +658,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         menu_index(&first, "Google Antigravity").is_some(),
         "{first}"
     );
+    assert!(menu_index(&first, "mi").is_some(), "{first}");
     assert!(menu_index(&first, "Custom ACP").is_some(), "{first}");
     let options = find_node(&first["params"]["nodes"], "new_menu").unwrap()["options"]
         .as_array()
@@ -1326,6 +1327,10 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         capability_log.contains("\"plan\":{}"),
         "initialize should advertise plan_update support: {capability_log}"
     );
+    assert!(
+        capability_log.contains("\"notices\":{}") && capability_log.contains("\"compaction\":{}"),
+        "initialize should advertise notices and compaction support: {capability_log}"
+    );
 
     // Commands advertised by the ACP agent take precedence over colliding local built-ins and
     // are sent raw, without plugin slash expansion or auto-attached context blocks.
@@ -1431,6 +1436,46 @@ async fn e2e_acp_modes_config_commands_and_thought() {
             .count()
             == 1,
         "expected one session/fork request: {log}"
+    );
+
+    // Standard/newer notice update is shown as the composer notice.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_NOTICE" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "send").is_some()
+            && find_node(nodes, "stop").is_none()
+            && msg.to_string().contains("Notice from mock")
+    })
+    .await;
+
+    // Compaction status/summary updates render the compaction card and replace chunk text.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_COMPACT" }
+    }))
+    .await;
+    let compacted = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "acp_compaction_card").is_some()
+                && find_node(nodes, "send").is_some()
+                && find_node(nodes, "stop").is_none()
+                && text.contains("Context: compacted")
+                && text.contains("Final summary")
+        })
+        .await;
+    assert!(
+        !compacted.to_string().contains("Draft summary"),
+        "completed summary should replace chunk text: {compacted}"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
