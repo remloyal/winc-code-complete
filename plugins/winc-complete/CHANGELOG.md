@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### User-level MCP config and reference expansion
+- **User and workspace MCP config merge**: MCP loading now merges the user config (`%APPDATA%/winc-complete/mcp.json` or `$XDG_CONFIG_HOME|~/.config/winc-complete/mcp.json`, override `WINC_COMPLETE_MCP_USER_CONFIG`) with the workspace `.winc-complete/mcp.json` / `.mcp.json`; workspace entries override same-named user entries. Entries with `"disabled": true` are skipped.
+- **MCP reference expansion**: `${NAME}`, `${NAME:-fallback}` and `${file:path}` (with `~/` support) are expanded in `command`, `args`, `env`, `url` and `headers` before connecting or forwarding to ACP. A server with an unresolved reference is skipped with a warning instead of passing a literal placeholder.
+- Tests: 260 unit + 75 e2e = 335 passing.
+- No version number change (version stays 0.0.20).
+
 ### ACP P0 hardening and agent registry foundation
 - **MCP wire format and fallback**: ACP `mcpServers` entries now serialize `env`/`headers` as sorted `[{name,value}]` arrays. `session/new` and `session/resume` retry once with `mcpServers: []` after a clear agent error (excluding auth/closed/timeout), logging the first error. `initialize` advertises `clientCapabilities.subagents: {}` and rejects unsupported `protocolVersion` values; auth-method `env` accepts both object and `[{name,value}]` forms.
 - **Session isolation and subagent metadata**: `fs/read_text_file`, `fs/write_text_file` and `terminal/*` requests now reject unknown session ids (`Unknown session.`); writes require a string `content`, reads require a path. ACP terminals record their owning session, validate `sessionId` on lookup/release, and default to a subagent's reported `cwd`. `AcpSubagent` now tracks `parent_session`, `cwd` and `turn`, and active subagents count as busy for new turns.

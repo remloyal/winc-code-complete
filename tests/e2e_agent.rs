@@ -35,6 +35,14 @@ impl HostClient {
             .env("WINC_COMPLETE_CHAT_HISTORY", history_path)
             .env("WINC_COMPLETE_PANEL_SETTINGS", &settings_path)
             .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings_path)
+            .env(
+                "WINC_COMPLETE_MCP_USER_CONFIG",
+                history_path.with_extension("user-mcp.json"),
+            )
+            .env(
+                "WINC_COMPLETE_AGENT_DATA",
+                history_path.with_extension("agent-data"),
+            )
             .spawn()
             .expect("spawn plugin");
         let stdin = child.stdin.take().unwrap();

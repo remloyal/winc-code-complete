@@ -45,7 +45,9 @@ async fn spawn_plugin_with_clipboard(clipboard: Option<&str>) -> Plugin {
         .stderr(Stdio::null())
         .env("WINC_COMPLETE_PANEL_SETTINGS", &panel)
         .env("WINC_COMPLETE_CHAT_HISTORY", &history)
-        .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings);
+        .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings)
+        .env("WINC_COMPLETE_MCP_USER_CONFIG", history.with_extension("user-mcp.json"))
+        .env("WINC_COMPLETE_AGENT_DATA", history.with_extension("agent-data"));
     if let Some(text) = clipboard {
         command.env("WINC_COMPLETE_CLIPBOARD_TEXT", text);
     }

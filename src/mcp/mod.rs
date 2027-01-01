@@ -39,9 +39,9 @@ pub use client::connect_servers;
 pub use common::CALL_TIMEOUT;
 #[allow(unused_imports)]
 pub use config::{
-    builtin_winc_server_config, builtin_winc_server_entry, load_configs, parse_config_file,
-    workspace_mcp_servers, workspace_mcp_servers_for_capabilities, McpServerConfig,
-    McpTransport,
+    builtin_winc_server_config, builtin_winc_server_entry, load_configs, load_configs_from,
+    parse_config_file, user_config_path, workspace_mcp_servers,
+    workspace_mcp_servers_for_capabilities, McpServerConfig, McpTransport,
 };
 #[allow(unused_imports)]
 pub use http::HttpConnection;

@@ -22,7 +22,7 @@ fn parses_workspace_mcp_config() {
         }"#,
     )
     .unwrap();
-    let configs = load_configs(&root).unwrap();
+    let configs = load_configs_from(&root, None).unwrap();
     assert_eq!(configs.len(), 3);
     let fs_server = configs
         .iter()
@@ -59,6 +59,75 @@ fn parses_workspace_mcp_config() {
     let _ = fs::remove_dir_all(&root);
 }
 
+
+#[test]
+fn merges_user_config_resolves_references_and_skips_disabled() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_mcp_user_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    let secret_file = root.join("token.txt");
+    fs::write(&secret_file, "file-secret\n").unwrap();
+    let user = root.join("user-mcp.json");
+    fs::write(
+        &user,
+        format!(
+            r#"{{
+              "mcpServers": {{
+                "shared": {{ "command": "user-cmd", "args": ["${{file:{}}}"] }},
+                "user-only": {{ "command": "node", "env": {{ "A": "${{WINC_COMPLETE_UNSET_XYZ:-fallback}}" }} }},
+                "disabled": {{ "command": "x", "disabled": true }},
+                "missing-ref": {{ "command": "echo", "args": ["${{WINC_COMPLETE_UNSET_MISSING}}"] }}
+              }}
+            }}"#,
+            secret_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".winc-complete/mcp.json"),
+        r#"{
+          "mcpServers": {
+            "shared": { "command": "workspace-cmd" },
+            "local": { "command": "node", "env": { "K": "ws" } }
+          }
+        }"#,
+    )
+    .unwrap();
+    let configs = load_configs_from(&root, Some(&user)).unwrap();
+    let names: Vec<&str> = configs.iter().map(|config| config.name.as_str()).collect();
+    assert!(names.contains(&"user-only"), "{names:?}");
+    assert!(names.contains(&"local"), "{names:?}");
+    assert!(names.contains(&"shared"), "{names:?}");
+    assert!(!names.contains(&"disabled"), "{names:?}");
+    assert!(!names.contains(&"missing-ref"), "{names:?}");
+    let shared = configs.iter().find(|config| config.name == "shared").unwrap();
+    assert_eq!(shared.command, "workspace-cmd");
+    assert_eq!(shared.args, Vec::<String>::new());
+    let user_only = configs.iter().find(|config| config.name == "user-only").unwrap();
+    assert_eq!(
+        user_only.env,
+        vec![("A".to_owned(), "fallback".to_owned())]
+    );
+    let local = configs.iter().find(|config| config.name == "local").unwrap();
+    assert_eq!(local.env, vec![("K".to_owned(), "ws".to_owned())]);
+    // User-only command kept when workspace does not override it.
+    fs::write(
+        &user,
+        format!(
+            r#"{{ "mcpServers": {{ "only": {{ "command": "node", "args": ["${{file:{}}}"] }} }} }}"#,
+            secret_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::remove_dir_all(root.join(".winc-complete")).unwrap();
+    let configs = load_configs_from(&root, Some(&user)).unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].args, vec!["file-secret".to_owned()]);
+    let _ = fs::remove_dir_all(&root);
+}
 
 #[test]
 fn builds_acp_mcp_servers_from_workspace_config() {
