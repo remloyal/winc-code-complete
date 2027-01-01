@@ -150,6 +150,13 @@ pub fn build_messages_body(
                 } else {
                     let mut blocks = Vec::new();
                     for image in &message.images {
+                        if image.is_svg() {
+                            blocks.push(json!({
+                                "type": "text",
+                                "text": format!("[SVG image: {}]", image.name)
+                            }));
+                            continue;
+                        }
                         match image.anthropic_block() {
                             Ok(block) => blocks.push(block),
                             Err(err) => blocks.push(json!({

@@ -2549,6 +2549,12 @@ impl Engine {
                     }
                 }
             }
+            Update::Image(image) => {
+                self.acp_record_message_image(image, false);
+            }
+            Update::UserImage(image) => {
+                self.acp_record_message_image(image, true);
+            }
             Update::UserMessage(text) => {
                 if text.is_empty() {
                     return;
@@ -3105,21 +3111,104 @@ impl Engine {
             parts.extend(format_tool_content(items));
         }
         let text = parts.join("\n");
-        if !text.trim().is_empty() {
+        let tool_images: Vec<crate::chat::image::ImageAttachment> = report
+            .images
+            .iter()
+            .filter_map(|image| {
+                crate::chat::image::ImageAttachment::from_base64(
+                    &image.mime,
+                    &image.data,
+                    Some("tool image"),
+                )
+                .map_err(|err| log_warn!("acp tool image skipped: {}", err))
+                .ok()
+            })
+            .collect();
+        if !text.trim().is_empty() || !tool_images.is_empty() {
             let clipped = tools::truncate_output(&text, tools::MAX_TOOL_RESULT_CHARS);
+            let has_tool_message = {
+                let messages = &self.chat.session.current().messages;
+                messages.iter().any(|message| {
+                    message.role == "tool"
+                        && message.tool_call_id.as_deref() == Some(id.as_str())
+                })
+            };
+            if !has_tool_message {
+                self.chat.session.push_tool_result(&id, &clipped);
+            }
             let messages = &mut self.chat.session.current_mut().messages;
             if let Some(existing) = messages.iter_mut().rev().find(|message| {
                 message.role == "tool" && message.tool_call_id.as_deref() == Some(id.as_str())
             }) {
-                if existing.content != clipped {
+                let mut changed = false;
+                if !text.trim().is_empty() && existing.content != clipped {
                     existing.content = clipped;
+                    changed = true;
+                }
+                for image in tool_images {
+                    if !existing
+                        .images
+                        .iter()
+                        .any(|known| known.path == image.path)
+                    {
+                        existing.images.push(image);
+                        changed = true;
+                    }
+                }
+                if changed {
                     self.chat.session.save();
                 }
-            } else {
-                self.chat.session.push_tool_result(&id, &clipped);
             }
         }
         self.render_chat_full();
+    }
+
+    fn acp_record_message_image(&mut self, image: crate::acp::ImageData, user: bool) {
+        let replaying = self
+            .chat
+            .acp
+            .as_ref()
+            .is_some_and(|rt| rt.reopen_backup.is_some());
+        if user && !replaying {
+            return;
+        }
+        let role = if user { "user" } else { "assistant" };
+        let attachment = match crate::chat::image::ImageAttachment::from_base64(
+            &image.mime,
+            &image.data,
+            Some(if user { "user image" } else { "agent image" }),
+        ) {
+            Ok(attachment) => attachment,
+            Err(err) => {
+                log_warn!("acp message image skipped: {}", err);
+                return;
+            }
+        };
+        let mut appended = false;
+        if user {
+            if let Some(last) = self
+                .chat
+                .session
+                .current_mut()
+                .messages
+                .last_mut()
+                .filter(|message| message.role == role)
+            {
+                if !last.images.iter().any(|known| known.path == attachment.path) {
+                    last.images.push(attachment.clone());
+                }
+                appended = true;
+            }
+        }
+        if !appended {
+            let mut message = ChatMessage::new(role, "");
+            message.images.push(attachment);
+            self.chat.session.current_mut().messages.push(message);
+        }
+        self.chat.session.save();
+        if self.chat.open {
+            self.render_chat_full();
+        }
     }
 
     fn acp_request(&mut self, id: Value, method: &str, params: &Value) {

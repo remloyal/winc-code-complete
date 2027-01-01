@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::autocomplete::generate::TokenUsage;
 use crate::chat::cost::{self, ModelPrice};
 use crate::chat::hunks::hunk_label;
+use crate::chat::image::ImageAttachment;
 use crate::chat::panel_settings::{
     value_index, QuickModelChoice, ReasoningLevel, SettingsDraft, ACP_AGENT_VALUES,
     APPROVAL_VALUES, BACKEND_VALUES, PROVIDER_VALUES,
@@ -342,6 +343,61 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
 
 thread_local! {
     static ACP_VIEW: RefCell<Option<AcpView>> = const { RefCell::new(None) };
+    static IMAGE_PREVIEWS: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// Enables/disables Winc `image`/`svg` previews, paste and drop based on host revision.
+pub fn set_image_previews(enabled: bool) {
+    IMAGE_PREVIEWS.with(|slot| *slot.borrow_mut() = enabled);
+}
+
+fn image_previews() -> bool {
+    IMAGE_PREVIEWS.with(|slot| *slot.borrow())
+}
+
+fn image_preview_node(image: &ImageAttachment, height: Option<u32>, locale: UiLocale) -> Value {
+    if !image.can_preview() {
+        let note = match locale {
+            UiLocale::En => format!("[Image preview unavailable: {}]", image.name),
+            UiLocale::Zh => format!("[图片预览不可用：{}]", image.name),
+        };
+        return muted_text(&note);
+    }
+    match image.winc_key() {
+        Ok(key) => {
+            let mut node = json!({
+                "type": if image.is_svg() { "svg" } else { "image" },
+                "key": key,
+                "alt": clip_chars(&image.name, 120)
+            });
+            if let Some(height) = height {
+                node["height"] = json!(height);
+            }
+            node
+        }
+        Err(_) => {
+            let note = match locale {
+                UiLocale::En => format!("[Image unavailable: {}]", image.name),
+                UiLocale::Zh => format!("[图片不可用：{}]", image.name),
+            };
+            muted_text(&note)
+        }
+    }
+}
+
+fn message_images_node(
+    images: &[ImageAttachment],
+    height: Option<u32>,
+    locale: UiLocale,
+) -> Option<Value> {
+    if images.is_empty() || !image_previews() {
+        return None;
+    }
+    Some(json!({
+        "type": "box",
+        "gap": 4,
+        "children": images.iter().map(|image| image_preview_node(image, height, locale)).collect::<Vec<_>>()
+    }))
 }
 
 /// Updates the ACP snapshot rendered by the panel (called by the host).
@@ -3144,41 +3200,45 @@ fn build_chat(
         }
         match msg.role.as_str() {
             "user" => {
+                let mut user_inner = vec![json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        muted_text(match locale {
+                            UiLocale::En => "You",
+                            UiLocale::Zh => "你",
+                        }),
+                        button(&format!("edit:{idx}"), edit_label, false, true, true, edit_tip),
+                        button(
+                            &format!("pinmsg:{idx}"),
+                            if msg.pinned { unpin_msg_label } else { pin_msg_label },
+                            false,
+                            true,
+                            true,
+                            if msg.pinned { unpin_msg_label } else { pin_msg_label }
+                        ),
+                        button(
+                            &format!("branch:{idx}"),
+                            branch_label,
+                            false,
+                            true,
+                            true,
+                            branch_tip
+                        )
+                    ]
+                })];
+                if !msg.content.trim().is_empty() {
+                    user_inner.push(markdown(&format!("u{idx}"), &msg.content));
+                }
+                if let Some(images) = message_images_node(&msg.images, Some(96), locale) {
+                    user_inner.push(images);
+                }
                 children.push(json!({
                     "type": "box",
                     "style": "surface",
                     "gap": 4,
-                    "children": [
-                        {
-                            "type": "box",
-                            "direction": "row",
-                            "gap": 4,
-                            "children": [
-                                muted_text(match locale {
-                                    UiLocale::En => "You",
-                                    UiLocale::Zh => "你",
-                                }),
-                                button(&format!("edit:{idx}"), edit_label, false, true, true, edit_tip),
-                                button(
-                                    &format!("pinmsg:{idx}"),
-                                    if msg.pinned { unpin_msg_label } else { pin_msg_label },
-                                    false,
-                                    true,
-                                    true,
-                                    if msg.pinned { unpin_msg_label } else { pin_msg_label }
-                                ),
-                                button(
-                                    &format!("branch:{idx}"),
-                                    branch_label,
-                                    false,
-                                    true,
-                                    true,
-                                    branch_tip
-                                )
-                            ]
-                        },
-                        markdown(&format!("u{idx}"), &msg.content)
-                    ]
+                    "children": user_inner
                 }));
             }
             "tool" => {
@@ -3187,7 +3247,11 @@ fn build_chat(
                     .as_deref()
                     .map(|id| tool_name_for(&current.messages, id))
                     .unwrap_or_else(|| "tool".to_owned());
-                children.push(tool_result_card(&name, &msg.content));
+                let mut tool_nodes = vec![tool_result_card(&name, &msg.content)];
+                if let Some(images) = message_images_node(&msg.images, None, locale) {
+                    tool_nodes.push(images);
+                }
+                children.push(json!({ "type": "box", "gap": 4, "children": tool_nodes }));
             }
             _ => {
                 let mut header = vec![muted_text("Winc Complete")];
@@ -3233,6 +3297,9 @@ fn build_chat(
                 })];
                 if !msg.content.trim().is_empty() {
                     inner.push(markdown(&format!("msg_{idx}"), &msg.content));
+                }
+                if let Some(images) = message_images_node(&msg.images, None, locale) {
+                    inner.push(images);
                 }
                 if let Some(usage) = &msg.usage {
                     if has_usage(usage) {
@@ -3468,14 +3535,18 @@ fn build_chat(
         }));
     }
 
-    json!({
+    let mut root_node = json!({
         "type": "box",
         "id": CHAT_ROOT_ID,
         "grow": true,
         "anchor": "end",
         "gap": 10,
         "children": children
-    })
+    });
+    if image_previews() {
+        root_node["drop"] = json!(true);
+    }
+    root_node
 }
 
 fn message_matches_search(message: &ChatMessage, query_lower: &str) -> bool {
@@ -4895,7 +4966,11 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             } else {
                 image.name.as_str()
             };
-            chips.push(json!({
+            let mut chip_children = Vec::new();
+            if image_previews() {
+                chip_children.push(image_preview_node(image, Some(48), locale));
+            }
+            chip_children.push(json!({
                 "type": "box",
                 "direction": "row",
                 "gap": 4,
@@ -4906,6 +4981,11 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                         UiLocale::Zh => "移除图片",
                     })
                 ]
+            }));
+            chips.push(json!({
+                "type": "box",
+                "gap": 2,
+                "children": chip_children
             }));
         }
         children.push(json!({ "type": "box", "gap": 2, "children": chips }));
@@ -5140,7 +5220,7 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
             }
         }
     };
-    children.push(json!({
+    let mut input_node = json!({
         "type": "input",
         "id": INPUT_ID,
         "multiline": true,
@@ -5148,7 +5228,11 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "submit": "enter",
         "placeholder": placeholder,
         "value": session.draft
-    }));
+    });
+    if image_previews() {
+        input_node["images"] = json!(true);
+    }
+    children.push(input_node);
 
     let mut actions = vec![
         icon_button(
@@ -5465,7 +5549,11 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         )));
     }
 
-    json!({ "type": "box", "gap": 4, "children": children })
+    let mut bottom = json!({ "type": "box", "id": "composer_box", "gap": 4, "children": children });
+    if image_previews() {
+        bottom["drop"] = json!(true);
+    }
+    bottom
 }
 
 fn has_usage(usage: &TokenUsage) -> bool {
@@ -6899,5 +6987,82 @@ mod tests {
         assert!(text.contains("stopped by user"), "{text}");
         assert!(!text.contains("acp_subagent_stop:0"), "{text}");
         assert!(text.contains("View"), "{text}");
+    }
+
+    #[test]
+    fn renders_winc_image_previews_and_drop_targets() {
+        fn count_type(value: &Value, kind: &str) -> usize {
+            match value {
+                Value::Array(items) => items.iter().map(|item| count_type(item, kind)).sum(),
+                Value::Object(map) => {
+                    let own = usize::from(map.get("type").and_then(Value::as_str) == Some(kind));
+                    own + map
+                        .get("children")
+                        .map(|children| count_type(children, kind))
+                        .unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("winc_page_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let att = ImageAttachment::from_path(&path).unwrap();
+
+        let mut session = sample_session();
+        session.current_mut().messages[0].images.push(att.clone());
+        session.attached_images.push(att.clone());
+        set_image_previews(true);
+        let opts = base_opts("model", UiLocale::En);
+        let nodes = build_nodes(&session, &opts);
+        let root = &nodes[0];
+        let image_nodes: Vec<&Value> = {
+            fn collect<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+                match v {
+                    Value::Array(items) => items.iter().for_each(|i| collect(i, out)),
+                    Value::Object(map) => {
+                        if map.get("type").and_then(Value::as_str) == Some("image") {
+                            out.push(v);
+                        }
+                        if let Some(children) = map.get("children") {
+                            collect(children, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            collect(root, &mut out);
+            out
+        };
+        assert_eq!(image_nodes.len(), 2, "{root}");
+        assert_eq!(image_nodes[0]["key"], att.winc_key().unwrap());
+        assert_eq!(image_nodes[0]["height"], 96);
+        assert_eq!(count_type(root, "input"), 1);
+        assert!(find_by_id(root, "input").unwrap()["images"] == true);
+        assert_eq!(find_by_id(root, CHAT_ROOT_ID).unwrap()["drop"], true);
+        assert_eq!(find_by_id(root, "composer_box").unwrap()["drop"], true);
+
+        set_image_previews(false);
+        let disabled = build_nodes(&session, &opts);
+        assert_eq!(count_type(&disabled[0], "image"), 0);
+        assert!(find_by_id(&disabled[0], "input").unwrap().get("images").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        fn find_by_id<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
+            match v {
+                Value::Array(items) => items.iter().find_map(|item| find_by_id(item, id)),
+                Value::Object(map) => {
+                    if map.get("id").and_then(Value::as_str) == Some(id) {
+                        return Some(v);
+                    }
+                    map.get("children").and_then(|c| find_by_id(c, id))
+                }
+                _ => None,
+            }
+        }
     }
 }

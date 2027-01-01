@@ -79,5 +79,6 @@
   "button.chat.title": "Winc Complete Chat",
   "menu.addSelection.title": "Add Selection to Winc Complete Chat",
   "menu.explain.title": "Winc Complete: Explain Selection",
-  "menu.fix.title": "Winc Complete: Fix Selection"
+  "menu.fix.title": "Winc Complete: Fix Selection",
+  "menu.attachImage.title": "Attach Image to Winc Complete Chat"
 }

@@ -145,6 +145,24 @@
                                                         "selection"
                                                     ],
                                           "title":  "%menu.fix.title%"
+                                      },
+                                      {
+                                          "command":  "main:remloyal.winc-complete.attach-image",
+                                          "where":  [
+                                                        "file",
+                                                        "tab"
+                                                    ],
+                                          "title":  "%menu.attachImage.title%",
+                                          "when":  {
+                                                      "extensions":  [
+                                                                         "png",
+                                                                         "jpg",
+                                                                         "jpeg",
+                                                                         "gif",
+                                                                         "webp",
+                                                                         "svg"
+                                                                     ]
+                                                  }
                                       }
                                   ]
                     }

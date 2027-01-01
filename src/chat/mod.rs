@@ -13,6 +13,7 @@ pub mod llm;
 pub mod mentions;
 pub mod page;
 pub mod panel_settings;
+pub mod pictures;
 pub mod rules;
 pub mod session;
 pub mod title;
@@ -818,5 +819,27 @@ mod tests {
                 text: "part two".into()
             })
         );
+    }
+
+    #[test]
+    fn image_only_user_turn_builds_multimodal_message() {
+        let dir = std::env::temp_dir().join(format!("winc_img_only_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("only.png");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let mut session = session::ChatSession::load(dir.join("history.json"));
+        session.current_mut().messages.clear();
+        session
+            .attach_image(crate::chat::image::ImageAttachment::from_path(&png).unwrap())
+            .unwrap();
+        let turn = session.prepare_user_turn_raw("").expect("image-only turn allowed");
+        assert_eq!(turn.0, "");
+        assert!(session.attached_images.is_empty());
+        let wire = session.current().messages.last().unwrap().to_wire();
+        let parts = wire["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 1, "{wire}");
+        assert_eq!(parts[0]["type"], "image_url");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -431,6 +431,60 @@ impl Engine {
                 // Do not re-render input on each keystroke (would fight IME/caret).
                 true
             }
+            "winc/paste" => {
+                if params.get("page").and_then(Value::as_str) != Some(page::PAGE_ID)
+                    || params.get("id").and_then(Value::as_str) != Some(page::INPUT_ID)
+                {
+                    return false;
+                }
+                let data = params.get("data").and_then(Value::as_str).unwrap_or("");
+                let mime = params
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                match crate::chat::image::ImageAttachment::from_base64(mime, data, None) {
+                    Ok(image) => {
+                        let name = image.name.clone();
+                        if let Err(err) = self.chat.session.attach_image(image) {
+                            self.chat.session.notice = Some(err);
+                        } else {
+                            self.chat.session.notice = Some(match self.locale {
+                                UiLocale::En => format!("Pasted image {name}."),
+                                UiLocale::Zh => format!("已粘贴图片 {name}。"),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.chat.session.notice = Some(format!("image: {err}"));
+                    }
+                }
+                if self.chat.open {
+                    self.render_chat_full();
+                    self.focus_chat_input();
+                }
+                true
+            }
+            "winc/drop" => {
+                if params.get("page").and_then(Value::as_str) != Some(page::PAGE_ID) {
+                    return false;
+                }
+                let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+                if !matches!(id, page::INPUT_ID | page::CHAT_ROOT_ID | "composer_box") {
+                    return false;
+                }
+                let paths: Vec<String> = params
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.attach_dropped_paths(&paths);
+                true
+            }
             "winc/submit" => {
                 if params.get("page").and_then(Value::as_str) == Some(page::PAGE_ID)
                     && params.get("id").and_then(Value::as_str) == Some(page::INPUT_ID)
@@ -474,6 +528,34 @@ impl Engine {
                 match action {
                     "add-selection" => {
                         self.request_chat_editor(ChatEditorPurpose::Attach);
+                        self.show_chat_page(true);
+                        true
+                    }
+                    "attach-image" => {
+                        let context = &params["context"];
+                        let mut paths: Vec<String> = Vec::new();
+                        if let Some(path) = context
+                            .get("path")
+                            .or_else(|| context.pointer("/remote/path"))
+                            .and_then(Value::as_str)
+                        {
+                            paths.push(path.to_owned());
+                        }
+                        if let Some(list) = context.get("paths").and_then(Value::as_array) {
+                            for (index, value) in list.iter().enumerate() {
+                                if let Some(path) = value.as_str() {
+                                    paths.push(path.to_owned());
+                                } else if let Some(path) = context
+                                    .get("remote")
+                                    .and_then(|remote| remote.get(index))
+                                    .and_then(|entry| entry.get("path"))
+                                    .and_then(Value::as_str)
+                                {
+                                    paths.push(path.to_owned());
+                                }
+                            }
+                        }
+                        self.attach_dropped_paths(&paths);
                         self.show_chat_page(true);
                         true
                     }
@@ -2693,11 +2775,11 @@ impl Engine {
             "winc/chooseFile",
             json!({
                 "title": match self.locale {
-                    UiLocale::En => "Choose an image",
-                    UiLocale::Zh => "选择图片",
+                    UiLocale::En => "Choose image(s)",
+                    UiLocale::Zh => "选择图片（可多选）",
                 },
-                "extensions": ["png", "jpg", "jpeg", "gif", "webp"],
-                "multiple": false
+                "extensions": ["png", "jpg", "jpeg", "gif", "webp", "svg"],
+                "multiple": true
             }),
         );
     }
@@ -2748,49 +2830,192 @@ impl Engine {
         }
     }
 
-    fn handle_chat_choose_file(&mut self, purpose: super::ChatChooseFilePurpose, msg: &Value) {
-        match purpose {
-            super::ChatChooseFilePurpose::Image => {
-                let path = msg
-                    .pointer("/result/paths/0")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                match path {
-                    Some(path) => {
-                        match crate::chat::image::ImageAttachment::from_path(std::path::Path::new(
-                            &path,
-                        )) {
-                            Ok(image) => {
-                                let name = image.name.clone();
-                                if let Err(err) = self.chat.session.attach_image(image) {
-                                    self.chat.session.notice = Some(err);
-                                } else {
-                                    self.chat.session.notice = Some(match self.locale {
-                                        UiLocale::En => format!("Attached image {name}."),
-                                        UiLocale::Zh => format!("已附加图片 {name}。"),
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                self.chat.session.notice = Some(format!("image: {err}"));
-                            }
-                        }
-                    }
-                    None => {
-                        if let Some(err) = msg.get("error") {
-                            let detail = err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("file picker unavailable");
-                            self.chat.session.notice = Some(match self.locale {
-                                UiLocale::En => format!("Could not choose an image: {detail}"),
-                                UiLocale::Zh => format!("无法选择图片：{detail}"),
-                            });
+    fn attach_image_path(&mut self, path: &str) -> Result<String, String> {
+        let image = crate::chat::image::ImageAttachment::from_path(std::path::Path::new(path))?;
+        let name = image.name.clone();
+        self.chat.session.attach_image(image)?;
+        Ok(name)
+    }
+
+    fn attach_dropped_paths(&mut self, paths: &[String]) {
+        const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
+        let mut images_added = 0usize;
+        let mut files_added = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for raw in paths {
+            let path = std::path::Path::new(raw);
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if IMAGE_EXTS.contains(&ext.as_str()) {
+                match self.attach_image_path(raw) {
+                    Ok(_) => images_added += 1,
+                    Err(err) => {
+                        if !errors.contains(&err) {
+                            errors.push(err);
                         }
                     }
                 }
+                continue;
+            }
+            let Some(root) = self.workspace_root.clone() else {
+                continue;
+            };
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if !canonical.is_file() || canonical.strip_prefix(&root_canon).is_err() {
+                continue;
+            }
+            let name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if self.sensitive.is_sensitive(Some(&canonical), name) {
+                errors.push(match self.locale {
+                    UiLocale::En => format!("Skipped sensitive file {name}"),
+                    UiLocale::Zh => format!("已跳过敏感文件 {name}"),
+                });
+                continue;
+            }
+            if let Ok(text) = tools::read_file_text(&root, &canonical, &self.docs) {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let label = tools::display_rel(&root, &canonical);
+                self.chat.session.attach_context(ContextItem {
+                    label,
+                    code: tools::truncate_output(&text, 60_000),
+                    target: None,
+                });
+                files_added += 1;
+            }
+        }
+        let mut notes = Vec::new();
+        if images_added > 0 {
+            notes.push(match self.locale {
+                UiLocale::En => format!("Attached {images_added} image(s)."),
+                UiLocale::Zh => format!("已附加 {images_added} 张图片。"),
+            });
+        }
+        if files_added > 0 {
+            notes.push(match self.locale {
+                UiLocale::En => format!("Attached {files_added} file(s) as context."),
+                UiLocale::Zh => format!("已附加 {files_added} 个文件为上下文。"),
+            });
+        }
+        if !errors.is_empty() {
+            notes.extend(errors.into_iter().take(3));
+        }
+        if !notes.is_empty() {
+            self.chat.session.notice = Some(notes.join("\n"));
+        }
+        if self.chat.open {
+            self.render_chat_full();
+            self.focus_chat_input();
+        }
+    }
+
+    fn visible_picture_images(&self) -> Vec<crate::chat::image::ImageAttachment> {
+        let mut images = Vec::new();
+        if self.chat.settings_mode {
+            return images;
+        }
+        images.extend(self.chat.session.attached_images.iter().cloned());
+        if !self.chat.history_mode {
+            for message in &self.chat.session.current().messages {
+                images.extend(message.images.iter().cloned());
+            }
+            for item in &self.chat.acp_queue {
+                images.extend(item.images.iter().cloned());
+            }
+        }
+        images
+    }
+
+    fn sync_pictures_before_render(&mut self) {
+        if self.background_dispatch {
+            return;
+        }
+        let images = self.visible_picture_images();
+        self.pictures.upload_images(&self.rpc, images.iter());
+    }
+
+    fn sync_pictures_after_render(&mut self) {
+        if self.background_dispatch {
+            return;
+        }
+        let used: std::collections::HashSet<String> = self
+            .visible_picture_images()
+            .iter()
+            .filter_map(|image| image.winc_key().ok())
+            .collect();
+        self.pictures.release_unused(&self.rpc, &used);
+    }
+
+    fn handle_chat_choose_file(&mut self, purpose: super::ChatChooseFilePurpose, msg: &Value) {
+        match purpose {
+            super::ChatChooseFilePurpose::Image => {
+                let mut paths: Vec<String> = msg
+                    .pointer("/result/paths")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    if let Some(path) = msg.pointer("/result/path").and_then(Value::as_str) {
+                        paths.push(path.to_owned());
+                    }
+                }
+                if paths.is_empty() {
+                    if let Some(err) = msg.get("error") {
+                        let detail = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("file picker unavailable");
+                        self.chat.session.notice = Some(match self.locale {
+                            UiLocale::En => format!("Could not choose an image: {detail}"),
+                            UiLocale::Zh => format!("无法选择图片：{detail}"),
+                        });
+                    }
+                } else {
+                    let mut names = Vec::new();
+                    let mut errors = Vec::new();
+                    for path in &paths {
+                        match self.attach_image_path(path) {
+                            Ok(name) => names.push(name),
+                            Err(err) => {
+                                if !errors.contains(&err) {
+                                    errors.push(err);
+                                }
+                            }
+                        }
+                    }
+                    self.chat.session.notice = if errors.is_empty() && !names.is_empty() {
+                        Some(match self.locale {
+                            UiLocale::En => {
+                                format!("Attached {} image(s): {}.", names.len(), names.join(", "))
+                            }
+                            UiLocale::Zh => {
+                                format!("已附加 {} 张图片：{}。", names.len(), names.join(", "))
+                            }
+                        })
+                    } else if !errors.is_empty() {
+                        Some(format!("image: {}", errors.join("; ")))
+                    } else {
+                        None
+                    };
+                }
                 if self.chat.open {
                     self.render_chat_full();
+                    self.focus_chat_input();
                 }
             }
             super::ChatChooseFilePurpose::ImportHistory => {
@@ -4373,10 +4598,12 @@ impl Engine {
             context_window_override: self.config.context_window,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
+        self.sync_pictures_before_render();
         self.rpc.notify(
             "winc/render",
             json!({ "page": page::PAGE_ID, "nodes": nodes }),
         );
+        self.sync_pictures_after_render();
         self.chat.dirty_full = false;
         self.chat.dirty_stream = false;
         self.chat.flush_at = None;
@@ -4427,6 +4654,7 @@ impl Engine {
             &label,
             &pricing_overrides,
         );
+        self.sync_pictures_before_render();
         self.rpc.notify(
             "winc/update",
             json!({
@@ -4435,6 +4663,7 @@ impl Engine {
                 "node": node
             }),
         );
+        self.sync_pictures_after_render();
     }
 
     fn flush_chat(&mut self) {
@@ -4589,7 +4818,7 @@ impl Engine {
         self.chat.acp_option_picker = None;
         self.chat.acp_session_picker = None;
         let input = self.chat.session.draft.trim().to_owned();
-        if input.is_empty() {
+        if input.is_empty() && self.chat.session.attached_images.is_empty() {
             return;
         }
         let acp_backend =
@@ -5162,7 +5391,9 @@ impl Engine {
                     )
                 })
                 .collect();
-            blocks.push(json!({ "type": "text", "text": expanded.clone() }));
+            if !expanded.trim().is_empty() {
+                blocks.push(json!({ "type": "text", "text": expanded.clone() }));
+            }
             if let Some(last_user) = self
                 .chat
                 .session
@@ -5173,6 +5404,13 @@ impl Engine {
                 .find(|message| message.role == "user")
             {
                 for image in &last_user.images {
+                    if image.is_svg() {
+                        blocks.push(json!({
+                            "type": "text",
+                            "text": format!("[SVG image: {}]", image.name)
+                        }));
+                        continue;
+                    }
                     match image.acp_block() {
                         Ok(block) => blocks.push(block),
                         Err(err) => blocks.push(json!({

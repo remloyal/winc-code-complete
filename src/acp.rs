@@ -481,6 +481,13 @@ pub enum Content {
     Terminal(String),
 }
 
+/// An ACP image content block (`type: "image"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageData {
+    pub mime: String,
+    pub data: String,
+}
+
 /// The reported fields of a tool call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolReport {
@@ -489,6 +496,8 @@ pub struct ToolReport {
     pub status: Option<String>,
     pub kind: Option<String>,
     pub content: Option<Vec<Content>>,
+    /// Images returned inside tool content blocks.
+    pub images: Vec<ImageData>,
     /// Raw input of the tool as indented JSON.
     pub input: Option<String>,
     pub target: Option<String>,
@@ -953,6 +962,10 @@ pub enum Update {
     Message(String),
     UserMessage(String),
     Thought(String),
+    /// An image in a message of the agent (`agent_message_chunk` with image content).
+    Image(ImageData),
+    /// An image in a replayed user message (`user_message_chunk` with image content).
+    UserImage(ImageData),
     Tool(ToolReport),
     Plan(Vec<(String, String)>),
     /// `plan_update` (experimental): entries of one plan id.
@@ -1035,6 +1048,29 @@ fn content_value_text(value: &Value) -> Option<String> {
     }
 }
 
+fn image_block(value: &Value) -> Option<ImageData> {
+    if value.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let mime = value
+        .get("mimeType")
+        .or_else(|| value.get("mime"))
+        .and_then(Value::as_str)
+        .unwrap_or("image/png")
+        .to_owned();
+    let raw = value.get("data").and_then(Value::as_str)?.trim();
+    let raw = if raw.starts_with("data:") {
+        raw.split_once(',')
+            .filter(|(header, _)| header.contains("base64"))
+            .map(|(_, body)| body)
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    let data: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    (!data.is_empty()).then_some(ImageData { mime, data })
+}
+
 fn tool_report(update: &Value) -> Option<ToolReport> {
     let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::to_owned);
     let content = update
@@ -1045,12 +1081,17 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
                 .iter()
                 .filter_map(|item| match item.get("type").and_then(Value::as_str)? {
                     "content" => {
-                        let text = content_value_text(item.get("content")?)?;
+                        let inner = item.get("content")?;
+                        if image_block(inner).is_some() {
+                            return None;
+                        }
+                        let text = content_value_text(inner)?;
                         Some(Content::Text(text))
                     }
-                    "resource_link" | "resource" | "image" => {
+                    "resource_link" | "resource" => {
                         content_value_text(item).map(Content::Text)
                     }
+                    "image" => None,
                     "diff" => Some(Content::Diff {
                         path: item.get("path").and_then(Value::as_str)?.to_owned(),
                         old: item
@@ -1106,6 +1147,20 @@ fn tool_report(update: &Value) -> Option<ToolReport> {
         title: text("title"),
         status: text("status"),
         kind: text("kind"),
+        images: update
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+                        Some("content") => item.get("content").and_then(image_block),
+                        Some("image") => image_block(item),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         content,
         input: (!empty).then(|| serde_json::to_string_pretty(&raw).unwrap_or_default()),
         target,
@@ -1249,9 +1304,19 @@ fn plan_markdown_entries(content: &str) -> Vec<(String, String)> {
 /// Reads the `update` object of a `session/update` notification.
 pub fn update(update: &Value) -> Update {
     match update.get("sessionUpdate").and_then(Value::as_str) {
-        Some("agent_message_chunk") => chunk_text(update).map_or(Update::Ignored, Update::Message),
+        Some("agent_message_chunk") => {
+            if let Some(image) = update.get("content").and_then(image_block) {
+                Update::Image(image)
+            } else {
+                chunk_text(update).map_or(Update::Ignored, Update::Message)
+            }
+        }
         Some("user_message_chunk") => {
-            chunk_text(update).map_or(Update::Ignored, Update::UserMessage)
+            if let Some(image) = update.get("content").and_then(image_block) {
+                Update::UserImage(image)
+            } else {
+                chunk_text(update).map_or(Update::Ignored, Update::UserMessage)
+            }
         }
         Some("agent_thought_chunk") => chunk_text(update).map_or(Update::Ignored, Update::Thought),
         Some("tool_call" | "tool_call_update") => {
@@ -2727,6 +2792,34 @@ pub fn run_mock_agent() {
                         );
                     }
                 }
+                if prompt.contains("ACP_IMAGE") {
+                    let png = crate::chat::image::base64_encode(&[
+                        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4,
+                    ]);
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "image", "mimeType": "image/png", "data": png }
+                        }),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call_image",
+                            "title": "Capture screenshot",
+                            "kind": "execute",
+                            "status": "completed",
+                            "content": [
+                                { "type": "content", "content": { "type": "text", "text": "screenshot ready" } },
+                                { "type": "content", "content": { "type": "image", "mimeType": "image/png", "data": png } }
+                            ]
+                        }),
+                    );
+                }
                 if prompt.contains("ACP_SLOW") {
                     log("slow trigger");
                     thread::sleep(Duration::from_millis(400));
@@ -2979,6 +3072,45 @@ pub fn run_mock_agent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_image_message_and_tool_image_blocks() {
+        let Update::Image(img) = update(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "image", "mimeType": "image/png", "data": "AAE=" }
+        }))
+        else {
+            panic!("expected image update");
+        };
+        assert_eq!(img.mime, "image/png");
+        assert_eq!(img.data, "AAE=");
+
+        let Update::UserImage(user_img) = update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "image", "mimeType": "image/jpeg", "data": "data:image/jpeg;base64,/9j/AA==" }
+        }))
+        else {
+            panic!("expected user image update");
+        };
+        assert_eq!(user_img.mime, "image/jpeg");
+        assert_eq!(user_img.data, "/9j/AA==");
+
+        let Update::Tool(report) = update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t-img",
+            "status": "completed",
+            "content": [
+                { "type": "content", "content": { "type": "image", "mimeType": "image/png", "data": "AAE=" } },
+                { "type": "content", "content": { "type": "text", "text": "captured" } }
+            ]
+        }))
+        else {
+            panic!("expected tool image report");
+        };
+        assert_eq!(report.images.len(), 1);
+        assert_eq!(report.images[0].data, "AAE=");
+        assert_eq!(report.content, Some(vec![Content::Text("captured".into())]));
+    }
 
     #[test]
     fn parses_subagent_and_directed_updates() {

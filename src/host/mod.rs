@@ -67,6 +67,8 @@ struct Capabilities {
     ghost_supported: bool,
     /// Real Winc 0.4.0 (protocol revision 47) has no `winc/showPage` request yet.
     show_page_supported: bool,
+    /// Winc supports `winc/putImage`, `image`/`svg` nodes and image input (`revision >= 37`).
+    images_supported: bool,
     max_ghost_bytes: usize,
     max_ghost_lines: usize,
 }
@@ -76,6 +78,7 @@ impl Default for Capabilities {
         Self {
             ghost_supported: false,
             show_page_supported: false,
+            images_supported: false,
             max_ghost_bytes: DEFAULT_MAX_GHOST_BYTES,
             max_ghost_lines: DEFAULT_MAX_GHOST_LINES,
         }
@@ -468,6 +471,7 @@ pub struct Engine {
     ghost_candidate_index: usize,
     terminal_poll_at: Option<Instant>,
     mcp_poll_at: Option<Instant>,
+    pictures: crate::chat::pictures::PictureManager,
 
     exit: bool,
 }
@@ -527,6 +531,7 @@ impl Engine {
             ghost_candidate_index: 0,
             terminal_poll_at: None,
             mcp_poll_at: None,
+            pictures: crate::chat::pictures::PictureManager::default(),
             exit: false,
         };
         engine.restore_tabs_state();
@@ -2039,9 +2044,11 @@ impl Engine {
         self.capabilities = Capabilities {
             ghost_supported: revision >= MIN_GHOST_PROTOCOL_REVISION || has_ghost,
             show_page_supported,
+            images_supported: revision >= 37,
             max_ghost_bytes,
             max_ghost_lines,
         };
+        page::set_image_previews(self.capabilities.images_supported);
         log_debug!(
             "initialized: protocol_rev={} ghost={} provider={} model={} has_root={}",
             revision,

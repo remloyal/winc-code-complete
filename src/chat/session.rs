@@ -120,8 +120,18 @@ impl ChatMessage {
                 .collect();
             map.insert("tool_calls".to_owned(), Value::Array(calls));
         } else if !self.images.is_empty() && self.role == "user" {
-            let mut parts = vec![json!({ "type": "text", "text": self.content })];
+            let mut parts = Vec::new();
+            if !self.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": self.content }));
+            }
             for image in &self.images {
+                if image.is_svg() {
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!("[SVG image: {}]", image.name)
+                    }));
+                    continue;
+                }
                 match image.openai_part() {
                     Ok(part) => parts.push(part),
                     Err(err) => parts.push(json!({
@@ -821,7 +831,7 @@ impl ChatSession {
         custom: Option<&[crate::chat::commands::CustomCommand]>,
     ) -> Option<(String, Vec<ContextItem>)> {
         let raw = input.trim();
-        if raw.is_empty() || self.streaming {
+        if (raw.is_empty() && self.attached_images.is_empty()) || self.streaming {
             return None;
         }
         let expanded = match custom {

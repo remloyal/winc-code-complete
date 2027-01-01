@@ -17,6 +17,7 @@ struct HostClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     requests: Vec<Value>,
+    seen: Vec<Value>,
 }
 
 impl HostClient {
@@ -53,6 +54,7 @@ impl HostClient {
             stdin,
             stdout,
             requests: Vec::new(),
+            seen: Vec::new(),
         }
     }
 
@@ -115,6 +117,7 @@ impl HostClient {
                 if recent.len() > 8 {
                     recent.remove(0);
                 }
+                self.seen.push(msg.clone());
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
                 if has_id {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
@@ -4857,6 +4860,238 @@ async fn e2e_acp_subagent_cards_permissions_toggle_and_stop() {
             && find_node(&msg["params"]["nodes"], "stop").is_none()
     })
     .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_images_paste_drop_menu_and_agent_images() {
+    fn collect_type<'a>(value: &'a Value, kind: &str, out: &mut Vec<&'a Value>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| collect_type(item, kind, out)),
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some(kind) {
+                    out.push(value);
+                }
+                if let Some(children) = map.get("children") {
+                    collect_type(children, kind, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn image_keys(nodes: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        collect_type(nodes, "image", &mut found);
+        found
+            .into_iter()
+            .filter_map(|node| node.get("key").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_images_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    let png_b: &[u8] = b"\x89PNG\r\n\x1a\n\x05\x06\x07\x08";
+    let png_c: &[u8] = b"\x89PNG\r\n\x1a\n\x09\x0a\x0b\x0c";
+    let drop_a = root.join("drop-a.png");
+    let drop_c = root.join("drop-c.png");
+    fs::write(&drop_a, png_b).unwrap();
+    fs::write(&drop_c, png_c).unwrap();
+    fs::write(root.join("src/notes.txt"), "notes content\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText", "winc/paste", "winc/drop"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    let initial = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    assert_eq!(
+        find_node(&initial["params"]["nodes"], "input").unwrap()["images"],
+        true,
+        "composer input should advertise images: {initial}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    // Pasting image bytes uploads them via winc/putImage before the preview node renders.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/paste",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "input",
+            "mime": "image/png",
+            "data": "iVBORw0KGgoBAgME"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("rmimg:0")
+            && !image_keys(&msg["params"]["nodes"]).is_empty()
+    })
+    .await;
+
+    // Dropping an image and a workspace text file attaches the image and adds the file context.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/drop",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "chat_root",
+            "paths": [drop_a.to_string_lossy(), root.join("src/notes.txt").to_string_lossy()]
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("rmimg:1")
+            && text.contains("notes.txt")
+    })
+    .await;
+
+    // Context menu action on a file attaches its image too.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/action",
+        "params": {
+            "action": "attach-image",
+            "context": { "paths": [drop_c.to_string_lossy()] }
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("rmimg:2")
+    })
+    .await;
+
+    // Prompt with 3 images + ACP_IMAGE trigger returns an agent image and a tool image.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "Describe ACP_IMAGE" }
+    }))
+    .await;
+    let final_render = host
+        .wait_for(|msg| {
+            let keys = image_keys(&msg["params"]["nodes"]);
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && keys.len() >= 5
+                && text.contains("screenshot ready")
+                && text.contains("Hello from ACP.")
+                && find_node(&msg["params"]["nodes"], "send").is_some()
+                && find_node(&msg["params"]["nodes"], "stop").is_none()
+        })
+        .await;
+    let final_keys = image_keys(&final_render["params"]["nodes"]);
+    assert_eq!(final_keys.len(), 5, "3 user + 1 agent + 1 tool images: {final_render}");
+
+    // Every key referenced by the final render was uploaded with non-null data after its last drop.
+    let render_index = host
+        .seen
+        .iter()
+        .rposition(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && image_keys(&msg["params"]["nodes"]) == final_keys
+        })
+        .expect("final render in seen messages");
+    for key in &final_keys {
+        let last_upload = host
+            .seen
+            .iter()
+            .rposition(|msg| {
+                msg.get("method").and_then(Value::as_str) == Some("winc/putImage")
+                    && msg["params"]["key"].as_str().unwrap_or("") == key
+            })
+            .unwrap_or_else(|| panic!("missing putImage for {key}"));
+        assert!(
+            host.seen[last_upload]["params"]["data"].is_string(),
+            "key {key} was released and never re-uploaded"
+        );
+        assert!(
+            last_upload < render_index,
+            "putImage for {key} must precede the render referencing it"
+        );
+    }
+
+    let log = fs::read_to_string(&mock_log).unwrap_or_default();
+    let block_line = log
+        .lines()
+        .rfind(|line| line.starts_with("prompt blocks:"))
+        .unwrap_or("");
+    assert_eq!(
+        block_line.matches("image").count(),
+        3,
+        "expected 3 ACP image blocks in prompt: {block_line}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

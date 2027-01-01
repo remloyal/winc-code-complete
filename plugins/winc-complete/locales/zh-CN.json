@@ -79,5 +79,6 @@
   "button.chat.title": "Winc Complete 对话",
   "menu.addSelection.title": "添加到 Winc Complete 对话",
   "menu.explain.title": "Winc Complete：解释所选代码",
-  "menu.fix.title": "Winc Complete：修复所选代码"
+  "menu.fix.title": "Winc Complete：修复所选代码",
+  "menu.attachImage.title": "将图片附加到 Winc Complete 对话"
 }
