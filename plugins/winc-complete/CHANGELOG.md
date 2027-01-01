@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### ACP agent registry, install UI and custom agents
+- **Registry/custom agent launch**: `Agents::prepare_cached` resolves `custom:<suffix>` agents and cached registry agents synchronously (Cached/OnPath/NeedsInstall/Failed) without network; built-in presets and legacy `"custom"` keep their existing launch path. Missing installs show a clear notice pointing to Settings → Agent & context → ACP agents; prepared launches keep `acp_init_command` wrapping and terminal auth support.
+- **Settings → Agent & context → ACP agents / Agent registry**: lists cached registry and custom agents with name, version, clipped description/source, readiness (Cached/OnPath/Needs download/Needs Node/Unsupported) and current marker. Actions: **Use** (`acp_agent_use:<i>`), **Refresh agents** (`acp_agents_refresh`, downloads the registry with 16 MiB cap, 24h cache and offline fallback), **Install/Update** (`acp_agent_install:<i>` → confirmation card showing source/command → `acp_agent_confirm_install:<i>`, progress via worker events), and custom agent Add/Edit/Delete/Save forms persisted in `<agent-data>/agents/custom-agents.json`. E2E creates a custom agent through the settings UI (command = plugin binary, args = `--acp-mock`), selects **Use**, enters Agent mode and completes a prompt.
+- Tests: 267 unit + 76 e2e (28 ACP, 18 Agent, 24 Chat, 6 protocol) = 343 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### User-level MCP config and reference expansion
 - **User and workspace MCP config merge**: MCP loading now merges the user config (`%APPDATA%/winc-complete/mcp.json` or `$XDG_CONFIG_HOME|~/.config/winc-complete/mcp.json`, override `WINC_COMPLETE_MCP_USER_CONFIG`) with the workspace `.winc-complete/mcp.json` / `.mcp.json`; workspace entries override same-named user entries. Entries with `"disabled": true` are skipped.
 - **MCP reference expansion**: `${NAME}`, `${NAME:-fallback}` and `${file:path}` (with `~/` support) are expanded in `command`, `args`, `env`, `url` and `headers` before connecting or forwarding to ACP. A server with an unresolved reference is skipped with a warning instead of passing a literal placeholder.

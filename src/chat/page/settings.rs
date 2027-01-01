@@ -1,6 +1,7 @@
 use super::*;
 
 mod settings_agent;
+mod settings_agent_registry;
 mod settings_completion;
 pub(super) mod settings_labels;
 mod settings_model;

@@ -3,6 +3,7 @@ use super::*;
 use crate::chat::panel_settings::{value_index, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES};
 
 use super::settings_labels::*;
+use super::settings_agent_registry::build_agent_registry_section;
 
 pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, locale: UiLocale) -> Vec<Value> {
     // 4. Agent & context
@@ -25,6 +26,20 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
         None,
     ));
     if draft.agent_backend == "acp" {
+        let mut acp_labels = acp_agent_labels(locale);
+        let mut acp_selected = value_index(ACP_AGENT_VALUES, &draft.acp_agent);
+        let current_agent = draft.acp_agent.trim();
+        if !current_agent.is_empty()
+            && !ACP_AGENT_VALUES
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(current_agent))
+        {
+            acp_labels.push(match locale {
+                UiLocale::En => format!("{} (custom)", clip_chars(current_agent, 60)),
+                UiLocale::Zh => format!("{}（自定义）", clip_chars(current_agent, 60)),
+            });
+            acp_selected = acp_labels.len() - 1;
+        }
         agent.push(field_group(
             match locale {
                 UiLocale::En => "ACP agent",
@@ -32,8 +47,8 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
             },
             select_control(
                 "set_acp_agent",
-                acp_agent_labels(locale),
-                value_index(ACP_AGENT_VALUES, &draft.acp_agent),
+                acp_labels,
+                acp_selected,
                 false,
                 match locale {
                     UiLocale::En => "Preset ACP agent launched with npx",
@@ -77,6 +92,7 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
             }),
         ));
     }
+    agent.push(build_agent_registry_section(opts, draft, locale));
     agent.push(field_group(
         match locale {
             UiLocale::En => "Approval policy",

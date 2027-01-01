@@ -211,6 +211,18 @@ impl Engine {
                     engine.chat_acp_event(event);
                 });
             }
+            WorkerEvent::AgentRegistryRefreshed { result } => {
+                self.agent_registry_event(result);
+            }
+            WorkerEvent::AgentInstallProgress {
+                agent_id,
+                progress,
+            } => {
+                self.agent_install_progress_event(&agent_id, &progress);
+            }
+            WorkerEvent::AgentInstallDone { agent_id, result } => {
+                self.agent_install_done_event(&agent_id, result);
+            }
             WorkerEvent::Partial {
                 seq,
                 document,

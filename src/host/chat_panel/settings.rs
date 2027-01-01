@@ -12,6 +12,9 @@ impl Engine {
         if !self.chat.settings_mode {
             return;
         }
+        if self.apply_agent_registry_input(id, value) {
+            return;
+        }
         if self.apply_profile_input(id, value) {
             self.chat.connection_test = None;
             return;
@@ -500,7 +503,9 @@ impl Engine {
                     self.focus_chat_input();
                     return;
                 }
-                let agent_label = page::acp_agent_label(&agent_eff, self.locale);
+                let agent_label = self
+                    .catalog_agent_label(&agent_eff)
+                    .unwrap_or_else(|| page::acp_agent_label(&agent_eff, self.locale));
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => format!("Switched to ACP agent: {agent_label}"),
                     UiLocale::Zh => format!("已切换 ACP agent：{agent_label}"),

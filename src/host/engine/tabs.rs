@@ -286,6 +286,9 @@ impl Engine {
         self.chat.pending_models_profile = None;
         self.chat.connection_test = None;
         self.chat.log_view = None;
+        self.chat.custom_agent_draft = None;
+        self.chat.custom_agents_error = None;
+        self.chat.agents_install_confirm = None;
         self.chat.session.pending_delete = None;
         page::set_chat_search(false, String::new());
     }
@@ -325,6 +328,10 @@ impl Engine {
     }
 
     pub(crate) fn active_acp_label(&self) -> String {
+        let agent = self.active_acp_agent();
+        if let Some(label) = self.catalog_agent_label(&agent) {
+            return label;
+        }
         self.active_acp_config().acp_label()
     }
 

@@ -412,6 +412,76 @@ async fn list_includes_custom_agents_and_unsupported_uvx() {
 }
 
 #[test]
+fn cached_prepare_handles_custom_and_registry_without_network() {
+    let temp = TempDir::new("cached-prepare");
+    let paths = AgentPaths::new(temp.path());
+    let transport = Arc::new(MockTransport::error("network should not be called"));
+    let agents = Agents::from_paths(paths.clone(), transport.clone());
+    let command = temp.path().join(if cfg!(windows) {
+        "agent.exe"
+    } else {
+        "agent"
+    });
+    std::fs::write(&command, b"bin").unwrap();
+    agents
+        .custom_store()
+        .create(CustomAgent {
+            id: "custom:demo".to_owned(),
+            name: "Demo".to_owned(),
+            command: command.to_string_lossy().into_owned(),
+            args: vec!["--acp".to_owned()],
+            env: BTreeMap::from([("CUSTOM".to_owned(), "1".to_owned())]),
+        })
+        .unwrap();
+    let context = PrepareContext::new(
+        PrepareSettings {
+            env: BTreeMap::from([
+                ("CUSTOM".to_owned(), "2".to_owned()),
+                ("EXTRA".to_owned(), "1".to_owned()),
+            ]),
+        },
+        None,
+    );
+    let launch = agents.prepare_cached("custom:demo", &context).unwrap();
+    assert_eq!(launch.program, command.to_string_lossy());
+    assert_eq!(launch.args, vec!["--acp"]);
+    let env: BTreeMap<_, _> = launch.env.into_iter().collect();
+    assert_eq!(env.get("CUSTOM").map(String::as_str), Some("2"));
+    assert_eq!(env.get("EXTRA").map(String::as_str), Some("1"));
+
+    let checksum = "a".repeat(64);
+    write_registry(
+        &paths,
+        &registry_bytes(vec![
+            binary_agent(
+                "bin-demo",
+                "1.0.0",
+                "./demo",
+                "https://example.test/demo.tar.gz",
+                &checksum,
+            ),
+            uvx_agent("uvx-demo", "1.0.0"),
+        ]),
+    );
+    let plain = PrepareContext::default();
+    assert_eq!(
+        agents.prepare_cached("bin-demo", &plain).unwrap_err(),
+        PrepareError::NeedsInstall
+    );
+    let error = agents.prepare_cached("uvx-demo", &plain).unwrap_err();
+    assert!(matches!(error, PrepareError::Failed(message) if message.contains("uvx")));
+
+    let folder = paths.install_root().join(folder_label("bin-demo", "1.0.0"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("demo"), b"bin").unwrap();
+    let launch = agents.prepare_cached("bin-demo", &plain).unwrap();
+    assert!(std::path::Path::new(&launch.program).is_file());
+    assert_eq!(launch.args, vec!["acp"]);
+    assert_eq!(launch.env, vec![("DEMO_ENV".to_owned(), "1".to_owned())]);
+    assert_eq!(transport.calls(), 0);
+}
+
+#[test]
 fn registry_size_limit_is_16_mib() {
     assert_eq!(REGISTRY_MAX_BYTES, 16 * 1024 * 1024);
     let bytes = vec![b' '; (REGISTRY_MAX_BYTES + 1) as usize];

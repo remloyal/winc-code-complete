@@ -32,6 +32,8 @@ impl HostClient {
     ) -> Self {
         let settings_path = history_path.with_extension("panel.json");
         let embeddings_path = history_path.with_extension("embeddings.json");
+        let user_mcp_path = history_path.with_file_name("user-mcp.json");
+        let agent_data_path = history_path.with_file_name("agent-data");
         let _ = std::fs::remove_file(&settings_path);
         let _ = std::fs::remove_file(&embeddings_path);
         let mut command = Command::new(env!("CARGO_BIN_EXE_winc-complete"));
@@ -42,6 +44,8 @@ impl HostClient {
             .env("WINC_COMPLETE_CHAT_HISTORY", history_path)
             .env("WINC_COMPLETE_PANEL_SETTINGS", &settings_path)
             .env("WINC_COMPLETE_EMBEDDINGS_CACHE", &embeddings_path)
+            .env("WINC_COMPLETE_MCP_USER_CONFIG", &user_mcp_path)
+            .env("WINC_COMPLETE_AGENT_DATA", &agent_data_path)
             .env("WINC_ACP_MOCK_LOG", mock_log);
         for (key, value) in envs {
             command.env(key, value);
@@ -5699,6 +5703,183 @@ async fn e2e_acp_stop_watchdog_restarts_stuck_agent() {
         2,
         "watchdog should start a fresh agent connection: {log}"
     );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_custom_agent_created_in_settings_starts_acp() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_custom_agent_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let settings_path = history_path.with_extension("panel.json");
+    let mock_log = root.join("mock-acp.log");
+    let agent_data = root.join("custom-agent-data");
+    let agent_data_str = agent_data.to_string_lossy().into_owned();
+    let plugin_exe = env!("CARGO_BIN_EXE_winc-complete");
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_COMPLETE_AGENT_DATA", &agent_data_str)],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_agent_registry").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_custom_new" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "acp_custom_form").is_some()
+    })
+    .await;
+
+    for (id, value) in [
+        ("acp_custom_name", "Demo Custom"),
+        ("acp_custom_command", plugin_exe),
+        ("acp_custom_args", "--acp-mock"),
+    ] {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/input",
+            "params": { "page": "chat", "tab": 42, "id": id, "value": value }
+        }))
+        .await;
+    }
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_custom_save" }
+    }))
+    .await;
+    let saved_render = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Saved custom agent: Demo Custom")
+                && find_node(&msg["params"]["nodes"], "acp_agent_use:0").is_some()
+        })
+        .await;
+    assert!(
+        find_node(&saved_render["params"]["nodes"], "acp_custom_edit:0").is_some(),
+        "{saved_render}"
+    );
+    assert!(
+        find_node(&saved_render["params"]["nodes"], "acp_custom_delete:0").is_some(),
+        "{saved_render}"
+    );
+    let custom_file = agent_data.join("agents").join("custom-agents.json");
+    let custom_saved: Value =
+        serde_json::from_str(&fs::read_to_string(&custom_file).unwrap()).unwrap();
+    assert_eq!(custom_saved["customs"][0]["name"], "Demo Custom");
+    assert_eq!(custom_saved["customs"][0]["command"], plugin_exe);
+    assert_eq!(custom_saved["customs"][0]["args"], json!(["--acp-mock"]));
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_agent_use:0" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Switched to ACP agent: Demo Custom")
+            && text.contains("ACP · Demo Custom")
+            && text.contains("Mode: Agent")
+    })
+    .await;
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["agent_backend"], "acp", "{saved}");
+    let saved_agent = saved["acp_agent"].as_str().unwrap_or("");
+    assert!(saved_agent.starts_with("custom:"), "{saved}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello from custom agent" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Hello from ACP.")
+    })
+    .await;
+    wait_log(&mock_log, &["prompt: hello from custom agent"]).await;
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

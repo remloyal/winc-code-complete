@@ -131,4 +131,18 @@ pub enum WorkerEvent {
         tab_id: u64,
         event: crate::acp::AcpEvent,
     },
+    /// User-triggered agent registry refresh finished.
+    AgentRegistryRefreshed {
+        result: Result<(), String>,
+    },
+    /// Progress while installing or updating a registry agent.
+    AgentInstallProgress {
+        agent_id: String,
+        progress: crate::agents::Progress,
+    },
+    /// Registry agent installation/update finished.
+    AgentInstallDone {
+        agent_id: String,
+        result: Result<(), String>,
+    },
 }

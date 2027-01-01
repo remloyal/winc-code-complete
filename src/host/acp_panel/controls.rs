@@ -171,7 +171,7 @@ impl Engine {
 
     #[allow(dead_code)]
     fn acp_reopen_session(&mut self, session_id: String, cwd: String, load: bool) -> bool {
-        let Some((supported, conn, capabilities)) = self.chat.acp.as_ref().map(|rt| {
+        let Some((supported, conn, capabilities, old_session)) = self.chat.acp.as_ref().map(|rt| {
             (
                 if load {
                     rt.capabilities.load
@@ -180,6 +180,9 @@ impl Engine {
                 },
                 rt.conn.clone(),
                 rt.capabilities.clone(),
+                rt.session_id
+                    .clone()
+                    .filter(|old| !old.is_empty() && old != &session_id),
             )
         }) else {
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
@@ -207,6 +210,11 @@ impl Engine {
         let previous_messages = self.chat.session.current().messages.clone();
         let previous_summary = self.chat.session.current().summary.clone();
         self.acp_clear_turn_state();
+        self.chat.acp_subagents.clear();
+        self.chat.acp_subagent_open = None;
+        self.chat.todo_items.clear();
+        self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
         self.chat.session.clear_current();
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
@@ -239,7 +247,14 @@ impl Engine {
             }
         };
         let tab_id = self.active_tab_id;
+        let can_close = capabilities.close;
+        let switching_session = old_session;
         thread::spawn(move || {
+            if can_close {
+                if let Some(old) = switching_session {
+                    let _ = crate::acp::session_close(&conn, &old);
+                }
+            }
             let result = if load {
                 crate::acp::session_load_with_dirs(
                     &conn,

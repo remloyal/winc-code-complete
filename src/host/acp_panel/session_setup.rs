@@ -437,14 +437,7 @@ impl Engine {
         let is_prompt = blocks.is_some();
         let prefs = self.acp_prefs_for_active_agent();
         let acp_config = self.active_acp_config();
-        let Some(command) = acp_config.acp_command_line() else {
-            let message = self.acp_text(
-                "ACP agent command is not configured (set acpAgent or acpCommand in plugin settings).",
-                "未配置 ACP agent 命令（请在插件设置中选择 acpAgent 或填写 acpCommand）。",
-            );
-            self.acp_setup_failed(is_prompt, message);
-            return false;
-        };
+        let agent_id = self.active_acp_agent();
         let cwd = self
             .workspace_root
             .as_ref()
@@ -457,31 +450,72 @@ impl Engine {
             .unwrap_or_else(|| ".".to_owned());
         let additional_directories = self.acp_additional_directories();
         if self.chat.acp.is_none() {
+            let (command, launch, display_line) =
+                if let Some(command) = acp_config.acp_command_line() {
+                    let launch_line = acp_config.acp_launch_line(&command);
+                    let launch = if let Some(line) = &launch_line {
+                        launch_for_shell_line(line)
+                    } else {
+                        match launch_for_command(&command) {
+                            Ok(launch) => launch,
+                            Err(err) => {
+                                let message = match self.locale {
+                                    UiLocale::En => format!("Invalid ACP agent command: {err}"),
+                                    UiLocale::Zh => format!("ACP agent 命令无效：{err}"),
+                                };
+                                self.acp_setup_failed(is_prompt, message);
+                                return false;
+                            }
+                        }
+                    };
+                    let mut launch = launch;
+                    launch.env.extend(acp_config.acp_environment());
+                    let display_line = launch_line.unwrap_or_else(|| command.clone());
+                    (command, launch, display_line)
+                } else if agent_id == "custom" {
+                    let message = self.acp_text(
+                        "ACP agent command is not configured (set acpAgent or acpCommand in plugin settings).",
+                        "未配置 ACP agent 命令（请在插件设置中选择 acpAgent 或填写 acpCommand）。",
+                    );
+                    self.acp_setup_failed(is_prompt, message);
+                    return false;
+                } else {
+                    match self.prepared_acp_launch() {
+                        Ok((launch, display)) => (display.clone(), launch, display),
+                        Err(crate::agents::PrepareError::NeedsInstall) => {
+                            let message = self.acp_text(
+                                "ACP agent is not installed. Open Settings → Agent & context → ACP agents and install/confirm it.",
+                                "请在设置 → Agent 与上下文 → ACP agents 安装/确认该 Agent。",
+                            );
+                            self.acp_setup_failed(is_prompt, message);
+                            return false;
+                        }
+                        Err(crate::agents::PrepareError::Cancelled) => {
+                            let message = self.acp_text(
+                                "ACP agent preparation was cancelled.",
+                                "ACP Agent 准备已取消。",
+                            );
+                            self.acp_setup_failed(is_prompt, message);
+                            return false;
+                        }
+                        Err(crate::agents::PrepareError::Failed(error)) => {
+                            let message = match self.locale {
+                                UiLocale::En => {
+                                    format!("Could not prepare ACP agent `{agent_id}`: {error}")
+                                }
+                                UiLocale::Zh => format!("无法准备 ACP agent `{agent_id}`：{error}"),
+                            };
+                            self.acp_setup_failed(is_prompt, message);
+                            return false;
+                        }
+                    }
+                };
             let mcp_servers = self.acp_workspace_mcp_servers();
             let resume_candidate = self
                 .chat
                 .acp_resume_candidate
                 .take()
                 .or_else(|| self.stored_resume_candidate());
-            let launch_line = acp_config.acp_launch_line(&command);
-            let launch = if let Some(line) = &launch_line {
-                launch_for_shell_line(line)
-            } else {
-                match launch_for_command(&command) {
-                    Ok(launch) => launch,
-                    Err(err) => {
-                        let message = match self.locale {
-                            UiLocale::En => format!("Invalid ACP agent command: {err}"),
-                            UiLocale::Zh => format!("ACP agent 命令无效：{err}"),
-                        };
-                        self.acp_setup_failed(is_prompt, message);
-                        return false;
-                    }
-                }
-            };
-            let mut launch = launch;
-            launch.env.extend(acp_config.acp_environment());
-            let display_line = launch_line.as_deref().unwrap_or(&command);
             log_debug!(
                 "acp launch: preset={} command={} launch={} cwd={} env={:?}",
                 acp_config.acp_agent,
@@ -503,10 +537,11 @@ impl Engine {
                 Ok(conn) => conn,
                 Err(err) => {
                     log_warn!("acp spawn failed: {}", err);
-                    let display = launch_line.as_deref().unwrap_or(&command);
                     let message = match self.locale {
-                        UiLocale::En => format!("Could not start ACP agent `{display}`: {err}"),
-                        UiLocale::Zh => format!("无法启动 ACP agent `{display}`：{err}"),
+                        UiLocale::En => {
+                            format!("Could not start ACP agent `{display_line}`: {err}")
+                        }
+                        UiLocale::Zh => format!("无法启动 ACP agent `{display_line}`：{err}"),
                     };
                     self.acp_setup_failed(is_prompt, message);
                     return false;
@@ -724,7 +759,8 @@ impl Engine {
             .acp
             .as_ref()
             .is_some_and(|rt| rt.session_id.is_some())
-            || self.active_acp_command_line().is_none()
+            || (self.active_acp_command_line().is_none()
+                && self.active_acp_agent() == "custom")
         {
             return;
         }

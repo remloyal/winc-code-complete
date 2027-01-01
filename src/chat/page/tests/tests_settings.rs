@@ -353,3 +353,202 @@ fn builds_settings_view_and_relative_time() {
     );
 }
 
+fn assert_new_control_tooltips(node: &Value) {
+    match node {
+        Value::Array(items) => items.iter().for_each(assert_new_control_tooltips),
+        Value::Object(map) => {
+            if let Some(id) = map.get("id").and_then(Value::as_str) {
+                if id.starts_with("acp_agent")
+                    || id.starts_with("acp_agents")
+                    || id.starts_with("acp_custom")
+                {
+                    if let Some(tip) = map.get("tooltip").and_then(Value::as_str) {
+                        assert!(
+                            tip.chars().count() <= 500,
+                            "{id} tooltip exceeds Winc limit: {} chars",
+                            tip.chars().count()
+                        );
+                    }
+                }
+            }
+            if let Some(children) = map.get("children") {
+                assert_new_control_tooltips(children);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn renders_agent_registry_catalog_with_readiness_current_and_actions() {
+    let s = sample_session();
+    let mut draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+    draft.agent_backend = "acp".into();
+    draft.acp_agent = "custom:demo".into();
+    let long_description = "Registry agent description that must be clipped. ".repeat(10);
+    let entries = vec![
+        crate::chat::AgentCatalogEntry {
+            id: "demo".into(),
+            name: "Demo Registry".into(),
+            description: long_description.clone(),
+            version: "1.2.3".into(),
+            source_kind: "binary".into(),
+            source_detail: "https://example.test/demo.tar.gz".into(),
+            command: "./demo acp".into(),
+            readiness: "downloads".into(),
+            custom: false,
+        },
+        crate::chat::AgentCatalogEntry {
+            id: "custom:demo".into(),
+            name: "My Custom".into(),
+            description: "Local custom agent".into(),
+            version: String::new(),
+            source_kind: "custom".into(),
+            source_detail: "/opt/agent".into(),
+            command: "/opt/agent --acp".into(),
+            readiness: "on_path".into(),
+            custom: true,
+        },
+    ];
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.settings_mode = true;
+    opts.settings_tab = 3;
+    opts.settings_draft = Some(&draft);
+    opts.agent_catalog = &entries;
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("ACP agents / Agent registry"), "{text}");
+    assert!(text.contains("acp_agents_refresh"), "{text}");
+    assert!(text.contains("acp_agent_use:0"), "{text}");
+    assert!(text.contains("acp_agent_install:0"), "{text}");
+    assert!(text.contains("acp_agent_use:1"), "{text}");
+    assert!(text.contains("acp_custom_edit:1"), "{text}");
+    assert!(text.contains("acp_custom_delete:1"), "{text}");
+    assert!(!text.contains("acp_agent_install:1"), "{text}");
+    assert!(text.contains("Demo Registry"), "{text}");
+    assert!(text.contains("v1.2.3"), "{text}");
+    assert!(text.contains("Needs download"), "{text}");
+    assert!(text.contains("Binary"), "{text}");
+    assert!(text.contains("https://example.test/demo.tar.gz"), "{text}");
+    assert!(text.contains("My Custom"), "{text}");
+    assert!(text.contains("OnPath"), "{text}");
+    assert!(text.contains("current"), "{text}");
+    assert!(text.contains("acp_custom_new"), "{text}");
+    assert!(!text.contains(&long_description), "{text}");
+    for node in &nodes {
+        assert_new_control_tooltips(node);
+    }
+}
+
+#[test]
+fn renders_agent_registry_install_confirmation_progress_and_errors() {
+    let s = sample_session();
+    let draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+    let entries = vec![crate::chat::AgentCatalogEntry {
+        id: "demo".into(),
+        name: "Demo Registry".into(),
+        description: "Demo".into(),
+        version: "1.0.0".into(),
+        source_kind: "binary".into(),
+        source_detail: "https://example.test/demo.tar.gz".into(),
+        command: "./demo acp".into(),
+        readiness: "cached".into(),
+        custom: false,
+    }];
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.settings_mode = true;
+    opts.settings_tab = 3;
+    opts.settings_draft = Some(&draft);
+    opts.agent_catalog = &entries;
+    opts.agents_install_confirm = Some("demo");
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("Update"), "{text}");
+    assert!(text.contains("acp_agent_install:0"), "{text}");
+    assert!(text.contains("Confirm installation"), "{text}");
+    assert!(text.contains("acp_agent_confirm_install:0"), "{text}");
+    assert!(text.contains("acp_agent_cancel_install"), "{text}");
+    assert!(
+        text.contains("Source: https://example.test/demo.tar.gz"),
+        "{text}"
+    );
+    assert!(text.contains("Command: ./demo acp"), "{text}");
+    for node in &nodes {
+        assert_new_control_tooltips(node);
+    }
+
+    opts.agents_install_confirm = None;
+    opts.agents_installing = Some("demo");
+    opts.agents_install_progress = Some("Downloading Demo · 50%");
+    opts.agents_error = Some("install failed: offline");
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(
+        text.contains("Installing Demo Registry: Downloading Demo · 50%"),
+        "{text}"
+    );
+    assert!(text.contains("install failed: offline"), "{text}");
+    assert!(text.contains("\"tone\":\"error\""), "{text}");
+
+    opts.agents_installing = None;
+    opts.agents_install_progress = None;
+    opts.agents_loading = true;
+    opts.agents_error = None;
+    opts.custom_agents_error = Some("custom agent name is empty");
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("Refreshing agent registry…"), "{text}");
+    assert!(text.contains("custom agent name is empty"), "{text}");
+    for node in &nodes {
+        assert_new_control_tooltips(node);
+    }
+}
+
+#[test]
+fn renders_custom_agent_form_and_errors() {
+    let s = sample_session();
+    let draft = SettingsDraft::from_config(&crate::config::PluginConfig::default());
+    let form = crate::chat::CustomAgentDraft {
+        editing_id: Some("custom:demo".into()),
+        name: "Demo".into(),
+        command: "/opt/agent".into(),
+        args: "--acp\n--verbose".into(),
+    };
+    let mut opts = base_opts("m", UiLocale::Zh);
+    opts.settings_mode = true;
+    opts.settings_tab = 3;
+    opts.settings_draft = Some(&draft);
+    opts.custom_agent_draft = Some(&form);
+    opts.custom_agents_error = Some("custom agent already exists: custom:demo");
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("acp_custom_form"), "{text}");
+    assert!(text.contains("编辑自定义 Agent（custom:demo）"), "{text}");
+    assert!(text.contains("\"id\":\"acp_custom_name\""), "{text}");
+    assert!(text.contains("\"value\":\"Demo\""), "{text}");
+    assert!(text.contains("\"id\":\"acp_custom_command\""), "{text}");
+    assert!(text.contains("\"value\":\"/opt/agent\""), "{text}");
+    assert!(text.contains("\"id\":\"acp_custom_args\""), "{text}");
+    assert!(text.contains("\"multiline\":true"), "{text}");
+    assert!(text.contains("--acp\\n--verbose"), "{text}");
+    assert!(text.contains("acp_custom_save"), "{text}");
+    assert!(text.contains("acp_custom_cancel"), "{text}");
+    assert!(!text.contains("acp_custom_new"), "{text}");
+    assert!(
+        text.contains("custom agent already exists: custom:demo"),
+        "{text}"
+    );
+    for node in &nodes {
+        assert_new_control_tooltips(node);
+    }
+
+    let add_form = crate::chat::CustomAgentDraft::default();
+    opts.locale = UiLocale::En;
+    opts.custom_agent_draft = Some(&add_form);
+    opts.custom_agents_error = None;
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("Add custom agent"), "{text}");
+    assert!(text.contains("acp_custom_form"), "{text}");
+}
+

@@ -524,6 +524,35 @@ impl ModelPickerState {
     }
 }
 
+/// One registry or custom ACP agent shown in the settings Agent registry section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    /// Source kind: `binary`, `npm`, `custom` or `unknown`.
+    pub source_kind: String,
+    /// Source detail (archive URL, npm package or custom command).
+    pub source_detail: String,
+    /// Command line preview used by install confirmation.
+    pub command: String,
+    /// Readiness key: `cached`, `on_path`, `downloads`, `needs_node`, `unsupported`.
+    pub readiness: String,
+    pub custom: bool,
+}
+
+/// Editable custom agent form draft shown in settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomAgentDraft {
+    /// Existing custom agent id when editing, `None` when adding.
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub command: String,
+    /// One argument per line.
+    pub args: String,
+}
+
 /// One follow-up message queued while an ACP turn is running.
 #[derive(Debug, Clone)]
 pub struct AcpQueuedMessage {
@@ -710,6 +739,22 @@ pub struct ChatRuntime {
     pub pending_models_profile: Option<String>,
     pub connection_test: Option<ConnectionTest>,
     pub connection_test_seq: u64,
+    /// Registry/custom ACP agents available beyond the built-in presets.
+    pub agent_catalog: Vec<AgentCatalogEntry>,
+    /// True while an agent registry refresh is running.
+    pub agents_loading: bool,
+    /// Last registry refresh or install error shown in the Agent registry section.
+    pub agents_error: Option<String>,
+    /// Catalog agent id waiting for install confirmation.
+    pub agents_install_confirm: Option<String>,
+    /// Catalog agent id currently installing/updating.
+    pub agents_installing: Option<String>,
+    /// Latest install progress message.
+    pub agents_install_progress: Option<String>,
+    /// Custom agent add/edit form draft.
+    pub custom_agent_draft: Option<CustomAgentDraft>,
+    /// Last custom agent CRUD error shown in the Agent registry section.
+    pub custom_agents_error: Option<String>,
     /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
     pub mcp_tools: Vec<crate::mcp::McpTool>,
     /// MCP prompt templates advertised by connected servers (server name, prompt).
@@ -753,6 +798,14 @@ impl Default for ChatRuntime {
             pending_models_profile: None,
             connection_test: None,
             connection_test_seq: 0,
+            agent_catalog: Vec::new(),
+            agents_loading: false,
+            agents_error: None,
+            agents_install_confirm: None,
+            agents_installing: None,
+            agents_install_progress: None,
+            custom_agent_draft: None,
+            custom_agents_error: None,
             mcp_tools: Vec::new(),
             mcp_prompts: Vec::new(),
             mcp_connections: Vec::new(),

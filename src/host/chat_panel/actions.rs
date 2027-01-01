@@ -288,6 +288,13 @@ impl Engine {
         if dedupe && self.chat_action_recent(id) {
             return;
         }
+        if (id.starts_with("acp_agent_")
+            || id.starts_with("acp_agents_")
+            || id.starts_with("acp_custom_"))
+            && self.handle_agent_catalog_action(id)
+        {
+            return;
+        }
         if matches!(
             id,
             "clear" | "history" | "settings" | "new" | "session_tab_new"
@@ -365,6 +372,9 @@ impl Engine {
                     self.chat.settings_mode = false;
                     self.chat.log_view = None;
                     self.chat.session.notice = None;
+                    self.chat.custom_agent_draft = None;
+                    self.chat.custom_agents_error = None;
+                    self.chat.agents_install_confirm = None;
                 } else {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
@@ -378,6 +388,9 @@ impl Engine {
                     self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
                     self.chat.session.notice = None;
                     self.chat.session.last_error = None;
+                    self.chat.custom_agent_draft = None;
+                    self.chat.custom_agents_error = None;
+                    self.chat.agents_install_confirm = None;
                 }
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
@@ -389,6 +402,9 @@ impl Engine {
                 self.chat.log_view = None;
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
+                self.chat.custom_agent_draft = None;
+                self.chat.custom_agents_error = None;
+                self.chat.agents_install_confirm = None;
                 self.chat.session.notice = None;
                 self.render_chat_full();
             }

@@ -412,6 +412,130 @@ impl Agents {
         .await
     }
 
+    /// Prepares a custom or cached registry agent without network access or installation.
+    /// Used by the synchronous ACP launch path after the cached catalog has been loaded.
+    pub fn prepare_cached(
+        &self,
+        agent_id: &str,
+        context: &PrepareContext,
+    ) -> Result<Launch, PrepareError> {
+        let mut launch = if is_custom_id(agent_id) {
+            let custom = self
+                .customs
+                .get(agent_id)
+                .map_err(|error| PrepareError::Failed(error.to_string()))?
+                .ok_or_else(|| {
+                    PrepareError::Failed(format!("custom agent not found: {agent_id}"))
+                })?;
+            let mut launch = custom.to_launch();
+            launch.program = resolve_command(&launch.program);
+            launch
+        } else {
+            let registry = self.registry.cached().ok_or_else(|| {
+                PrepareError::Failed(
+                    "agent registry cache is unavailable; refresh agents in Settings → Agent & context"
+                        .to_owned(),
+                )
+            })?;
+            let agent = registry.agent(agent_id).ok_or_else(|| {
+                PrepareError::Failed(format!(
+                    "agent not found in registry cache: {agent_id} (refresh agents in settings)"
+                ))
+            })?;
+            self.prepare_cached_registry_agent(agent)?
+        };
+        merge_settings_env(&mut launch, &context.settings)?;
+        Ok(launch)
+    }
+
+    fn prepare_cached_registry_agent(
+        &self,
+        agent: &RegistryAgent,
+    ) -> Result<Launch, PrepareError> {
+        let target = Target::current();
+        let install_root = self.paths.install_root();
+        match distribution::source_for(agent, &target) {
+            Source::Binary { folder, .. } => {
+                let binary = target.binary(&agent.distribution).ok_or_else(|| {
+                    PrepareError::Failed(format!(
+                        "{} has no binary for {}-{}",
+                        agent.name, target.os, target.arch
+                    ))
+                })?;
+                if let Some(launch) = install::binary_launch(&install_root.join(&folder), binary) {
+                    return Ok(launch);
+                }
+                if let Some(program) = readiness::find_program_in_dirs(
+                    distribution::program_name(&agent.id, &binary.cmd),
+                    &readiness::path_folders(),
+                ) {
+                    return Ok(Launch {
+                        program: program.to_string_lossy().into_owned(),
+                        args: binary.args.clone(),
+                        env: binary
+                            .env
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                        raw_args: Vec::new(),
+                    });
+                }
+                if binary.checksum().is_none() && agent.distribution.npx.is_none() {
+                    return Err(PrepareError::Failed(format!(
+                        "{} has no valid sha256 checksum",
+                        agent.name
+                    )));
+                }
+                Err(PrepareError::NeedsInstall)
+            }
+            Source::Npm { folder, .. } => {
+                let npx = agent.distribution.npx.as_ref().ok_or_else(|| {
+                    PrepareError::Failed(format!("{} has no npm distribution", agent.name))
+                })?;
+                let pinned = distribution::pin_package(&npx.package, &agent.version)
+                    .map_err(PrepareError::Failed)?;
+                if let Some(launch) =
+                    install::npm_launch(&install_root.join(&folder), &pinned.name, npx)
+                {
+                    return Ok(launch);
+                }
+                if let Some(program) =
+                    readiness::installed_npm_program(&pinned.spec, &readiness::path_folders())
+                {
+                    return Ok(Launch {
+                        program: program.to_string_lossy().into_owned(),
+                        args: npx.args.clone(),
+                        env: npx
+                            .env
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                        raw_args: Vec::new(),
+                    });
+                }
+                if NodeTools::detect().available() {
+                    Err(PrepareError::NeedsInstall)
+                } else {
+                    Err(PrepareError::Failed(format!(
+                        "{} requires Node.js and npm; install Node or add it to PATH",
+                        agent.name
+                    )))
+                }
+            }
+            Source::Unknown if agent.distribution.uvx.is_some() => Err(PrepareError::Failed(
+                format!("{} uses uvx, which is not supported", agent.name),
+            )),
+            Source::Unknown => Err(PrepareError::Failed(format!(
+                "{} has no supported distribution for {}-{}",
+                agent.name, target.os, target.arch
+            ))),
+            Source::Custom { .. } => Err(PrepareError::Failed(format!(
+                "{} has an invalid custom source",
+                agent.name
+            ))),
+        }
+    }
+
     async fn prepare_inner(
         &self,
         agent_id: &str,

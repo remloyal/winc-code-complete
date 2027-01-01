@@ -22,6 +22,7 @@ impl Engine {
             cache: CompletionCache::new(64),
             config: PluginConfig::default(),
             raw_settings: Value::Null,
+            agents: std::sync::Arc::new(crate::agents::Agents::default()),
             panel_settings: SavedPanelSettings::load(),
             api_key_setting: Provider::DeepSeek.api_key_secret_key().map(str::to_owned),
             api_key: None,
@@ -61,6 +62,7 @@ impl Engine {
         if let Some(saved) = &engine.panel_settings {
             engine.chat.mcp_disabled = saved.mcp_disabled.clone().unwrap_or_default();
         }
+        engine.chat.agent_catalog = engine.cached_agent_catalog();
         engine.restore_tabs_state();
         engine
     }
