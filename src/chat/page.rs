@@ -98,6 +98,14 @@ pub struct AcpMenuView {
     pub sessions_next: Option<String>,
 }
 
+/// One connected MCP server shown in the Agent & context settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpServerView {
+    pub name: String,
+    pub tools: usize,
+    pub prompts: usize,
+}
+
 /// Action selected from the top-right `+` menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewMenuAction {
@@ -370,6 +378,10 @@ pub struct ChatViewOptions<'a> {
     pub todo_items: &'a [TodoItem],
     /// Background terminals started by `run_background_command` (`id`, command).
     pub background_terminals: &'a [(u64, String)],
+    /// Exit labels reported for background terminals (`id` -> `exit 0` / `signal 9`).
+    pub background_terminal_exits: &'a HashMap<u64, String>,
+    /// Connected MCP servers and their tool/prompt counts (settings view).
+    pub mcp_servers: &'a [McpServerView],
     /// Optional per-model pricing overrides loaded from `.winc-complete/pricing.json`.
     pub pricing_overrides: &'a HashMap<String, ModelPrice>,
     /// Header/menu snapshot for the ACP backend.
@@ -487,6 +499,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.edited_paths,
             opts.todo_items,
             opts.background_terminals,
+            opts.background_terminal_exits,
             opts.model_label,
             opts.pricing_overrides,
         )
@@ -2027,6 +2040,72 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
             UiLocale::Zh => "发送消息且未手动附加上下文时，自动附带当前编辑器选区或文件",
         }
     }));
+    agent.push(json!({
+        "type": "checkbox",
+        "id": "set_auto_title",
+        "label": match locale {
+            UiLocale::En => "Auto-generate conversation titles with the chat model",
+            UiLocale::Zh => "使用对话模型自动生成会话标题",
+        },
+        "value": draft.auto_title,
+        "tooltip": match locale {
+            UiLocale::En => "After the first assistant reply in a conversation, ask the chat model for a short title (uses a small extra request; manual renames are kept)",
+            UiLocale::Zh => "对话首次回复后调用对话模型生成简短标题（会产生一次很小的额外请求；手动重命名不会被覆盖）",
+        }
+    }));
+    let mcp_status = if opts.mcp_servers.is_empty() {
+        match locale {
+            UiLocale::En => {
+                "No MCP servers connected. Add .winc-complete/mcp.json in the workspace.".to_owned()
+            }
+            UiLocale::Zh => {
+                "未连接 MCP 服务器。可在工作区创建 .winc-complete/mcp.json。".to_owned()
+            }
+        }
+    } else {
+        opts.mcp_servers
+            .iter()
+            .map(|server| match locale {
+                UiLocale::En => format!(
+                    "{} · {} tool(s) · {} prompt(s)",
+                    server.name, server.tools, server.prompts
+                ),
+                UiLocale::Zh => format!(
+                    "{} · {} 个工具 · {} 个提示词",
+                    server.name, server.tools, server.prompts
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    agent.push(field_group(
+        match locale {
+            UiLocale::En => "MCP servers",
+            UiLocale::Zh => "MCP 服务器",
+        },
+        json!({
+            "type": "box",
+            "gap": 4,
+            "children": [
+                muted_text(&mcp_status),
+                button(
+                    "mcp_refresh",
+                    match locale {
+                        UiLocale::En => "Refresh MCP",
+                        UiLocale::Zh => "刷新 MCP",
+                    },
+                    false,
+                    true,
+                    false,
+                    match locale {
+                        UiLocale::En => "Reconnect workspace MCP servers and reload tools/prompts (editing mcp.json also auto-refreshes)",
+                        UiLocale::Zh => "重新连接工作区 MCP 服务器并重新加载工具/提示词（修改 mcp.json 也会自动刷新）",
+                    },
+                )
+            ]
+        }),
+        None,
+    ));
     agent.push(field_group(
         match locale {
             UiLocale::En => "Context window override (tokens)",
@@ -2247,7 +2326,11 @@ fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
     }))
 }
 
-fn background_terminals_card(terminals: &[(u64, String)], locale: UiLocale) -> Option<Value> {
+fn background_terminals_card(
+    terminals: &[(u64, String)],
+    exits: &HashMap<u64, String>,
+    locale: UiLocale,
+) -> Option<Value> {
     if terminals.is_empty() {
         return None;
     }
@@ -2269,11 +2352,15 @@ fn background_terminals_card(terminals: &[(u64, String)], locale: UiLocale) -> O
     };
     let mut children = vec![bold_text(&format!("{title} ({})", terminals.len()))];
     for (id, command) in terminals.iter().take(8) {
+        let status = exits
+            .get(id)
+            .map(|exit| format!(" ({exit})"))
+            .unwrap_or_default();
         children.push(json!({
             "type": "text",
             "mono": true,
             "muted": true,
-            "text": clip_chars(&format!("#{id} {command}"), 160)
+            "text": clip_chars(&format!("#{id} {command}{status}"), 180)
         }));
         let show_tip = match locale {
             UiLocale::En => format!("Show terminal #{id}"),
@@ -2354,6 +2441,7 @@ fn build_chat(
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
     background_terminals: &[(u64, String)],
+    background_terminal_exits: &HashMap<u64, String>,
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
 ) -> Value {
@@ -2365,7 +2453,9 @@ fn build_chat(
     if let Some(card) = todo_card(todo_items, locale) {
         children.push(card);
     }
-    if let Some(card) = background_terminals_card(background_terminals, locale) {
+    if let Some(card) =
+        background_terminals_card(background_terminals, background_terminal_exits, locale)
+    {
         children.push(card);
     }
     let current = session.current();
@@ -2881,6 +2971,7 @@ pub fn chat_root_node(
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
     background_terminals: &[(u64, String)],
+    background_terminal_exits: &HashMap<u64, String>,
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
 ) -> Value {
@@ -2892,6 +2983,7 @@ pub fn chat_root_node(
         edited_paths,
         todo_items,
         background_terminals,
+        background_terminal_exits,
         model_label,
         pricing_overrides,
     )
@@ -3873,6 +3965,8 @@ mod tests {
 
     static EMPTY_PRICING: std::sync::LazyLock<HashMap<String, ModelPrice>> =
         std::sync::LazyLock::new(HashMap::new);
+    static EMPTY_TERMINAL_EXITS: std::sync::LazyLock<HashMap<u64, String>> =
+        std::sync::LazyLock::new(HashMap::new);
 
     fn sample_session() -> ChatSession {
         let mut s = ChatSession::load(std::env::temp_dir().join("winc_complete_page_test.json"));
@@ -3908,6 +4002,8 @@ mod tests {
             connection_test: None,
             todo_items: &[],
             background_terminals: &[],
+            background_terminal_exits: &EMPTY_TERMINAL_EXITS,
+            mcp_servers: &[],
             pricing_overrides: &EMPTY_PRICING,
             acp_menu: None,
             workspace_root: None,
@@ -4135,8 +4231,11 @@ mod tests {
         };
         assert!(text.contains("set_backend"));
         assert!(text.contains("set_auto_context"));
+        assert!(text.contains("set_auto_title"));
         assert!(text.contains("set_acp_agent"));
         assert!(text.contains("set_acp_command"));
+        assert!(text.contains("mcp_refresh"));
+        assert!(text.contains("未连接 MCP 服务器"));
         assert!(text.contains("正在使用页面设置"));
 
         let error = ConnectionTest::Error("HTTP 401: bad key".into());

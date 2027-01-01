@@ -217,13 +217,13 @@ fn program_on_path(name: &str) -> bool {
         return false;
     };
     std::env::split_paths(&path).any(|dir| {
-        if dir.join(name).is_file() {
-            return true;
-        }
-        cfg!(windows)
-            && ["exe", "cmd", "bat", "com"]
+        if cfg!(windows) {
+            ["exe", "cmd", "bat", "com"]
                 .iter()
                 .any(|ext| dir.join(format!("{name}.{ext}")).is_file())
+        } else {
+            dir.join(name).is_file()
+        }
     })
 }
 
@@ -288,6 +288,8 @@ pub struct PluginConfig {
     pub rules_file: String,
     /// Automatically attach the active editor selection/file when sending without context.
     pub auto_context: bool,
+    /// Generate a short conversation title with the chat model after the first reply.
+    pub auto_title: bool,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
     /// Agent mode backend: built-in tool loop or external ACP agent.
@@ -337,6 +339,7 @@ impl Default for PluginConfig {
             chat_model: String::new(),
             rules_file: String::new(),
             auto_context: true,
+            auto_title: true,
             approval_policy: ApprovalPolicy::Ask,
             agent_backend: AgentBackend::Builtin,
             acp_agent: "claude".to_owned(),
@@ -466,6 +469,9 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("autoContext").and_then(Value::as_bool) {
             cfg.auto_context = v;
+        }
+        if let Some(v) = obj.get("autoTitle").and_then(Value::as_bool) {
+            cfg.auto_title = v;
         }
         if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
             cfg.approval_policy = ApprovalPolicy::parse(v);
@@ -887,6 +893,8 @@ mod tests {
         );
         assert!(PluginConfig::default().auto_context);
         assert!(!PluginConfig::from_settings(&json!({ "autoContext": false })).auto_context);
+        assert!(PluginConfig::default().auto_title);
+        assert!(!PluginConfig::from_settings(&json!({ "autoTitle": false })).auto_title);
     }
 
     #[test]

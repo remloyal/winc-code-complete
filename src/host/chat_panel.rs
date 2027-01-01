@@ -129,6 +129,9 @@ impl Engine {
                     self.chat.agent_in_flight.clear();
                     self.chat.pending_approval = None;
                     self.render_chat_full();
+                    if ok {
+                        self.maybe_start_title_generation(conv_id);
+                    }
                 }
                 Err(err) => {
                     let formatted = self.format_chat_error(&err);
@@ -161,6 +164,121 @@ impl Engine {
             self.chat.pending_apply_target = None;
         }
         self.render_chat_full();
+        if ok {
+            self.maybe_start_title_generation(conv_id);
+        }
+    }
+
+    fn maybe_start_title_generation(&mut self, conv_id: u64) {
+        if !self.config.auto_title {
+            return;
+        }
+        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+            return;
+        }
+        let Some((old_title, first_user)) = self
+            .chat
+            .session
+            .conversations
+            .iter()
+            .find(|conv| conv.id == conv_id)
+            .and_then(|conv| {
+                let mut users = conv
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == "user");
+                let first = users.next()?;
+                if users.next().is_some() {
+                    return None;
+                }
+                Some((conv.title.clone(), first.content.clone()))
+            })
+        else {
+            return;
+        };
+        if old_title != crate::chat::session::title_from_user_text(&first_user) {
+            return;
+        }
+        let cfg = ChatModelConfig::resolve(&self.config);
+        if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+            return;
+        }
+        let messages = crate::chat::title::build_title_messages(&first_user);
+        self.chat.title_generation = self.chat.title_generation.wrapping_add(1);
+        let generation = self.chat.title_generation;
+        match cfg.api_key_secret.clone() {
+            Some(key_name) => {
+                let id = self.alloc_id();
+                self.pending.insert(
+                    id,
+                    PendingRpcEntry {
+                        sent_at: Instant::now(),
+                        request: PendingRpcRequest::ChatTitleGetSecret {
+                            conversation_id: conv_id,
+                            generation,
+                            old_title,
+                            cfg,
+                            messages,
+                        },
+                    },
+                );
+                self.rpc.get_secret(id, &key_name);
+            }
+            None => {
+                self.spawn_title_task(conv_id, generation, old_title, cfg, String::new(), messages)
+            }
+        }
+    }
+
+    fn spawn_title_task(
+        &mut self,
+        conversation_id: u64,
+        generation: u64,
+        old_title: String,
+        cfg: ChatModelConfig,
+        key: String,
+        messages: Vec<ChatMessage>,
+    ) {
+        let Some(client) = self.chat_client.clone() else {
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .generate_title(&cfg, &key, &messages)
+                .await
+                .map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
+            let _ = tx.send(WorkerEvent::ChatTitle {
+                conversation_id,
+                generation,
+                old_title,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn chat_title_event(
+        &mut self,
+        conversation_id: u64,
+        generation: u64,
+        old_title: String,
+        result: Result<String, String>,
+    ) {
+        if generation != self.chat.title_generation {
+            return;
+        }
+        if let Ok(raw) = result {
+            if let Some(title) = crate::chat::title::clean_title(&raw) {
+                if self
+                    .chat
+                    .session
+                    .set_generated_title(conversation_id, &old_title, &title)
+                    && self.chat.open
+                {
+                    self.render_chat_full();
+                }
+            }
+        }
     }
 
     pub fn chat_next_wake_deadline(&self) -> Option<Instant> {
@@ -433,6 +551,27 @@ impl Engine {
                 } else {
                     self.spawn_connection_test(seq, cfg, key);
                 }
+            }
+            PendingRpcRequest::ChatTitleGetSecret {
+                conversation_id,
+                generation,
+                old_title,
+                cfg,
+                messages,
+            } => {
+                if generation != self.chat.title_generation {
+                    return;
+                }
+                let key = msg
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cfg.provider.requires_api_key() && key.trim().is_empty() {
+                    return;
+                }
+                self.spawn_title_task(conversation_id, generation, old_title, cfg, key, messages);
             }
             PendingRpcRequest::ChatProfileModelsGetSecret { profile_id, cfg } => {
                 if !self.chat.settings_mode {
@@ -874,7 +1013,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.session.new_conversation();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -892,7 +1031,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.session.clear_current();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -983,13 +1122,22 @@ impl Engine {
                 self.chat.todo_items.clear();
                 self.render_chat_full();
             }
+            "mcp_refresh" => {
+                self.refresh_mcp();
+                self.chat.mcp_refresh_notice = true;
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Refreshing MCP servers…".to_owned(),
+                    UiLocale::Zh => "正在刷新 MCP 服务器…".to_owned(),
+                });
+                self.render_chat_full();
+            }
             "mode" => {
                 if busy {
                     return;
                 }
                 self.chat_reset_acp();
                 self.chat.agent_mode = !self.chat.agent_mode;
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;
                 self.chat.session.notice = None;
@@ -1248,7 +1396,7 @@ impl Engine {
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
                         self.chat_reset_acp();
                         self.chat.session.switch_conversation(conv_id);
-                        self.chat.background_terminals.clear();
+                        self.clear_background_terminals();
                         self.chat.agent_always_allow.clear();
                         self.chat.history_mode = false;
                         self.chat.settings_mode = false;
@@ -1474,6 +1622,9 @@ impl Engine {
             "set_auto_context" => {
                 self.chat.settings_draft.auto_context = value.as_bool().unwrap_or(false);
             }
+            "set_auto_title" => {
+                self.chat.settings_draft.auto_title = value.as_bool().unwrap_or(false);
+            }
             "set_terminal_context" => {
                 self.chat.settings_draft.terminal_context = value.as_bool().unwrap_or(false);
             }
@@ -1678,7 +1829,7 @@ impl Engine {
                 }
                 self.chat_reset_acp();
                 self.chat.session.new_conversation();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -1694,7 +1845,7 @@ impl Engine {
                 self.chat_reset_acp();
                 self.chat.agent_mode = true;
                 self.chat.session.new_conversation();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -1723,7 +1874,7 @@ impl Engine {
                     return;
                 }
                 self.chat.agent_always_allow.clear();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
                 self.chat.agent_mode = true;
@@ -2068,7 +2219,7 @@ impl Engine {
         }
         if self.chat.session.branch_from_message(idx).is_some() {
             self.chat_reset_acp();
-            self.chat.background_terminals.clear();
+            self.clear_background_terminals();
             self.chat.agent_always_allow.clear();
             self.chat.history_mode = false;
             self.chat.settings_mode = false;
@@ -3072,7 +3223,7 @@ impl Engine {
                 self.panel_settings = None;
                 self.rebuild_config_with_overrides();
                 self.chat_reset_acp();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
@@ -3278,7 +3429,7 @@ impl Engine {
                 self.chat_reset_acp();
                 self.chat.agent_mode = true;
                 self.chat.session.new_conversation();
-                self.chat.background_terminals.clear();
+                self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.history_mode = false;
                 self.chat.settings_mode = false;
@@ -3427,7 +3578,7 @@ impl Engine {
             Some((pending.summary.clone(), pending.detail.clone()))
         } else {
             self.chat.pending_approval.as_ref().map(|p| {
-                let detail = tools::approval_details(&p.call.name, &p.args);
+                let detail = self.agent_approval_details(&p.call.name, &p.args);
                 (p.summary.clone(), detail)
             })
         };
@@ -3456,6 +3607,7 @@ impl Engine {
                 .unwrap_or_else(|| std::path::Path::new("")),
         );
         let acp_menu = self.acp_menu_view();
+        let mcp_servers = self.mcp_server_views();
         let acp_agent_mode =
             self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
         let reasoning_levels = if acp_agent_mode {
@@ -3497,6 +3649,8 @@ impl Engine {
             connection_test,
             todo_items: &self.chat.todo_items,
             background_terminals: &self.chat.background_terminals,
+            background_terminal_exits: &self.chat.background_terminal_exits,
+            mcp_servers: &mcp_servers,
             pricing_overrides: &pricing_overrides,
             acp_menu: Some(&acp_menu),
             workspace_root: self.workspace_root.as_deref(),
@@ -3527,7 +3681,7 @@ impl Engine {
             Some((pending.summary.clone(), pending.detail.clone()))
         } else {
             self.chat.pending_approval.as_ref().map(|p| {
-                let detail = tools::approval_details(&p.call.name, &p.args);
+                let detail = self.agent_approval_details(&p.call.name, &p.args);
                 (p.summary.clone(), detail)
             })
         };
@@ -3547,6 +3701,7 @@ impl Engine {
             &self.chat.edited_paths,
             &self.chat.todo_items,
             &self.chat.background_terminals,
+            &self.chat.background_terminal_exits,
             &label,
             &pricing_overrides,
         );
@@ -4908,7 +5063,8 @@ impl Engine {
                     .always_allow_tools
                     .iter()
                     .any(|name| name == &call.name)
-                && !self.config.approval_policy.allows(&call.name)
+                && (tools::always_requires_approval(&call.name)
+                    || !self.config.approval_policy.allows(&call.name))
             {
                 if !self.chat.agent_in_flight.is_empty() {
                     return;
@@ -5073,18 +5229,20 @@ impl Engine {
                     Vec::new()
                 }
             };
-            if configs.is_empty() {
-                return;
-            }
-            let (connections, tools) = crate::mcp::connect_servers(&configs, &root);
-            let mut prompts = Vec::new();
-            for (server, connection) in &connections {
-                if let Ok(list) = connection.list_prompts() {
-                    for prompt in list {
-                        prompts.push((server.clone(), prompt));
+            let (connections, tools, prompts) = if configs.is_empty() {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                let (connections, tools) = crate::mcp::connect_servers(&configs, &root);
+                let mut prompts = Vec::new();
+                for (server, connection) in &connections {
+                    if let Ok(list) = connection.list_prompts() {
+                        for prompt in list {
+                            prompts.push((server.clone(), prompt));
+                        }
                     }
                 }
-            }
+                (connections, tools, prompts)
+            };
             let _ = tx.send(WorkerEvent::McpReady {
                 generation,
                 connections,
@@ -5097,6 +5255,7 @@ impl Engine {
     pub(super) fn stop_mcp(&mut self) {
         self.chat.mcp_generation = self.chat.mcp_generation.wrapping_add(1);
         self.mcp_poll_at = None;
+        self.chat.mcp_refresh_notice = false;
         self.chat.mcp_tools.clear();
         self.chat.mcp_prompts.clear();
         self.chat.mcp_prompt_lookup = None;
@@ -5104,6 +5263,32 @@ impl Engine {
         for (_, connection) in self.chat.mcp_connections.drain(..) {
             connection.stop();
         }
+    }
+
+    fn mcp_server_views(&self) -> Vec<page::McpServerView> {
+        self.chat
+            .mcp_connections
+            .iter()
+            .map(|(name, _)| {
+                let tools = self
+                    .chat
+                    .mcp_tools
+                    .iter()
+                    .filter(|tool| tool.server.as_str() == name.as_str())
+                    .count();
+                let prompts = self
+                    .chat
+                    .mcp_prompts
+                    .iter()
+                    .filter(|(server, _)| server == name)
+                    .count();
+                page::McpServerView {
+                    name: name.clone(),
+                    tools,
+                    prompts,
+                }
+            })
+            .collect()
     }
 
     pub(super) fn poll_mcp_changes(&mut self) {
@@ -5133,6 +5318,9 @@ impl Engine {
             }
             return;
         }
+        let servers = connections.len();
+        let tool_count = tools.len();
+        let prompt_count = prompts.len();
         self.chat.mcp_connections = connections;
         self.chat.mcp_tools = tools;
         self.chat.mcp_prompts = prompts;
@@ -5141,10 +5329,25 @@ impl Engine {
             .then(|| Instant::now() + Duration::from_secs(2));
         log_debug!(
             "mcp ready: {} servers, {} tools, {} prompts",
-            self.chat.mcp_connections.len(),
-            self.chat.mcp_tools.len(),
-            self.chat.mcp_prompts.len()
+            servers,
+            tool_count,
+            prompt_count
         );
+        let refresh_notice = self.chat.mcp_refresh_notice;
+        self.chat.mcp_refresh_notice = false;
+        if refresh_notice {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "MCP refreshed: {servers} server(s), {tool_count} tool(s), {prompt_count} prompt(s)."
+                ),
+                UiLocale::Zh => format!(
+                    "MCP 已刷新：{servers} 个服务器、{tool_count} 个工具、{prompt_count} 个提示词。"
+                ),
+            });
+        }
+        if self.chat.open && (self.chat.settings_mode || refresh_notice) {
+            self.render_chat_full();
+        }
     }
 
     fn execute_mcp_tool(&mut self, call: ToolCall, args: Value) {
@@ -5893,6 +6096,42 @@ impl Engine {
             .request(id, "winc/sendKeys", json!({ "keys": keys }));
     }
 
+    /// Approval card detail with extra size/existing-destination context for destructive tools.
+    fn agent_approval_details(&self, name: &str, args: &Value) -> String {
+        let mut detail = tools::approval_details(name, args);
+        if !matches!(name, "delete_file" | "move_file") {
+            return detail;
+        }
+        let Some(root) = self.workspace_root.as_deref() else {
+            return detail;
+        };
+        let path_arg = args.get("path").and_then(Value::as_str).unwrap_or("");
+        if let Ok(path) = tools::resolve_path(root, path_arg) {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.is_file() {
+                    detail.push_str(&format!("\nsource size: {} bytes", meta.len()));
+                }
+            }
+        }
+        if name == "move_file" {
+            let to_arg = args.get("to").and_then(Value::as_str).unwrap_or("");
+            if let Ok(dest) = tools::resolve_path(root, to_arg) {
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    if meta.is_file() {
+                        detail.push_str(&format!(
+                            "\ndestination exists ({} bytes) — overwrite = {}",
+                            meta.len(),
+                            args.get("overwrite")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        ));
+                    }
+                }
+            }
+        }
+        detail
+    }
+
     fn execute_delete_move_tool(&mut self, call: ToolCall, args: Value) {
         self.sensitive.refresh();
         let Some(root) = self.workspace_root.clone() else {
@@ -6226,6 +6465,29 @@ impl Engine {
         self.rpc.request(id, "winc/run", params);
     }
 
+    /// Closes all tracked background terminals and clears their card/status state.
+    pub(super) fn clear_background_terminals(&mut self) {
+        let ids: Vec<u64> = self
+            .chat
+            .background_terminals
+            .drain(..)
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
+        }
+        self.chat.background_terminal_exits.clear();
+    }
+
     fn background_terminal_control(&mut self, id: u64, action: BackgroundTerminalAction) {
         if !self
             .chat
@@ -6285,6 +6547,7 @@ impl Engine {
                     self.chat
                         .background_terminals
                         .retain(|(terminal_id, _)| *terminal_id != id);
+                    self.chat.background_terminal_exits.remove(&id);
                     match self.locale {
                         UiLocale::En => format!("Closed terminal #{id}."),
                         UiLocale::Zh => format!("已关闭终端 #{id}。"),

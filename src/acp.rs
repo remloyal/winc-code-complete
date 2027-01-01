@@ -1429,6 +1429,9 @@ pub fn run_mock_agent() {
     let mut authenticated = std::env::var("WINC_ACP_MOCK_AUTH_REQUIRED")
         .map(|value| value != "1" && !value.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let fail_control = std::env::var("WINC_ACP_MOCK_FAIL_CONTROL")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut next_id = 100u64;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -1490,6 +1493,11 @@ pub fn run_mock_agent() {
             }
             "session/set_mode" => {
                 log(&format!("set_mode: {params}"));
+                if fail_control {
+                    log("set_mode failed");
+                    error_reply(&mut out, &id, -32000, "Mock control request failed");
+                    continue;
+                }
                 if let Some(mode) = params.get("modeId").and_then(Value::as_str) {
                     mode_current = mode.to_owned();
                 }
@@ -1502,6 +1510,11 @@ pub fn run_mock_agent() {
             }
             "session/set_config_option" => {
                 log(&format!("set_config_option: {params}"));
+                if fail_control {
+                    log("set_config_option failed");
+                    error_reply(&mut out, &id, -32000, "Mock control request failed");
+                    continue;
+                }
                 if let (Some(config_id), Some(value)) = (
                     params.get("configId").and_then(Value::as_str),
                     params.get("value"),

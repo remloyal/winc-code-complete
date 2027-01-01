@@ -389,6 +389,11 @@ pub fn needs_approval(name: &str) -> bool {
     )
 }
 
+/// Destructive file operations always ask for approval (even under the `auto` policy).
+pub fn always_requires_approval(name: &str) -> bool {
+    matches!(name, "delete_file" | "move_file")
+}
+
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -542,11 +547,11 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             str_arg(args, "url")
         ),
         "delete_file" => format!(
-            "Delete {}\nThis removes the file from disk and cannot be undone from the review card.",
+            "Delete {}\nThis removes the file from disk immediately; it cannot be undone from the review card and always requires approval.",
             str_arg(args, "path")
         ),
         "move_file" => format!(
-            "Move {} -> {}\n{}",
+            "Move {} -> {}\n{}\nThis changes files on disk immediately; it cannot be undone from the review card and always requires approval.",
             str_arg(args, "path"),
             str_arg(args, "to"),
             if args
@@ -1590,6 +1595,9 @@ mod tests {
         assert!(needs_approval("fetch_url"));
         assert!(needs_approval("delete_file"));
         assert!(needs_approval("move_file"));
+        assert!(always_requires_approval("delete_file"));
+        assert!(always_requires_approval("move_file"));
+        assert!(!always_requires_approval("edit_file"));
         assert!(needs_approval("run_editor_command"));
         assert!(needs_approval("send_editor_keys"));
         assert!(!needs_approval("update_todo"));

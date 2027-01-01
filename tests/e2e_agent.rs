@@ -48,7 +48,17 @@ impl HostClient {
         }
     }
 
-    async fn send(&mut self, msg: Value) {
+    async fn send(&mut self, mut msg: Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("winc/initialize") {
+            if let Some(settings) = msg
+                .pointer_mut("/params/settings")
+                .and_then(Value::as_object_mut)
+            {
+                settings
+                    .entry("autoTitle".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+        }
         let body = serde_json::to_vec(&msg).unwrap();
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
         self.stdin.write_all(header.as_bytes()).await.unwrap();
@@ -1508,6 +1518,84 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
         "{log}"
     );
 
+    // The watch pattern includes the workspace MCP config, and settings show server status.
+    let watch_req = host
+        .requests
+        .iter()
+        .find(|r| r.get("method").and_then(Value::as_str) == Some("winc/watchFiles"))
+        .expect("watchFiles request");
+    let patterns = serde_json::to_string(&watch_req["params"]["patterns"]).unwrap();
+    assert!(patterns.contains(".winc-complete/mcp.json"), "{patterns}");
+    assert!(patterns.contains(".mcp.json"), "{patterns}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:3" }
+    }))
+    .await;
+    let settings = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("mcp_refresh")
+                && text.contains("mock · 4 tool(s) · 1 prompt(s)")
+        })
+        .await;
+    assert!(settings.to_string().contains("Refresh MCP"), "{settings}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mcp_refresh" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("MCP refreshed: 1 server(s), 4 tool(s)")
+    })
+    .await;
+
+    // Editing mcp.json hot-reloads the MCP servers via winc/filesChanged.
+    let before_lists = fs::read_to_string(&mcp_log)
+        .unwrap_or_default()
+        .matches("method=tools/list")
+        .count();
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/filesChanged",
+        "params": {
+            "files": [root.join(".winc-complete/mcp.json").to_string_lossy()],
+            "rescan": false
+        }
+    }))
+    .await;
+    let mut reloaded = false;
+    for _ in 0..100 {
+        let count = fs::read_to_string(&mcp_log)
+            .unwrap_or_default()
+            .matches("method=tools/list")
+            .count();
+        if count > before_lists {
+            reloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reloaded, "mcp.json change should reconnect MCP servers");
+
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let status = timeout(Duration::from_secs(5), host.child.wait())
@@ -1897,6 +1985,45 @@ async fn e2e_agent_move_and_delete_file_tools() {
         "jsonrpc": "2.0",
         "method": "winc/submit",
         "params": { "page": "chat", "tab": 7, "id": "input", "value": "Move and delete" }
+    }))
+    .await;
+    // Destructive delete/move always ask even under the auto approval policy.
+    let move_approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Allow tool call:")
+                && msg.to_string().contains("move src/b.txt -> src/c.txt")
+                && msg.to_string().contains("tool_allow")
+        })
+        .await;
+    let move_text = move_approval.to_string();
+    assert!(move_text.contains("source size: 4 bytes"), "{move_text}");
+    assert!(
+        move_text.contains("always requires approval"),
+        "{move_text}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow" }
+    }))
+    .await;
+    let delete_approval = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Allow tool call:")
+                && msg.to_string().contains("delete src/a.txt")
+                && msg.to_string().contains("tool_allow")
+        })
+        .await;
+    assert!(
+        delete_approval.to_string().contains("source size: 6 bytes"),
+        "{delete_approval}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "tool_allow" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -2471,6 +2598,19 @@ async fn e2e_agent_background_command_and_terminal_output() {
         .expect("terminalOutput request");
     assert_eq!(out_req["params"]["id"], json!(12));
     assert_eq!(out_req["params"]["limit"], json!(8000));
+
+    // Terminal exit notifications update the card with the exit status.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/terminalExited",
+        "params": { "id": 12, "code": 0 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("#12 echo bg-test (exit 0)")
+    })
+    .await;
 
     // The background commands card can focus, kill and close tracked terminals.
     host.send(json!({

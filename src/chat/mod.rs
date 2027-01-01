@@ -15,6 +15,7 @@ pub mod page;
 pub mod panel_settings;
 pub mod rules;
 pub mod session;
+pub mod title;
 pub mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -297,6 +298,8 @@ pub struct ChatRuntime {
     pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
     pub export_pending: bool,
+    /// Monotonic id for background auto-title requests.
+    pub title_generation: u64,
     /// Pending LSP lookup for `@symbol:` mentions in the next user turn.
     pub symbol_lookup: Option<PendingSymbolLookup>,
     /// Pending embedding retrieval for `@codebase` mentions in the next user turn.
@@ -309,6 +312,8 @@ pub struct ChatRuntime {
     pub winc_terminal_id: Option<u64>,
     /// Background terminals started by `run_background_command`: `(terminal id, command)`.
     pub background_terminals: Vec<(u64, String)>,
+    /// Exit labels for background terminals reported by `winc/terminalExited`.
+    pub background_terminal_exits: HashMap<u64, String>,
     pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
@@ -335,6 +340,8 @@ pub struct ChatRuntime {
     pub mcp_prompts: Vec<(String, crate::mcp::McpPrompt)>,
     pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
     pub mcp_generation: u64,
+    /// True when the last `refresh_mcp` was requested by the user (show completion notice).
+    pub mcp_refresh_notice: bool,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -376,12 +383,14 @@ impl Default for ChatRuntime {
             connection_test: None,
             connection_test_seq: 0,
             export_pending: false,
+            title_generation: 0,
             symbol_lookup: None,
             codebase_lookup: None,
             mcp_prompt_lookup: None,
             next_edit_pending: false,
             winc_terminal_id: None,
             background_terminals: Vec::new(),
+            background_terminal_exits: HashMap::new(),
             last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,
@@ -401,6 +410,7 @@ impl Default for ChatRuntime {
             mcp_prompts: Vec::new(),
             mcp_connections: Vec::new(),
             mcp_generation: 0,
+            mcp_refresh_notice: false,
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,
@@ -419,6 +429,7 @@ pub const MAX_BACKGROUND_TERMINALS: usize = 8;
 impl ChatRuntime {
     /// Records a background terminal, keeping only the most recent entries.
     pub fn track_background_terminal(&mut self, id: u64, command: &str) {
+        self.background_terminal_exits.remove(&id);
         self.background_terminals.push((id, command.to_owned()));
         if self.background_terminals.len() > MAX_BACKGROUND_TERMINALS {
             let excess = self.background_terminals.len() - MAX_BACKGROUND_TERMINALS;

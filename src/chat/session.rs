@@ -469,6 +469,32 @@ impl ChatSession {
         }
     }
 
+    /// Applies a machine-generated title only when the conversation still has `expected_title`.
+    pub fn set_generated_title(
+        &mut self,
+        conversation_id: u64,
+        expected_title: &str,
+        title: &str,
+    ) -> bool {
+        let title = short_title(title);
+        if title.is_empty() {
+            return false;
+        }
+        let Some(conv) = self
+            .conversations
+            .iter_mut()
+            .find(|conv| conv.id == conversation_id)
+        else {
+            return false;
+        };
+        if conv.title != expected_title {
+            return false;
+        }
+        conv.title = title;
+        self.save();
+        true
+    }
+
     /// Toggles the pinned flag of a conversation; returns the new state.
     pub fn toggle_pin_conversation(&mut self, conversation_id: u64) -> Option<bool> {
         if self.streaming {

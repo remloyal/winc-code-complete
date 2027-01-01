@@ -72,7 +72,17 @@ impl HostClient {
         }
     }
 
-    async fn send(&mut self, msg: Value) {
+    async fn send(&mut self, mut msg: Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("winc/initialize") {
+            if let Some(settings) = msg
+                .pointer_mut("/params/settings")
+                .and_then(Value::as_object_mut)
+            {
+                settings
+                    .entry("autoTitle".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+        }
         if std::env::var_os("CHAT_E2E_TRACE").is_some() {
             let s = msg.to_string();
             eprintln!("HOST-> {}", &s[..s.len().min(250)]);
@@ -4804,6 +4814,144 @@ async fn e2e_chat_mcp_prompts_slash_panel_and_command() {
         .await;
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     let _ = std::fs::remove_dir_all(&root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_chat_auto_generates_conversation_title() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let is_title_request = body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("Generate a concise conversation title"));
+            bodies_srv.lock().await.push(body);
+            let reply = if is_title_request {
+                "Login bug fix"
+            } else {
+                "Fixed the login bug."
+            };
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({ "choices": [{ "delta": { "content": reply } }] })
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("auto_title").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "requests": ["winc/showPage"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "autoTitle": true
+            },
+            "workspace": { "path": "C:\\tmp\\auto-title" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "login bug" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Fixed the login bug.")
+    })
+    .await;
+    // The title event triggers a follow-up render after the background request completes.
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Fixed the login bug.")
+    })
+    .await;
+
+    let history_path = {
+        let text = host.settings_path.to_string_lossy().into_owned();
+        std::path::PathBuf::from(format!("{}.json", text.trim_end_matches(".panel.json")))
+    };
+    let mut title = String::new();
+    for _ in 0..100 {
+        if let Ok(history) = std::fs::read_to_string(&history_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&history) {
+                title = parsed["conversations"][0]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                if title == "Login bug fix" {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(title, "Login bug fix");
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(
+            bodies.len(),
+            2,
+            "expected chat + title requests: {bodies:?}"
+        );
+        assert_eq!(bodies[0]["model"], "mock-chat");
+        let title_text = serde_json::to_string(&bodies[1]).unwrap();
+        assert!(
+            title_text.contains("Generate a concise conversation title"),
+            "{title_text}"
+        );
+        assert_eq!(bodies[1]["max_tokens"], 64, "{}", bodies[1]);
+    }
+
+    let _ = std::fs::remove_file(&history_path);
+    let _ = std::fs::remove_file(&host.settings_path);
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     server.abort();
 }
 

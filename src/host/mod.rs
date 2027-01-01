@@ -138,6 +138,14 @@ enum PendingRpcRequest {
         seq: u64,
         cfg: crate::chat::llm::ChatModelConfig,
     },
+    /// Secret lookup for background conversation title generation.
+    ChatTitleGetSecret {
+        conversation_id: u64,
+        generation: u64,
+        old_title: String,
+        cfg: crate::chat::llm::ChatModelConfig,
+        messages: Vec<crate::chat::session::ChatMessage>,
+    },
     /// Secret lookup for fetching a provider profile's model list (settings draft config).
     ChatProfileModelsGetSecret {
         profile_id: String,
@@ -542,7 +550,11 @@ impl Engine {
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
             if method == "winc/completion" {
                 if let Some(id) = msg.get("id").cloned().filter(|id| !id.is_null()) {
-                    let reply = completion_reply(&params, self.active_ghost.as_ref());
+                    let reply = completion_reply(
+                        &params,
+                        self.active_ghost.as_ref(),
+                        &self.ghost_candidates,
+                    );
                     self.rpc.respond(id, reply);
                     return;
                 }
@@ -583,6 +595,12 @@ impl Engine {
             WorkerEvent::ChatTest { seq, result } => {
                 self.chat_connection_test_event(seq, result);
             }
+            WorkerEvent::ChatTitle {
+                conversation_id,
+                generation,
+                old_title,
+                result,
+            } => self.chat_title_event(conversation_id, generation, old_title, result),
             WorkerEvent::ProfileModels { profile_id, result } => {
                 self.chat_profile_models_event(profile_id, result);
             }
@@ -828,6 +846,24 @@ impl Engine {
                         self.chat.winc_terminal_id = None;
                         self.terminal_poll_at = None;
                     }
+                    if self
+                        .chat
+                        .background_terminals
+                        .iter()
+                        .any(|(terminal_id, _)| *terminal_id == id)
+                    {
+                        let label = if let Some(code) = params.get("code").and_then(Value::as_i64) {
+                            format!("exit {code}")
+                        } else if let Some(signal) = params.get("signal").and_then(Value::as_i64) {
+                            format!("signal {signal}")
+                        } else {
+                            "exited".to_owned()
+                        };
+                        self.chat.background_terminal_exits.insert(id, label);
+                        if self.chat.open {
+                            self.render_chat_full();
+                        }
+                    }
                 }
             }
             "winc/exit" => {
@@ -909,10 +945,13 @@ impl Engine {
     }
 
     fn watch_config_file(&mut self) {
-        let path = self.config.config_file.trim().to_owned();
-        if path.is_empty() {
-            return;
+        let mut patterns = Vec::new();
+        let path = self.config.config_file.trim();
+        if !path.is_empty() {
+            patterns.push(path.to_owned());
         }
+        patterns.push(".winc-complete/mcp.json".to_owned());
+        patterns.push(".mcp.json".to_owned());
         let id = self.alloc_id();
         self.pending.insert(
             id,
@@ -921,7 +960,7 @@ impl Engine {
                 request: PendingRpcRequest::Ignore,
             },
         );
-        self.rpc.watch_files(id, &[path]);
+        self.rpc.watch_files(id, &patterns);
     }
 
     fn on_settings_changed(&mut self, params: &Value) {
@@ -982,6 +1021,7 @@ impl Engine {
         if !behavior_changed {
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
+            self.refresh_mcp();
             return;
         }
         self.cancel_in_flight();
@@ -1002,6 +1042,7 @@ impl Engine {
         self.config = new_cfg;
         self.request_api_key(false, None);
         self.update_status();
+        self.refresh_mcp();
     }
 
     /// Effective config: Winc settings (secrets) + saved panel settings, then the config-file role.
@@ -1149,7 +1190,7 @@ impl Engine {
 
     fn on_workspace_changed(&mut self, params: &Value) {
         self.chat_reset_acp();
-        self.chat.background_terminals.clear();
+        self.clear_background_terminals();
         self.workspace_root = extract_workspace_root(params);
         self.refresh_mcp();
         self.refresh_embeddings_index();
@@ -1554,6 +1595,7 @@ impl Engine {
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
+                | PendingRpcRequest::ChatTitleGetSecret { .. }
                 | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
                 | PendingRpcRequest::ChatGetEditor { .. }
                 | PendingRpcRequest::ChatApplyEdit
@@ -1681,6 +1723,7 @@ impl Engine {
             PendingRpcRequest::Ignore => {}
             PendingRpcRequest::ChatGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
+            | PendingRpcRequest::ChatTitleGetSecret { .. }
             | PendingRpcRequest::ChatProfileModelsGetSecret { .. }
             | PendingRpcRequest::ChatGetEditor { .. }
             | PendingRpcRequest::ChatApplyEdit
@@ -2737,9 +2780,9 @@ fn extract_workspace_root(params: &Value) -> Option<PathBuf> {
 }
 
 /// Builds the `winc/completion` reply. Automatic triggers return no items so the completion
-/// list never competes with ghost text; a manual invoke (`Ctrl+Space`) offers the active ghost
-/// suggestion as a single completion-list item.
-fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
+/// list never competes with ghost text; a manual invoke (`Ctrl+Space`) offers all fetched
+/// candidates (starting with the active ghost suggestion) as completion-list items.
+fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>, candidates: &[String]) -> Value {
     let empty = json!({ "items": [] });
     if params.get("trigger").and_then(Value::as_str) != Some("invoked") {
         return empty;
@@ -2755,35 +2798,59 @@ fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
     if document != Some(ghost.document) || position != Some(ghost.position) {
         return empty;
     }
-    let mut insert_text = String::new();
-    for ch in ghost.text.chars() {
-        if insert_text.len() + ch.len_utf8() > 16 * 1024 {
+    let mut texts: Vec<&str> = Vec::new();
+    for candidate in
+        std::iter::once(ghost.text.as_str()).chain(candidates.iter().map(String::as_str))
+    {
+        let candidate = candidate.trim_end();
+        if candidate.trim().is_empty()
+            || texts
+                .iter()
+                .any(|existing| existing.trim() == candidate.trim())
+        {
+            continue;
+        }
+        texts.push(candidate);
+        if texts.len() >= 4 {
             break;
         }
-        insert_text.push(ch);
     }
-    if insert_text.is_empty() {
-        return empty;
-    }
-    let first_line = ghost
-        .text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("Winc Complete");
-    let label: String = first_line.chars().take(80).collect();
-    let mut reply = json!({
-        "items": [{
+    let mut items = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let mut insert_text = String::new();
+        for ch in text.chars() {
+            if insert_text.len() + ch.len_utf8() > 16 * 1024 {
+                break;
+            }
+            insert_text.push(ch);
+        }
+        if insert_text.is_empty() {
+            continue;
+        }
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Winc Complete");
+        let label: String = first_line.chars().take(80).collect();
+        items.push(json!({
             "label": label,
             "kind": 1,
-            "detail": "Winc Complete",
+            "detail": if texts.len() > 1 {
+                format!("Winc Complete ({}/{})", index + 1, texts.len())
+            } else {
+                "Winc Complete".to_owned()
+            },
             "insertText": insert_text,
             "snippet": false,
             "range": { "start": ghost.position.to_json(), "end": ghost.position.to_json() }
-        }]
-    });
+        }));
+    }
+    if items.is_empty() {
+        return empty;
+    }
+    let mut reply = json!({ "items": items });
     if let Some(items) = params.get("items").and_then(Value::as_array) {
-        let ghost_trimmed = ghost.text.trim();
         let keep: Vec<usize> = items
             .iter()
             .enumerate()
@@ -2793,7 +2860,7 @@ fn completion_reply(params: &Value, ghost: Option<&ActiveGhost>) -> Value {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
-                insert != ghost_trimmed
+                !texts.iter().any(|text| text.trim() == insert)
             })
             .map(|(index, _)| index)
             .collect();
@@ -2824,10 +2891,18 @@ mod tests {
             "position": { "line": 4, "column": 9 },
             "trigger": "invoked"
         });
-        let reply = completion_reply(&invoked, Some(&ghost));
+        let reply = completion_reply(&invoked, Some(&ghost), &[]);
         let items = reply["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["insertText"], "println!(\"hi\");\n}");
+        let multi = completion_reply(
+            &invoked,
+            Some(&ghost),
+            &["return 0;".to_owned(), "println!(\"hi\");\n}".to_owned()],
+        );
+        let multi_items = multi["items"].as_array().unwrap();
+        assert_eq!(multi_items.len(), 2);
+        assert_eq!(multi_items[1]["insertText"], "return 0;");
         assert_eq!(
             items[0]["range"]["start"],
             json!({ "line": 4, "column": 9 })
@@ -2843,7 +2918,7 @@ mod tests {
             "character": "."
         });
         assert_eq!(
-            completion_reply(&automatic, Some(&ghost))["items"]
+            completion_reply(&automatic, Some(&ghost), &[])["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -2856,11 +2931,11 @@ mod tests {
             "position": { "line": 5, "column": 1 },
             "trigger": "invoked"
         });
-        assert!(completion_reply(&stale, Some(&ghost))["items"]
+        assert!(completion_reply(&stale, Some(&ghost), &[])["items"]
             .as_array()
             .unwrap()
             .is_empty());
-        assert!(completion_reply(&invoked, None)["items"]
+        assert!(completion_reply(&invoked, None, &[])["items"]
             .as_array()
             .unwrap()
             .is_empty());
@@ -2880,7 +2955,7 @@ mod tests {
                 { "label": "other" }
             ]
         });
-        let reply = completion_reply(&request, Some(&ghost));
+        let reply = completion_reply(&request, Some(&ghost), &[]);
         assert_eq!(reply["items"].as_array().unwrap().len(), 1);
         assert_eq!(reply["keep"], json!([1, 2]));
         // Automatic transform requests keep all LSP items and add nothing.
@@ -2892,7 +2967,7 @@ mod tests {
             "character": ".",
             "items": [{ "label": "foo", "insertText": "foo" }]
         });
-        let reply = completion_reply(&automatic, Some(&ghost));
+        let reply = completion_reply(&automatic, Some(&ghost), &[]);
         assert!(reply["items"].as_array().unwrap().is_empty());
         assert!(reply.get("keep").is_none());
     }

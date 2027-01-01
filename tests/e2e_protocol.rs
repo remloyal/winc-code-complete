@@ -96,7 +96,18 @@ async fn read_frame<R: AsyncBufReadExt + AsyncReadExt + Unpin>(reader: &mut R) -
 
 impl Plugin {
     async fn send(&mut self, msg: &Value) {
-        write_frame(&mut self.stdin, msg).await;
+        let mut msg = msg.clone();
+        if msg.get("method").and_then(Value::as_str) == Some("winc/initialize") {
+            if let Some(settings) = msg
+                .pointer_mut("/params/settings")
+                .and_then(Value::as_object_mut)
+            {
+                settings
+                    .entry("autoTitle".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+        }
+        write_frame(&mut self.stdin, &msg).await;
     }
 
     /// Reads plugin messages, automatically answering plugin→host requests with safe
@@ -937,8 +948,10 @@ async fn e2e_multi_candidate_cycling_and_transform_completion() {
         .await;
     let reply = plugin.wait_response(910, &mut requests).await;
     assert_eq!(reply["result"]["keep"], json!([1]));
-    assert_eq!(reply["result"]["items"].as_array().unwrap().len(), 1);
-    assert_eq!(reply["result"]["items"][0]["insertText"], "alpha()");
+    let items = reply["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["insertText"], "alpha()");
+    assert_eq!(items[1]["insertText"], "beta()");
 
     let _ = plugin.shutdown().await;
     server.abort();

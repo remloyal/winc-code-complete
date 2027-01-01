@@ -56,7 +56,17 @@ impl HostClient {
         }
     }
 
-    async fn send(&mut self, msg: Value) {
+    async fn send(&mut self, mut msg: Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("winc/initialize") {
+            if let Some(settings) = msg
+                .pointer_mut("/params/settings")
+                .and_then(Value::as_object_mut)
+            {
+                settings
+                    .entry("autoTitle".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+        }
         let body = serde_json::to_vec(&msg).unwrap();
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
         self.stdin.write_all(header.as_bytes()).await.unwrap();
@@ -1195,6 +1205,170 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     )
     .await;
 
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_control_failures_keep_previous_values() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_control_failure_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("WINC_ACP_MOCK_FAIL_CONTROL", "1")],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/documentOpened",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "name": "main.rs",
+            "path": root.join("src/main.rs").to_string_lossy(),
+            "language": "rust",
+            "readOnly": false,
+            "modified": false,
+            "text": "fn main() {}\n"
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Agent")
+            && msg.to_string().contains("ACP · ")
+    })
+    .await;
+
+    let ready = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(&msg["params"]["nodes"], "acp_mode").is_some()
+                && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+        })
+        .await;
+    let nodes = &ready["params"]["nodes"];
+    assert_eq!(find_node(nodes, "acp_mode").unwrap()["value"], 0);
+    assert_eq!(find_node(nodes, "acp_config:model").unwrap()["value"], 0);
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_mode", "value": 1 }
+    }))
+    .await;
+    let mode_failed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ACP set_mode failed")
+        })
+        .await;
+    assert!(
+        mode_failed
+            .to_string()
+            .contains("Mock control request failed"),
+        "mode failure detail missing: {mode_failed}"
+    );
+    assert_eq!(
+        find_node(&mode_failed["params"]["nodes"], "acp_mode").unwrap()["value"],
+        0,
+        "mode should remain on the previous option: {mode_failed}"
+    );
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "acp_config:model", "value": 1 }
+    }))
+    .await;
+    let config_failed = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ACP set_config_option failed")
+        })
+        .await;
+    let failed_nodes = &config_failed["params"]["nodes"];
+    assert!(
+        config_failed
+            .to_string()
+            .contains("Mock control request failed"),
+        "config failure detail missing: {config_failed}"
+    );
+    assert_eq!(
+        find_node(failed_nodes, "acp_mode").unwrap()["value"],
+        0,
+        "mode should still keep the previous option: {config_failed}"
+    );
+    assert_eq!(
+        find_node(failed_nodes, "acp_config:model").unwrap()["value"],
+        0,
+        "model should remain on the previous option: {config_failed}"
+    );
+
+    wait_log(&mock_log, &["set_mode failed", "set_config_option failed"]).await;
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let status = timeout(Duration::from_secs(5), host.child.wait())

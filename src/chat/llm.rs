@@ -705,6 +705,31 @@ impl ChatClient {
         ))
     }
 
+    /// Runs a short non-tool chat completion for a conversation title. The response is not
+    /// recorded in conversation usage/history.
+    pub async fn generate_title(
+        &self,
+        cfg: &ChatModelConfig,
+        api_key: &str,
+        messages: &[ChatMessage],
+    ) -> Result<String, FimError> {
+        let mut title_cfg = cfg.clone();
+        title_cfg.max_output_tokens = 64;
+        let mut streamed = String::new();
+        let result = self
+            .chat_stream(&title_cfg, api_key, messages, None, None, |delta| {
+                if streamed.len() < 4096 {
+                    streamed.push_str(delta);
+                }
+            })
+            .await?;
+        Ok(if !result.content.trim().is_empty() {
+            result.content
+        } else {
+            streamed
+        })
+    }
+
     pub async fn chat_stream<F>(
         &self,
         cfg: &ChatModelConfig,

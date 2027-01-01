@@ -8,7 +8,7 @@
 
 ## 功能
 
-- 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。按 `Ctrl+Space` 还会把当前幽灵建议作为补全列表候选项（`winc/completion`）显示；自动触发返回空列表，避免与幽灵文本竞争。
+- 通过 Winc 原生 `winc/setGhostText` 显示行内幽灵补全（`Tab` 接受，`Esc` 取消）。按 `Ctrl+Space` 还会把最多 4 个已获取候选（首选当前幽灵建议）作为补全列表候选项（`winc/completion`）显示；自动触发返回空列表，避免与幽灵文本竞争。
 - 提供方：**DeepSeek** FIM（`api.deepseek.com/beta`，默认 `deepseek-flash`）、**Codestral**（`api.mistral.ai/v1/fim/completions`，默认 `codestral-latest`）、**Ollama** 本地（`/api/generate`，默认 `qwen2.5-coder:7b`）、**自定义** OpenAI 兼容 `/completions` 端点。
 - 自定义端点支持参考 Continue 的 FIM 模板：`qwen-coder`、`deepseek`、`codestral`、`starcoder`、`codellama`、`codegemma`、`granite4`、`seed-coder`、`hole-filler`（`auto` 按模型名自动匹配），并支持多文件上下文注入（Qwen `<|file_sep|>`、Codestral `+++++ path`、StarCoder `<file_sep>`）。
 - 语义检索与补全增强：配置 `embeddingModel`（及可选 `embeddingBaseUrl`）可把语义 Top 块追加到 FIM 上下文；`terminalContext` 追加最近已批准的终端输出，可选 `clipboardContext`（默认关闭）追加清理后的剪贴板文本（`// Clipboard:`，2000 字符）。后处理会去除 FIM 哨兵/占位符与 Markdown 围栏，压缩重复尾行/段落和尾部空行。`candidates`（1–4）请求多个补全候选，用 `Alt+]` / `Alt+[` 循环切换；`Alt+N`（Next Edit）让对话模型针对光标处给出单个补丁，经 `winc/writeFile` 暂存并通过差异视图确认/撤销。`winc/completion` 启用 `transform: true`，过滤与当前幽灵建议 `insertText` 重复的 LSP 项。
@@ -49,7 +49,7 @@
 - 顶部为紧凑 **＋** 菜单和图标按钮：**搜索**（搜索当前对话）、**历史**（会话列表）、**齿轮**（页面内设置）、**删除**（清空当前对话），下方显示当前模型名。**＋** 菜单始终提供 **Agent 后端** 分组（内置 Agent、Claude Code、Codex、Gemini CLI、Cline、Qwen Code、自定义 ACP，当前项标记 `当前`），无需打开设置即可直接切换；选择 ACP 项会保存后端/预设覆盖并新建 Agent 对话，未配置命令时选择自定义 ACP 会打开“Agent 与上下文”设置页；当前为 ACP 后端时还包括新建 ACP 对话、刷新/加载/恢复会话、关闭/删除当前会话与登录认证。搜索图标会打开消息过滤输入框，按内容与工具调用名称/参数筛选当前消息，并显示 `显示 N 条匹配“关键词”的消息。` / `没有匹配“关键词”的消息。`。
 - 输入区由提示条、已附加的上下文标签、多行输入框和底部工具栏组成：**＋**（附加选区/文件）、**文件**（附加打开文件）、**`模式：Chat/Agent` 切换**（Chat 为纯对话、不调用工具；Agent 可读写文件、运行命令、使用 MCP（需审批），或在 `agentBackend=acp` 时使用外部 ACP Agent；切换会重置 ACP 会话）、**推理等级下拉**（`推理：默认` + 当前模型配置的档位；选中档位会按 provider 发送 `reasoning_effort`/`think`/`output_config.effort` 并按模型持久化选择；当前模型未启用推理时隐藏）、**模型下拉**（`quick_model`，只要配置了至少一个模型就显示，按服务分组并显示 `显示名称 · 模型 ID`，末尾提供 **管理模型…** 打开“模型与服务”设置页；ACP Agent 模式下隐藏，改为显示 Agent 自己的模型/模式选项）、审批策略下拉（`每次询问` / `自动编辑` / `全部允许`，ACP Agent 模式隐藏）、**重新生成**、**发送/停止**。
 - **历史** 视图改为会话卡片：标题、最后一条消息摘要、相对时间（`刚刚`、`8 个月前` 等）、重命名/删除按钮、实时搜索以及“更多（N）”分页（首屏 8 条，每次再加载 20 条）。
-- 点击 **齿轮** 打开分页签的页面内设置：**模型与服务**（参考 deepseek-harness 的服务卡片：添加/删除/设为当前服务、服务名称、服务类型、API 地址、对话模型与 FIM 补全模型下拉、模型列表行——模型 ID、显示名称、上下文窗口、最大输出 Token、输入类型（文本/图片复选框）、推理等级开关与档位行（档位下拉 + 可编辑 API 参数值 + 删除，支持添加档位）以及支持的参数字段，**添加模型**、**获取可用模型**（请求 `/models` 或 `/api/tags` 后弹出待选模型悬浮弹窗（可搜索、全选/清空、复选框默认勾选当前已有模型，点**更新列表**用勾选的模型替换服务商模型列表，并从 `/models` 响应回填显示名称、上下文窗口、最大输出 Token、文本/图片输入支持、推理等级与支持的参数）），以及配置文件、**测试连接**、API Key 状态与指引）、**行内补全**（FIM 模板、上下文大小、多行、防抖、候选数、禁用语言、终端/剪贴板上下文）、**嵌入检索**（嵌入模型/嵌入端点）、**Agent 与上下文**（Agent 后端、ACP 预设与命令、审批策略、始终允许的工具、`autoContext`、上下文窗口覆盖）、**项目规则**（规则文件）。当前选中的服务决定 Chat、Agent 与 FIM 使用哪套提供方/地址/模型/上下文窗口。**保存** 写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复默认** 删除该文件；**取消** 丢弃草稿。API Key 不会写入该文件，仍按提供方类型保存在 Winc 系统凭据库（自定义服务共享 `customApiKey`；Winc 插件设置页只显示四个 API Key 字段）。
+- 点击 **齿轮** 打开分页签的页面内设置：**模型与服务**（参考 deepseek-harness 的服务卡片：添加/删除/设为当前服务、服务名称、服务类型、API 地址、对话模型与 FIM 补全模型下拉、模型列表行——模型 ID、显示名称、上下文窗口、最大输出 Token、输入类型（文本/图片复选框）、推理等级开关与档位行（档位下拉 + 可编辑 API 参数值 + 删除，支持添加档位）以及支持的参数字段，**添加模型**、**获取可用模型**（请求 `/models` 或 `/api/tags` 后弹出待选模型悬浮弹窗（可搜索、全选/清空、复选框默认勾选当前已有模型，点**更新列表**用勾选的模型替换服务商模型列表，并从 `/models` 响应回填显示名称、上下文窗口、最大输出 Token、文本/图片输入支持、推理等级与支持的参数）），以及配置文件、**测试连接**、API Key 状态与指引）、**行内补全**（FIM 模板、上下文大小、多行、防抖、候选数、禁用语言、终端/剪贴板上下文）、**嵌入检索**（嵌入模型/嵌入端点）、**Agent 与上下文**（Agent 后端、ACP 预设与命令、审批策略、始终允许的工具、`autoContext`、`autoTitle`、MCP 服务器状态与 **刷新 MCP**、上下文窗口覆盖）、**项目规则**（规则文件）。当前选中的服务决定 Chat、Agent 与 FIM 使用哪套提供方/地址/模型/上下文窗口。**保存** 写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复默认** 删除该文件；**取消** 丢弃草稿。API Key 不会写入该文件，仍按提供方类型保存在 Winc 系统凭据库（自定义服务共享 `customApiKey`；Winc 插件设置页只显示四个 API Key 字段）。
 - **测试连接** 会使用表单中当前填写的值（包括尚未保存的修改）以及从 Winc 凭据库读取的 API Key 发送一次最小对话请求（`max_tokens: 1`，内容 `ping`）。成功时显示 `连接成功：HTTP 200 · model … · N ms`；失败时用红色文字显示原因（缺少 API Key、Base URL/模型为空、URL 无效、网络/超时错误，或 HTTP 状态码 + 服务端错误信息，并对 401/403、404、429 给出提示）。修改任意设置字段或关闭页面后结果会清除。
 
 ### 自定义斜杠命令与作用域规则
@@ -87,20 +87,21 @@ globs: ["src/**/*.rs", "tests/**"]
 | `find_references` | 自动 | 按 1 起始的行/列查找语言服务器引用 |
 | `fetch_url` | **需批准** | GET 一个 `http(s)` 地址（20 秒超时、≤512 KB、HTML 转为文本、输出 ≤2 万字符）；屏蔽云元数据主机 |
 | `update_todo` | 自动 | 替换面板顶部 Todo 卡片中的任务清单（`pending` / `in_progress` / `completed`） |
-| `delete_file` | **需批准** | 删除工作区内的单个文件（直接删除，未纳入暂存差异卡片） |
-| `move_file` | **需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`） |
+| `delete_file` | **始终需批准** | 删除工作区内的单个文件（直接删除，未纳入暂存差异卡片；即使 `approvalPolicy=auto` 也会确认，审批卡显示文件大小） |
+| `move_file` | **始终需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`；即使 `approvalPolicy=auto` 也会确认，审批卡显示源文件大小及目标是否存在/覆盖信息） |
 | `run_editor_command` | **需批准** | 经 `winc/runCommand` 运行允许的 Winc 编辑器命令 |
 | `send_editor_keys` | **需批准** | 经 `winc/sendKeys` 发送 Vim 按键序列（需开启 Winc Vim 模式） |
 | `search_codebase` | 自动 | 使用嵌入索引对工作区片段做语义检索；未配置 `embeddingModel` 时回退文本搜索 |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（把该工具保存到全局 `alwaysAllowTools` 覆盖列表，新对话同样自动允许）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
-- `run_background_command` 启动的后台终端会显示在对话顶部的 **后台命令** 卡片中，列出 `#id 命令` 及 **显示** / **终止** / **关闭** 按钮（对应 `winc/showTerminal` / `winc/killTerminal` / `winc/closeTerminal`）；点击 **关闭** 后会从跟踪列表移除。
+- `run_background_command` 启动的后台终端会显示在对话顶部的 **后台命令** 卡片中，列出 `#id 命令` 及 **显示** / **终止** / **关闭** 按钮（对应 `winc/showTerminal` / `winc/killTerminal` / `winc/closeTerminal`）；点击 **关闭** 后会从跟踪列表移除。`winc/terminalExited` 会在行尾显示退出/信号状态（如 `(exit 0)`）；新建/清空/切换模式、对话或工作区时会自动关闭已跟踪终端并清理状态。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
 - 文件写入经 `winc/writeFile` 由 Winc 暂存；被修改的文件会出现在 **已修改的文件（待确认）** 卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/暂存后的对比）、**保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`），以及每块修改摘要和独立的 **撤销此块** 按钮。撤销某块会用其余修改重建暂存文件并重新写入（差异视图同步更新）；撤销最后一块时会用 `winc/rejectChanges` 取消该文件暂存（新建文件则被丢弃）。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 当 Agent 使用 `update_todo`（或 ACP Agent 发送 `plan` 更新）时，面板顶部会显示 **待办** 卡片：进度（`1/3`）、`✓` / `◐` / `○` 状态标记以及 **清除** 按钮；新建/清空/切换对话或模式时重置。
 - `fetch_url` 会弹出审批卡片并显示 `GET <url>`；批准后抓取页面/API 文本返回给模型（不要在 URL 中放密钥）。HTML 脚本与样式会被剔除，输出会截断。
 - **MCP 提示词**：若已连接的 MCP 服务器声明 `prompts`，输入 `/` 会出现 `/mcp:<server>:<name>`（`/help` 中也会列出）。发送 `/mcp:<server>:<name> [key=value ...] [extra text]` 会调用 `prompts/get`，把渲染后的提示词文本作为用户消息发送（支持带引号的 `key=value`、单参数简写，并校验必填参数；缺参数时保留草稿并显示提示）。
+- **MCP 状态与热刷新**：**Agent 与上下文**设置页显示已连接服务器及工具/提示词数量，并提供 **刷新 MCP**按钮；`.winc-complete/mcp.json` 与 `.mcp.json` 也通过 `winc/watchFiles` 监视，修改后经 `winc/filesChanged` 自动重连。
 - **MCP 工具**：可在工作区根目录的 `.winc-complete/mcp.json`（或 `.mcp.json`）配置 stdio 服务器（`command`/`args`/`env`）、Streamable HTTP 服务器（`url`/`serverUrl`，可选 `headers` 与 `type: "http"`）或旧版 HTTP+SSE 服务器（`type: "sse"`）：
 
 ```json
@@ -137,7 +138,7 @@ globs: ["src/**/*.rs", "tests/**"]
 - Agent 进程在首次 Agent 提问时启动，同一会话跨轮复用；在新建/清空、切换对话或模式、设置变更、工作区切换、Agent 退出或点击停止（发送 `session/cancel`）时重置。
 - 右上角 **＋** 菜单可直接切换到 ACP 预设（Claude Code、Codex、Gemini CLI、GitHub Copilot、Cursor、OpenCode、pi、Cline、Qwen Code、Kimi Code、goose、Amp、Auggie CLI、Kilo、Google Antigravity、自定义 ACP）或切回内置 Agent，无需进入设置；并管理 ACP 会话：**新建 ACP 对话**、刷新 `session/list`（分页时提供 **加载更多 ACP 会话**）、加载/恢复已存会话、关闭/删除当前会话，以及 Agent 声明认证方式时的 `authenticate` 登录。工作区 `.winc-complete/mcp.json`（回退 `.mcp.json`）配置的 MCP 服务器会作为 `mcpServers` 随 `session/new`/`session/load`/`session/resume` 转发。`usage_update` 在面板底部显示为 `ACP 用量：used / size Token（pct%）`（含可选费用）。
 - 流式更新会渲染到消息列表：`agent_message_chunk` / `agent_thought_chunk`、`session/load`/`resume` 回放的 `user_message_chunk` 用户消息、工具调用（`tool_call`、`tool_call_update`）、计划、模式/配置选项（`session/set_mode`、`session/set_config_option`）、用量更新与可用命令。认证相关错误会显示 `ACP agent 需要登录认证——请点击右上角 + → ACP 登录认证。`；登录成功后会保留原提示词并自动重试一次上一条因认证失败的消息（提示显示 `— 正在重试上一条消息…`）。
-- ACP 会话会预热：通过 `+` 菜单选择 ACP Agent、进入 Agent 模式、新建/清空对话或保存设置时会先在后台连接并创建会话。底部输入框工具栏会立即显示该 Agent 的 `configOptions`（模型、思考强度、模式等下拉与布尔项）以及会话模式，切换时发送 `session/set_config_option` / `session/set_mode`；ACP Agent 模式下隐藏内置提供方的模型快速切换与推理等级下拉。预热期间发送消息会等待会话就绪后再发送，不会重复创建会话。
+- ACP 会话会预热：通过 `+` 菜单选择 ACP Agent、进入 Agent 模式、新建/清空对话或保存设置时会先在后台连接并创建会话。底部输入框工具栏会立即显示该 Agent 的 `configOptions`（模型、思考强度、模式等下拉与布尔项）以及会话模式，切换时发送 `session/set_config_option` / `session/set_mode`（失败时保留旧值并显示错误）；ACP Agent 模式下隐藏内置提供方的模型快速切换与推理等级下拉。预热期间发送消息会等待会话就绪后再发送，不会重复创建会话。
 - `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
 - `fs/read_text_file` 优先读取编辑器未保存内容并遵守隐私规则；`fs/write_text_file` 限制在工作区内，敏感/忽略文件会被拦截，并通过 Winc `winc/writeFile` 暂存，在待确认卡片里提供差异 / 保留修改 / 撤销修改。客户端终端能力已支持（`terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill`、`terminal/release`，通过 `terminal: true` 声明），cwd 限制在工作区内、带输出字节上限并在重置/停止时清理；其他客户端方法返回 `method not found`。`$/cancel_request` 会关闭待处理权限卡片并回复 `cancelled`。
 
@@ -181,6 +182,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `chatModel` | `""` | 对话面板使用的模型（覆盖默认模型；`configFile` 中 `chat` 角色优先级更高） |
 | `rulesFile` | `""` | 可选的 Markdown 规则文件，注入 Chat / Agent 系统提示词；留空自动读取 `AGENTS.md`、`.winc-complete/rules.md` 与 `.winc-complete/rules/*.md`。frontmatter `globs` 可按当前文件限定作用域（`always: true` 忽略 glob） |
 | `autoContext` | `true` | 发送消息且未手动附加上下文时，自动附带当前编辑器选区（或当前文件） |
+| `autoTitle` | `true` | 首条助手回复后用对话模型自动生成简短会话标题（一次很小的额外请求；保留手动重命名；ACP 对话保持原行为） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
 | `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
 | `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`、`custom`（支持注册表别名） |

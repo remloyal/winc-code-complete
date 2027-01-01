@@ -80,6 +80,13 @@ pub enum WorkerEvent {
         original_rest: String,
         result: Result<String, String>,
     },
+    /// Background conversation title generation finished.
+    ChatTitle {
+        conversation_id: u64,
+        generation: u64,
+        old_title: String,
+        result: Result<String, String>,
+    },
     /// Background workspace embedding index build finished.
     EmbeddingsReady {
         generation: u64,

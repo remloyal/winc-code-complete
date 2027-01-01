@@ -737,7 +737,7 @@ impl Engine {
         false
     }
 
-    /// Sends `session/set_mode` and updates the local mode optimistically.
+    /// Sends `session/set_mode`; the state updates when the agent responds.
     pub fn acp_set_mode(&mut self, mode_id: String) -> bool {
         if self.chat.session.streaming {
             return false;
@@ -750,12 +750,6 @@ impl Engine {
         else {
             return false;
         };
-        if let Some(rt) = self.chat.acp.as_mut() {
-            if let Some(modes) = &mut rt.modes {
-                modes.current_mode_id = mode_id.clone();
-            }
-        }
-        self.sync_acp_view();
         let worker_tx = self.worker_tx.clone();
         let kind = crate::acp::ControlKind::SetMode(mode_id.clone());
         thread::spawn(move || {
@@ -764,11 +758,10 @@ impl Engine {
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
-        self.render_chat_full();
         true
     }
 
-    /// Sends `session/set_config_option` and updates the local value optimistically.
+    /// Sends `session/set_config_option`; the state updates when the agent responds.
     pub fn acp_set_config_option(&mut self, config_id: String, value: Value) -> bool {
         if self.chat.session.streaming {
             return false;
@@ -781,26 +774,6 @@ impl Engine {
         else {
             return false;
         };
-        if let Some(rt) = self.chat.acp.as_mut() {
-            if let Some(option) = rt
-                .config_options
-                .iter_mut()
-                .find(|option| option.id == config_id)
-            {
-                match option.kind {
-                    crate::acp::ConfigOptionKind::Boolean => {
-                        option.boolean_value = value.as_bool().unwrap_or(false);
-                        option.current_value = option.boolean_value.to_string();
-                    }
-                    crate::acp::ConfigOptionKind::Select => {
-                        if let Some(text) = value.as_str() {
-                            option.current_value = text.to_owned();
-                        }
-                    }
-                }
-            }
-        }
-        self.sync_acp_view();
         let worker_tx = self.worker_tx.clone();
         let kind = crate::acp::ControlKind::SetConfig {
             id: config_id.clone(),
@@ -813,7 +786,6 @@ impl Engine {
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
-        self.render_chat_full();
         true
     }
 

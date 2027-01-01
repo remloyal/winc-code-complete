@@ -462,6 +462,8 @@ pub struct SavedPanelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_context: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_title: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
@@ -508,6 +510,7 @@ impl SavedPanelSettings {
             && self.rules_file.is_none()
             && self.approval_policy.is_none()
             && self.auto_context.is_none()
+            && self.auto_title.is_none()
             && self.agent_backend.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
@@ -574,6 +577,9 @@ impl SavedPanelSettings {
         }
         if let Some(value) = self.auto_context {
             config.auto_context = value;
+        }
+        if let Some(value) = self.auto_title {
+            config.auto_title = value;
         }
         if let Some(value) = &self.agent_backend {
             config.agent_backend = AgentBackend::parse(value);
@@ -722,6 +728,7 @@ pub struct SettingsDraft {
     pub rules_file: String,
     pub approval_policy: String,
     pub auto_context: bool,
+    pub auto_title: bool,
     pub agent_backend: String,
     pub acp_agent: String,
     pub acp_command: String,
@@ -780,6 +787,7 @@ impl SettingsDraft {
             rules_file: config.rules_file.clone(),
             approval_policy: approval_policy_name(config.approval_policy).to_owned(),
             auto_context: config.auto_context,
+            auto_title: config.auto_title,
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
@@ -805,6 +813,7 @@ impl SettingsDraft {
         config.rules_file = self.rules_file.trim().to_owned();
         config.approval_policy = ApprovalPolicy::parse(&self.approval_policy);
         config.auto_context = self.auto_context;
+        config.auto_title = self.auto_title;
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
@@ -864,6 +873,7 @@ impl SettingsDraft {
             approval_policy: (self.approval_policy != approval_policy_name(base.approval_policy))
                 .then(|| self.approval_policy.clone()),
             auto_context: (self.auto_context != base.auto_context).then_some(self.auto_context),
+            auto_title: (self.auto_title != base.auto_title).then_some(self.auto_title),
             agent_backend: (self.agent_backend != agent_backend_name(base.agent_backend))
                 .then(|| self.agent_backend.clone()),
             acp_agent: {
