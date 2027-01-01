@@ -1195,6 +1195,18 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         slash.to_string().contains("insertcmd:session"),
         "ACP command without input missing: {slash}"
     );
+    let long_button = find_node(&slash["params"]["node"], "insertcmd:longcmd")
+        .expect("long-description command button");
+    let long_tooltip = long_button["tooltip"].as_str().unwrap_or_default();
+    assert!(
+        long_tooltip.chars().count() <= 500,
+        "ACP command tooltip must fit Winc's strict winc/update limit: {} chars",
+        long_tooltip.chars().count()
+    );
+    assert!(
+        slash.to_string().contains("insertcmd:longcmd"),
+        "long-description command must stay in the slash palette: {slash}"
+    );
 
     // Selecting a command with an input hint inserts it and shows the argument bar.
     host.send(json!({
@@ -1228,11 +1240,32 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     })
     .await;
 
-    // Selecting a command without an input hint sends it immediately.
+    // Selecting a command without an input hint also only inserts it into the composer so the
+    // send stays an explicit, interactive action.
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "insertcmd:session" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("\"value\":\"/session \"")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let before_submit = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !before_submit.contains("prompt: /session"),
+        "selecting a no-argument ACP command must not auto-send: {before_submit}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "/session" }
     }))
     .await;
     wait_log(&mock_log, &["prompt: /session"]).await;

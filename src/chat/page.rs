@@ -3375,8 +3375,14 @@ fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static str, &'static
     }
 }
 
+/// Keeps command labels compact: Winc rejects strict `winc/update` nodes with a button
+/// tooltip longer than 500 characters, which would otherwise drop the whole slash palette.
+const ACP_COMMAND_DESCRIPTION_MAX_CHARS: usize = 180;
+const ACP_COMMAND_DETAIL_MAX_CHARS: usize = 240;
+const ACP_COMMAND_TOOLTIP_MAX_CHARS: usize = 480;
+
 fn acp_command_detail(command: &crate::acp::AcpCommand, locale: UiLocale) -> String {
-    let mut detail = if command.description.trim().is_empty() {
+    let description = if command.description.trim().is_empty() {
         match locale {
             UiLocale::En => "ACP command".to_owned(),
             UiLocale::Zh => "ACP 命令".to_owned(),
@@ -3384,6 +3390,9 @@ fn acp_command_detail(command: &crate::acp::AcpCommand, locale: UiLocale) -> Str
     } else {
         command.description.trim().to_owned()
     };
+    // Clip the description before appending the argument hint so long agent descriptions cannot
+    // push the hint out or make the strict winc/update node fail Winc's tooltip limit.
+    let mut detail = clip_chars(&description, ACP_COMMAND_DESCRIPTION_MAX_CHARS);
     if let Some(hint) = &command.input_hint {
         let hint = hint.trim();
         if hint.is_empty() {
@@ -3398,12 +3407,15 @@ fn acp_command_detail(command: &crate::acp::AcpCommand, locale: UiLocale) -> Str
             });
         }
     }
-    detail
+    clip_chars(&detail, ACP_COMMAND_DETAIL_MAX_CHARS)
 }
 
 fn acp_command_row(command: &crate::acp::AcpCommand, locale: UiLocale) -> Value {
     let detail = acp_command_detail(command, locale);
-    let tooltip = format!("/{} — {detail}", command.name);
+    let tooltip = clip_chars(
+        &format!("/{} — {detail}", command.name),
+        ACP_COMMAND_TOOLTIP_MAX_CHARS,
+    );
     json!({
         "type": "box",
         "direction": "row",
@@ -5876,5 +5888,41 @@ mod tests {
             serde_json::to_string(&build_nodes(&s, &base_opts("m/mock", UiLocale::En))).unwrap();
         assert!(!text.contains("\"id\":\"chat_search\""), "{text}");
         assert!(text.contains("other answer"), "{text}");
+    }
+
+    #[test]
+    fn clips_long_acp_command_labels_for_winc_update_limits() {
+        let long_description =
+            "Detailed agent guidance for a very long command description. ".repeat(20);
+        set_acp_view(Some(AcpView {
+            commands: vec![crate::acp::AcpCommand {
+                name: "longcmd".into(),
+                description: long_description.clone(),
+                input_hint: Some("arg".into()),
+            }],
+            ..Default::default()
+        }));
+        let mut session = sample_session();
+        session.draft = "/".into();
+        let panel = slash_panel_node(&session, UiLocale::En);
+        fn find_button<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+            if node.get("id").and_then(Value::as_str) == Some(id) {
+                return Some(node);
+            }
+            node.get("children")?.as_array()?.iter().find_map(|child| {
+                find_button(child, id)
+            })
+        }
+        let button = find_button(&panel, "insertcmd:longcmd").expect("long command button");
+        let tooltip = button["tooltip"].as_str().expect("tooltip");
+        assert!(
+            tooltip.chars().count() <= 500,
+            "tooltip must satisfy Winc's strict update limit: {} chars",
+            tooltip.chars().count()
+        );
+        let text = panel.to_string();
+        assert!(!text.contains(&long_description), "full description leaked into node");
+        assert!(text.contains("args: arg"), "argument hint lost: {text}");
+        set_acp_view(None);
     }
 }

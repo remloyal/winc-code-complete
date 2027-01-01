@@ -2327,6 +2327,8 @@ pub fn run_mock_agent() {
                     std::process::exit(0);
                 }
                 if prompt.contains("ACP_MODES") {
+                    let long_description =
+                        "Detailed agent guidance for a very long command description. ".repeat(20);
                     update(
                         &mut out,
                         &session,
@@ -2346,6 +2348,10 @@ pub fn run_mock_agent() {
                                 { "name": "compact", "description": "Compact agent session context" },
                                 { "name": "export", "description": "Export agent session" },
                                 { "name": "session", "description": "Show session stats" },
+                                {
+                                    "name": "longcmd",
+                                    "description": long_description.as_str()
+                                },
                                 {
                                     "name": "name",
                                     "description": "Set session display name",

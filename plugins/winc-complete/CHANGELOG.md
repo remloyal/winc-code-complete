@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### ACP slash palette updates and interactive command insertion
+- **Fix slash palette updates being rejected by Winc**: Winc validates every `winc/update` replacement node strictly and rejects the entire update when any nested button tooltip exceeds 500 characters. ACP command rows built tooltips from raw agent descriptions, so long Pi skill descriptions (for example `skill:orchestration` at >1000 chars) caused Winc to drop the `slash_panel` update and the palette stopped appearing. Command descriptions are now clipped to 180 chars, full row details to 240 chars (before appending hints or showing the command bar) and button tooltips to 480 chars, so the update always passes Winc's limits while keeping the argument hints visible. A page unit test and ACP e2e test with a >1000-char command description cover the limits.
+- **Interactive ACP command selection**: choosing any ACP command from the slash palette now only inserts `/command ` into the composer (sets and focuses the input) without auto-sending, even for commands without an `input.hint`; pressing Enter or Send remains the explicit submit action, and hinted commands still show the argument bar. The ACP e2e test verifies selecting `/session` inserts the text without sending, then submits it separately.
+- No version number change for this commit (version stays 0.0.20).
+- Tests: 210 unit + 66 e2e (18 ACP, 18 Agent, 24 Chat, 6 protocol) = 276 passing.
+
 ### Deferred `session/load` fallback for load-only ACP agents
 - **Reopen stored sessions on load-only agents**: when reopening a conversation with a persisted `acp_session_id` and the agent advertises `loadSession` but not `session/resume` (for example pi-acp), the worker now emits `AcpEvent::DeferredLoad` instead of creating a fresh session. The engine clears only the local message history (saving a backup of messages/summary and runtime state), sends `session/load` with the current MCP servers and supported `additionalDirectories`, and lets replay updates rebuild the transcript. If the agent replays no messages, the backed-up local history is restored; if the load fails, the stored session id is cleared and a fresh `session/new` is started on the same connection. Prompts sent while a restore is in progress are queued behind prewarm (`start_acp_prompt` now checks prewarm before an already-set `session_id`), then sent on the restored session. The mock agent mimics load-only agents with `WINC_ACP_MOCK_NO_RESUME=1`.
 - No version number change for this commit (version stays 0.0.20).

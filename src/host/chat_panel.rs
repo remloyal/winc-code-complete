@@ -1435,38 +1435,14 @@ impl Engine {
                         self.render_chat_full();
                     }
                 } else if let Some(name) = id.strip_prefix("insertcmd:") {
-                    let acp_command = if self.chat.agent_mode
-                        && self.config.agent_backend == crate::config::AgentBackend::Acp
-                    {
-                        self.chat.acp.as_ref().and_then(|rt| {
-                            rt.commands
-                                .iter()
-                                .find(|command| command.name.eq_ignore_ascii_case(name))
-                                .cloned()
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(command) = acp_command {
-                        self.chat.session.show_help = false;
-                        if command.input_hint.is_none() && !busy {
-                            self.chat.session.draft = format!("/{}", command.name);
-                            self.start_chat_turn();
-                        } else {
-                            let text = format!("/{} ", command.name);
-                            self.chat.session.draft = text.clone();
-                            self.set_chat_input(&text);
-                            self.render_chat_full();
-                            self.focus_chat_input();
-                        }
-                    } else {
-                        let text = format!("/{name} ");
-                        self.chat.session.show_help = false;
-                        self.chat.session.draft = text.clone();
-                        self.set_chat_input(&text);
-                        self.render_chat_full();
-                        self.focus_chat_input();
-                    }
+                    // Selecting any command only inserts it into the composer; sending stays an
+                    // explicit action so arguments can be edited and no-arg commands can be reviewed.
+                    let text = format!("/{name} ");
+                    self.chat.session.show_help = false;
+                    self.chat.session.draft = text.clone();
+                    self.set_chat_input(&text);
+                    self.render_chat_full();
+                    self.focus_chat_input();
                 } else if let Some(idx_str) = id.strip_prefix("mention:") {
                     if let Ok(index) = idx_str.parse::<usize>() {
                         self.apply_mention_suggestion(index);
