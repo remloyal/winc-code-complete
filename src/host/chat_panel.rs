@@ -215,6 +215,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::ChatTitleGetSecret {
                             conversation_id: conv_id,
                             generation,
@@ -245,12 +246,14 @@ impl Engine {
             return;
         };
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         tokio::spawn(async move {
             let result = client
                 .generate_title(&cfg, &key, &messages)
                 .await
                 .map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
             let _ = tx.send(WorkerEvent::ChatTitle {
+                tab_id,
                 conversation_id,
                 generation,
                 old_title,
@@ -907,6 +910,7 @@ impl Engine {
                         id,
                         PendingRpcEntry {
                             sent_at: Instant::now(),
+                            tab_id: self.active_tab_id,
                             request: PendingRpcRequest::ChatExportKeep { display_path },
                         },
                     );
@@ -1018,22 +1022,10 @@ impl Engine {
                 self.render_chat_full();
             }
             "new" => {
-                if busy {
-                    return;
-                }
-                self.chat_reset_acp();
-                self.chat.session.new_conversation();
-                self.clear_background_terminals();
-                self.chat.agent_always_allow.clear();
-                self.chat.history_mode = false;
-                self.chat.settings_mode = false;
-                self.chat.model_picker = None;
-                self.chat.pending_models_profile = None;
-                page::set_chat_search(false, String::new());
-                self.set_chat_input("");
-                self.render_chat_full();
-                self.focus_chat_input();
-                self.prewarm_acp();
+                self.open_new_chat_tab(self.chat.agent_mode);
+            }
+            "session_tab_new" => {
+                self.open_new_chat_tab(self.chat.agent_mode);
             }
             "clear" => {
                 if busy {
@@ -1260,7 +1252,15 @@ impl Engine {
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
             _ => {
-                if let Some(id_str) = id.strip_prefix("term_show:") {
+                if let Some(tab_str) = id.strip_prefix("session_tab_close:") {
+                    if let Ok(tab_id) = tab_str.parse::<u64>() {
+                        self.close_tab(tab_id);
+                    }
+                } else if let Some(tab_str) = id.strip_prefix("session_tab:") {
+                    if let Ok(tab_id) = tab_str.parse::<u64>() {
+                        self.switch_tab(tab_id);
+                    }
+                } else if let Some(id_str) = id.strip_prefix("term_show:") {
                     if let Ok(terminal_id) = id_str.parse::<u64>() {
                         self.background_terminal_control(
                             terminal_id,
@@ -1464,17 +1464,8 @@ impl Engine {
                         }
                     }
                 } else if let Some(conv_str) = id.strip_prefix("conv:") {
-                    if busy {
-                        return;
-                    }
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
-                        self.chat_reset_acp();
-                        self.chat.session.switch_conversation(conv_id);
-                        self.clear_background_terminals();
-                        self.chat.agent_always_allow.clear();
-                        self.chat.history_mode = false;
-                        self.chat.settings_mode = false;
-                        self.render_chat_full();
+                        self.open_conversation_tab(conv_id);
                     }
                 } else if let Some(conv_str) = id.strip_prefix("delconv:") {
                     if busy {
@@ -1489,7 +1480,11 @@ impl Engine {
                         return;
                     }
                     if let Ok(conv_id) = conv_str.parse::<u64>() {
+                        if let Some(tab_id) = self.tab_id_for_conversation(conv_id) {
+                            self.close_tab(tab_id);
+                        }
                         self.chat.session.delete_conversation(conv_id);
+                        self.chat.session.history_query.clear();
                         self.render_chat_full();
                     }
                 } else if let Some(conv_str) = id.strip_prefix("rename:") {
@@ -1902,32 +1897,13 @@ impl Engine {
                 if busy {
                     return;
                 }
-                self.chat_reset_acp();
-                self.chat.session.new_conversation();
-                self.clear_background_terminals();
-                self.chat.agent_always_allow.clear();
-                self.chat.history_mode = false;
-                self.chat.settings_mode = false;
-                self.set_chat_input("");
-                self.render_chat_full();
-                self.focus_chat_input();
-                self.prewarm_acp();
+                self.open_new_chat_tab(self.chat.agent_mode);
             }
             page::NewMenuAction::NewAcpChat => {
                 if busy {
                     return;
                 }
-                self.chat_reset_acp();
-                self.chat.agent_mode = true;
-                self.chat.session.new_conversation();
-                self.clear_background_terminals();
-                self.chat.agent_always_allow.clear();
-                self.chat.history_mode = false;
-                self.chat.settings_mode = false;
-                self.set_chat_input("");
-                self.render_chat_full();
-                self.focus_chat_input();
-                self.prewarm_acp();
+                self.open_new_chat_tab(true);
             }
             page::NewMenuAction::UseBuiltinAgent => {
                 if busy {
@@ -2129,6 +2105,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatPickAuthMethod {
                     methods: methods.clone(),
                 },
@@ -2229,6 +2206,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::TerminalOpen,
             },
         );
@@ -2241,6 +2219,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatChooseFile {
                     purpose: super::ChatChooseFilePurpose::Image,
                 },
@@ -2266,6 +2245,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatChooseFile {
                     purpose: super::ChatChooseFilePurpose::ImportHistory,
                 },
@@ -2733,6 +2713,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::ChatProfileModelsGetSecret {
                             profile_id,
                             cfg: effective,
@@ -2847,6 +2828,7 @@ impl Engine {
             request_id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::Ignore,
             },
         );
@@ -2991,6 +2973,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::NextEditGetSecret {
                             cfg,
                             document,
@@ -3245,6 +3228,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatExportWrite {
                     abs_path: abs_path.clone(),
                     display_path: filename,
@@ -3271,7 +3255,7 @@ impl Engine {
             Ok(saved) => {
                 self.panel_settings = saved;
                 self.rebuild_config_with_overrides();
-                self.chat_reset_acp();
+                self.reset_all_acp();
                 self.chat.settings_mode = false;
                 self.chat.history_mode = false;
                 self.chat.session.last_error = None;
@@ -3297,8 +3281,8 @@ impl Engine {
             Ok(()) => {
                 self.panel_settings = None;
                 self.rebuild_config_with_overrides();
-                self.chat_reset_acp();
-                self.clear_background_terminals();
+                self.reset_all_acp();
+                self.clear_all_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
@@ -3347,6 +3331,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::ChatTestGetSecret { seq, cfg },
                     },
                 );
@@ -3365,9 +3350,14 @@ impl Engine {
             return;
         };
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         tokio::spawn(async move {
             let result = client.test_connection(&cfg, &key).await;
-            let _ = tx.send(WorkerEvent::ChatTest { seq, result });
+            let _ = tx.send(WorkerEvent::ChatTest {
+                tab_id,
+                seq,
+                result,
+            });
         });
     }
 
@@ -3501,16 +3491,9 @@ impl Engine {
             Ok(saved) => {
                 self.panel_settings = saved;
                 self.rebuild_config_with_overrides();
-                self.chat_reset_acp();
-                self.chat.agent_mode = true;
-                self.chat.session.new_conversation();
-                self.clear_background_terminals();
-                self.chat.agent_always_allow.clear();
-                self.chat.history_mode = false;
-                self.chat.settings_mode = false;
-                self.set_chat_input("");
-                self.chat.connection_test = None;
-                self.chat.session.last_error = None;
+                self.reset_all_acp();
+                self.clear_all_background_terminals();
+                self.open_new_chat_tab(true);
                 if self.config.agent_backend == crate::config::AgentBackend::Builtin {
                     self.chat.session.notice = Some(match self.locale {
                         UiLocale::En => "Switched to Built-in Agent.".to_owned(),
@@ -3641,6 +3624,9 @@ impl Engine {
     }
 
     pub(super) fn render_chat_full(&mut self) {
+        if self.background_dispatch {
+            return;
+        }
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = if self.chat.agent_mode
             && self.config.agent_backend == crate::config::AgentBackend::Acp
@@ -3685,6 +3671,19 @@ impl Engine {
         let mcp_servers = self.mcp_server_views();
         let acp_agent_mode =
             self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+        let logs_tab = self.chat.settings_mode && self.chat.settings_tab == 5;
+        if logs_tab && self.chat.log_view.is_none() {
+            self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
+        }
+        let log_path = crate::logging::log_file_path()
+            .to_string_lossy()
+            .into_owned();
+        let log_text = if logs_tab {
+            self.chat.log_view.as_deref()
+        } else {
+            None
+        };
+        let session_tabs = self.session_tab_views();
         let reasoning_levels = if acp_agent_mode {
             Vec::new()
         } else {
@@ -3700,18 +3699,6 @@ impl Engine {
         } else {
             self.quick_model_state()
         };
-        let logs_tab = self.chat.settings_mode && self.chat.settings_tab == 5;
-        if logs_tab && self.chat.log_view.is_none() {
-            self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
-        }
-        let log_path = crate::logging::log_file_path()
-            .to_string_lossy()
-            .into_owned();
-        let log_text = if logs_tab {
-            self.chat.log_view.as_deref()
-        } else {
-            None
-        };
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -3722,6 +3709,7 @@ impl Engine {
             edited_paths: &self.chat.edited_paths,
             settings_draft,
             settings_tab: self.chat.settings_tab,
+            session_tabs: &session_tabs,
             log_path: Some(&log_path),
             log_text,
             model_picker: self.chat.model_picker.as_ref(),
@@ -3758,6 +3746,9 @@ impl Engine {
     /// Re-renders only the message list (`chat_root`) so typing in the search box does not
     /// replace or blur the focused input.
     fn render_chat_root_update(&mut self) {
+        if self.background_dispatch {
+            return;
+        }
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = if self.chat.agent_mode
             && self.config.agent_backend == crate::config::AgentBackend::Acp
@@ -3893,7 +3884,7 @@ impl Engine {
         }
     }
 
-    fn focus_chat_input(&mut self) {
+    pub(super) fn focus_chat_input(&mut self) {
         self.focus_page_input(page::INPUT_ID);
     }
 
@@ -3903,6 +3894,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::Ignore,
             },
         );
@@ -3931,6 +3923,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatShowPage,
             },
         );
@@ -4058,6 +4051,7 @@ impl Engine {
                     UiLocale::Zh => "正在检索代码库…".to_owned(),
                 });
                 let tx = self.worker_tx.clone();
+                let tab_id = self.active_tab_id;
                 let event_input = input.clone();
                 tokio::spawn(async move {
                     let result = async {
@@ -4086,6 +4080,7 @@ impl Engine {
                     }
                     .await;
                     let _ = tx.send(WorkerEvent::CodebaseReady {
+                        tab_id,
                         input: event_input,
                         result,
                     });
@@ -4121,6 +4116,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::ChatResolveSymbols,
                     },
                 );
@@ -4242,12 +4238,14 @@ impl Engine {
         });
         self.render_chat_full();
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let original_rest = rest.to_owned();
         let prompt_name = name.to_owned();
         let arguments = Value::Object(parsed.arguments);
         tokio::task::spawn_blocking(move || {
             let result = connection.get_prompt(&prompt_name, arguments);
             let _ = tx.send(WorkerEvent::McpPromptReady {
+                tab_id,
                 original_rest,
                 result,
             });
@@ -4894,6 +4892,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatRename { id: conv_id },
             },
         );
@@ -5009,6 +5008,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::ChatGetSecret {
                             seq,
                             cfg,
@@ -5037,6 +5037,7 @@ impl Engine {
         };
         let reasoning_effort = self.reasoning_effort_for_request();
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let handle = tokio::spawn(async move {
             let delta_tx = tx.clone();
             let result = client
@@ -5048,13 +5049,18 @@ impl Engine {
                     reasoning_effort.as_deref(),
                     move |d| {
                         let _ = delta_tx.send(WorkerEvent::ChatDelta {
+                            tab_id,
                             seq,
                             text: d.to_owned(),
                         });
                     },
                 )
                 .await;
-            let _ = tx.send(WorkerEvent::ChatDone { seq, result });
+            let _ = tx.send(WorkerEvent::ChatDone {
+                tab_id,
+                seq,
+                result,
+            });
         });
         self.chat.task = Some(handle);
     }
@@ -5212,6 +5218,7 @@ impl Engine {
         let docs = self.docs.clone();
         let workspace_root = self.workspace_root.clone();
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let call_id = call.id.clone();
         let name = call.name.clone();
         tokio::task::spawn_blocking(move || {
@@ -5223,7 +5230,11 @@ impl Engine {
                 }
                 None => Err("no workspace folder is open.".to_owned()),
             };
-            let _ = tx.send(WorkerEvent::AgentRead { call_id, result });
+            let _ = tx.send(WorkerEvent::AgentRead {
+                tab_id,
+                call_id,
+                result,
+            });
         });
     }
 
@@ -5486,13 +5497,18 @@ impl Engine {
             return;
         };
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let call_id = call.id.clone();
         let original_name = tool.original_name.clone();
         tokio::task::spawn_blocking(move || {
             let result = connection
                 .call_tool(&original_name, args)
                 .and_then(|value| crate::mcp::format_tool_result(&value));
-            let _ = tx.send(WorkerEvent::McpCall { call_id, result });
+            let _ = tx.send(WorkerEvent::McpCall {
+                tab_id,
+                call_id,
+                result,
+            });
         });
     }
 
@@ -5533,10 +5549,15 @@ impl Engine {
             return;
         }
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let call_id = call.id.clone();
         tokio::spawn(async move {
             let result = crate::chat::fetch::fetch_url(&url).await;
-            let _ = tx.send(WorkerEvent::AgentFetch { call_id, result });
+            let _ = tx.send(WorkerEvent::AgentFetch {
+                tab_id,
+                call_id,
+                result,
+            });
         });
     }
 
@@ -5565,6 +5586,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentSubagentGetSecret {
                             call_id: call.id.clone(),
                             cfg,
@@ -5595,6 +5617,7 @@ impl Engine {
         let reasoning_effort = self.reasoning_effort_for_request();
         let workspace_root = self.workspace_root.clone();
         let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         tokio::spawn(async move {
             let result = run_subagent_loop(
                 client,
@@ -5606,7 +5629,11 @@ impl Engine {
                 workspace_root,
             )
             .await;
-            let _ = tx.send(WorkerEvent::AgentSubagent { call_id, result });
+            let _ = tx.send(WorkerEvent::AgentSubagent {
+                tab_id,
+                call_id,
+                result,
+            });
         });
     }
 
@@ -5955,6 +5982,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentPatchWrite {
                     call_id,
                     files,
@@ -6035,6 +6063,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentWrite {
                     call_id: call.id.clone(),
                     abs_path: abs_path.clone(),
@@ -6071,6 +6100,7 @@ impl Engine {
             .clamp(1, 10) as usize;
         if let (Some(cfg), Some(index)) = (self.embedding_config(), self.embeddings_index.clone()) {
             let tx = self.worker_tx.clone();
+            let tab_id = self.active_tab_id;
             let call_id = call.id.clone();
             tokio::spawn(async move {
                 let result = async {
@@ -6095,7 +6125,11 @@ impl Engine {
                     }
                 }
                 .await;
-                let _ = tx.send(WorkerEvent::AgentCodebase { call_id, result });
+                let _ = tx.send(WorkerEvent::AgentCodebase {
+                    tab_id,
+                    call_id,
+                    result,
+                });
             });
             return;
         }
@@ -6160,6 +6194,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::EditorCommand {
                     call_id: call.id.clone(),
                     command: command.clone(),
@@ -6192,6 +6227,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::EditorKeys {
                     call_id: call.id.clone(),
                     keys: keys.clone(),
@@ -6363,6 +6399,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentSymbols {
                             call_id: call.id.clone(),
                         },
@@ -6434,6 +6471,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentLsp {
                             call_id: call.id.clone(),
                             kind,
@@ -6518,6 +6556,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentDiff,
             },
         );
@@ -6562,6 +6601,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentRun {
                     call_id: call.id.clone(),
                     command: command.clone(),
@@ -6585,6 +6625,7 @@ impl Engine {
                 request_id,
                 PendingRpcEntry {
                     sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
                     request: PendingRpcRequest::Ignore,
                 },
             );
@@ -6618,6 +6659,7 @@ impl Engine {
             request_id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::BackgroundTerminalControl { id, action },
             },
         );
@@ -6731,6 +6773,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentBackgroundOpen {
                     call_id: call.id.clone(),
                     command: command.clone(),
@@ -6784,6 +6827,7 @@ impl Engine {
             request_id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentTerminalOutput {
                     call_id: call.id.clone(),
                     id: terminal_id,
@@ -6921,6 +6965,7 @@ impl Engine {
                 id,
                 PendingRpcEntry {
                     sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
                     request: PendingRpcRequest::AgentRevertFile {
                         abs: abs.clone(),
                         hunk_index: hunk_idx,
@@ -6934,6 +6979,7 @@ impl Engine {
                 id,
                 PendingRpcEntry {
                     sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
                     request: PendingRpcRequest::AgentHunkWrite {
                         abs: abs.clone(),
                         prev_after,
@@ -6977,6 +7023,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentHunkWrite {
                     abs: abs.clone(),
                     prev_after,
@@ -7073,6 +7120,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentReview { keep },
             },
         );
@@ -7126,6 +7174,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatGetEditor { purpose },
             },
         );
@@ -7235,6 +7284,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ChatApplyEdit,
             },
         );

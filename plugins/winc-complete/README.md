@@ -189,6 +189,10 @@ All non-secret settings below are edited from the chat panel **gear** settings v
 | `acpCommand` | `""` | Custom ACP agent command line used when `acpAgent=custom` (overrides the preset) |
 | `acpInitCommand` | `""` | Optional shell command(s) run before starting any ACP agent (e.g. `fnm use 26`, `source ~/.nvm/nvm.sh && nvm use 22`); supports `{command}` for the agent command and auto-initializes the `fnm` environment for `fnm use …` |
 
+### Multi-tab sessions
+
+The chat header shows a session tab bar (`session_tabs`) with one tab per open conversation, a `●` running indicator for streaming/prewarming tabs, a close `×` per tab and a `+` button for a new tab. Each tab keeps its own conversation messages, draft/attachments, ACP process and session, model/mode controls, pending approvals, todo list, edited files, background terminals and in-flight stream. Switching tabs does not stop ACP processes or recreate sessions; background streaming, tool calls and title generation are routed back to their originating tab. New chat / History conversation clicks open or reuse a tab while all conversations remain in the shared history archive. Closing a tab stops its ACP process and stream; closing the last tab opens a fresh conversation. Open tabs live for the current plugin/Winc session (conversation history is persisted as before).
+
 ### Logs and diagnostics
 
 All plugin logs (including DEBUG) are appended with UTC timestamps to `%APPDATA%\winc-complete\logs\winc-complete.log` (override with `WINC_COMPLETE_LOG_FILE`; when the panel-settings path is redirected, the log lives under `logs/` next to it; the file rotates to `.log.old` at 4 MiB). Logs include plugin startup, key Winc requests, ACP launch commands/environment/pid, initialize/session setup, ACP agent stderr, non-JSON stdout, timeouts and errors. Open **Settings → Logs** (`settings_tab:5`) to view the latest log in the panel and use **Refresh logs** / **Clear log file**. API keys are not written by the plugin.

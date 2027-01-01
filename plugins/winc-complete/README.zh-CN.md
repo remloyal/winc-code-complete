@@ -190,6 +190,10 @@ globs: ["src/**/*.rs", "tests/**"]
 | `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 | `acpInitCommand` | `""` | 启动任意 ACP Agent 前执行的 Shell 指令（如 `fnm use 26`、`source ~/.nvm/nvm.sh && nvm use 22`）；支持 `{command}` 占位，`fnm use …` 会自动加载 fnm 环境 |
 
+### 多会话标签页
+
+聊天页顶部显示会话标签栏（`session_tabs`），每个打开的会话一个标签；运行中/预热中的标签显示 `●`，每个标签带关闭 `×`，末尾 `+` 可新建标签。每个标签独立保存对话消息、草稿/附件、ACP 进程与会话、模型/模式控件、待审批/权限请求、待办、已修改文件、后台终端和流式状态；切换标签不会停止 ACP 进程或重建会话。后台标签的流式输出、工具调用和标题生成会按标签路由回原标签。新建聊天（`new` / `session_tab_new` / `+` 菜单的新建聊天、新建 ACP 对话）或从历史打开会话时会创建或复用标签，历史记录仍作为共享归档保留所有会话。关闭标签会停止该标签的 ACP 进程、流式任务、后台终端并清理挂起请求；关闭最后一个标签会新建空会话标签。打开的标签仅在当前插件/Winc 会话内保留，对话历史仍照常持久化。
+
 ### 日志与问题定位
 
 插件的全部日志（含 DEBUG）都会带 UTC 时间戳追加写入 `%APPDATA%\winc-complete\logs\winc-complete.log`（可用 `WINC_COMPLETE_LOG_FILE` 覆盖；若重定向了面板设置路径，则写在同目录的 `logs/` 下；超过 4 MiB 轮转为 `.log.old`）。日志包含插件启动、关键 Winc 请求、ACP 启动命令/环境/pid、initialize 与会话创建、ACP Agent stderr、非 JSON stdout、超时与错误。打开 **设置 → 日志**（`settings_tab:5`）可在面板内查看最新日志，并提供 **刷新日志** / **清空日志文件**。插件不会主动记录 API Key。

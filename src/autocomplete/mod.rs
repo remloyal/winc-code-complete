@@ -38,14 +38,17 @@ pub enum WorkerEvent {
         result: Result<FimResponse, FimError>,
     },
     ChatDelta {
+        tab_id: u64,
         seq: u64,
         text: String,
     },
     ChatDone {
+        tab_id: u64,
         seq: u64,
         result: Result<crate::chat::llm::ChatTurnResult, FimError>,
     },
     ChatTest {
+        tab_id: u64,
         seq: u64,
         result: Result<String, String>,
     },
@@ -55,14 +58,17 @@ pub enum WorkerEvent {
         result: Result<Vec<crate::chat::llm::ModelInfo>, String>,
     },
     AgentFetch {
+        tab_id: u64,
         call_id: String,
         result: Result<String, String>,
     },
     AgentRead {
+        tab_id: u64,
         call_id: String,
         result: Result<String, String>,
     },
     AgentSubagent {
+        tab_id: u64,
         call_id: String,
         result: Result<String, String>,
     },
@@ -73,15 +79,18 @@ pub enum WorkerEvent {
         prompts: Vec<(String, crate::mcp::McpPrompt)>,
     },
     McpCall {
+        tab_id: u64,
         call_id: String,
         result: Result<String, String>,
     },
     McpPromptReady {
+        tab_id: u64,
         original_rest: String,
         result: Result<String, String>,
     },
     /// Background conversation title generation finished.
     ChatTitle {
+        tab_id: u64,
         conversation_id: u64,
         generation: u64,
         old_title: String,
@@ -94,6 +103,7 @@ pub enum WorkerEvent {
     },
     /// `@codebase` semantic lookup finished.
     CodebaseReady {
+        tab_id: u64,
         input: String,
         result: Result<String, String>,
     },
@@ -106,10 +116,12 @@ pub enum WorkerEvent {
     },
     /// Agent `search_codebase` tool finished.
     AgentCodebase {
+        tab_id: u64,
         call_id: String,
         result: Result<String, String>,
     },
     Acp {
+        tab_id: u64,
         event: crate::acp::AcpEvent,
     },
 }

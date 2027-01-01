@@ -480,6 +480,7 @@ fn filter_acp_prompt_blocks(
 fn acp_session_and_prompt(
     conn: Arc<Connection>,
     worker_tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
+    tab_id: u64,
     seq: u64,
     cwd: String,
     mcp_servers: Vec<Value>,
@@ -572,6 +573,7 @@ fn acp_session_and_prompt(
             (session_id, modes, config_options)
         };
         let _ = worker_tx.send(WorkerEvent::Acp {
+            tab_id,
             event: AcpEvent::SessionReady {
                 seq,
                 session_id: session_id.clone(),
@@ -592,12 +594,14 @@ fn acp_session_and_prompt(
                     json!({ "sessionId": session_id, "prompt": blocks }),
                 );
                 let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id,
                     event: AcpEvent::PromptDone { seq, result },
                 });
             }
         }
         Err(err) => {
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::PromptDone {
                     seq,
                     result: Err(err),
@@ -691,7 +695,7 @@ impl Engine {
     }
 
     /// Mirrors the active ACP session state into the page snapshot used by the renderer.
-    fn sync_acp_view(&self) {
+    pub(super) fn sync_acp_view(&self) {
         let view = if self.config.agent_backend == crate::config::AgentBackend::Acp
             && self.chat.agent_mode
         {
@@ -865,10 +869,12 @@ impl Engine {
             return false;
         };
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::SetMode(mode_id.clone());
         thread::spawn(move || {
             let result = crate::acp::session_set_mode(&conn, &session_id, &mode_id);
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -889,6 +895,7 @@ impl Engine {
             return false;
         };
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::SetConfig {
             id: config_id.clone(),
             value: value.clone(),
@@ -897,6 +904,7 @@ impl Engine {
             let result =
                 crate::acp::session_set_config_option(&conn, &session_id, &config_id, &value);
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -921,10 +929,12 @@ impl Engine {
             );
         }
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let append = cursor.as_deref().is_some_and(|cursor| !cursor.is_empty());
         thread::spawn(move || {
             let result = crate::acp::session_list(&conn, &cwd, cursor.as_deref());
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ListDone { result, append },
             });
         });
@@ -1005,6 +1015,7 @@ impl Engine {
                 cwd: cwd.clone(),
             }
         };
+        let tab_id = self.active_tab_id;
         thread::spawn(move || {
             let result = if load {
                 crate::acp::session_load(&conn, &session_id, &cwd, &mcp_servers)
@@ -1012,6 +1023,7 @@ impl Engine {
                 crate::acp::session_resume(&conn, &session_id, &cwd, &mcp_servers)
             };
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -1037,10 +1049,12 @@ impl Engine {
             );
         }
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::Close(session_id.clone());
         thread::spawn(move || {
             let result = crate::acp::session_close(&conn, &session_id);
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -1065,10 +1079,12 @@ impl Engine {
             );
         }
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::Delete(session_id.clone());
         thread::spawn(move || {
             let result = crate::acp::session_delete(&conn, &session_id);
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -1082,10 +1098,12 @@ impl Engine {
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::Authenticate(method_id.clone());
         thread::spawn(move || {
             let result = crate::acp::authenticate(&conn, &method_id);
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::ControlDone { kind, result },
             });
         });
@@ -1147,12 +1165,14 @@ impl Engine {
         self.sync_acp_view();
         let blocks = filter_acp_prompt_blocks(blocks, &capabilities);
         let worker_tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
         std::thread::spawn(move || {
             let result = conn.request(
                 "session/prompt",
                 json!({ "sessionId": session_id, "prompt": blocks }),
             );
             let _ = worker_tx.send(WorkerEvent::Acp {
+                tab_id,
                 event: AcpEvent::PromptDone { seq, result },
             });
         });
@@ -1210,11 +1230,13 @@ impl Engine {
                 cwd,
                 launch.env
             );
+            let tab_id = self.active_tab_id;
             let worker_tx = self.worker_tx.clone();
             self.chat.next_acp_conn_id = self.chat.next_acp_conn_id.wrapping_add(1);
             let conn_id = self.chat.next_acp_conn_id;
             let conn = match Connection::spawn(&launch, &cwd, move |incoming| {
                 let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id,
                     event: AcpEvent::Incoming { conn_id, incoming },
                 });
             }) {
@@ -1249,6 +1271,7 @@ impl Engine {
             page::set_acp_view(None);
             let worker_tx = self.worker_tx.clone();
             let thread_conn = conn.clone();
+            let thread_tab_id = tab_id;
             let thread_cwd = cwd.clone();
             let thread_mcp = mcp_servers;
             std::thread::spawn(move || {
@@ -1272,6 +1295,7 @@ impl Engine {
                     Err(err) => {
                         log_warn!("acp initialize failed ({}): {}", err.code, err.message);
                         let _ = worker_tx.send(WorkerEvent::Acp {
+                            tab_id: thread_tab_id,
                             event: AcpEvent::PromptDone {
                                 seq,
                                 result: Err(err),
@@ -1284,6 +1308,7 @@ impl Engine {
                 let capabilities = crate::acp::capabilities(&init);
                 let auth_methods = crate::acp::auth_methods(&init["authMethods"]);
                 let _ = worker_tx.send(WorkerEvent::Acp {
+                    tab_id: thread_tab_id,
                     event: AcpEvent::Initialized {
                         seq,
                         capabilities: capabilities.clone(),
@@ -1293,6 +1318,7 @@ impl Engine {
                 acp_session_and_prompt(
                     thread_conn,
                     worker_tx,
+                    thread_tab_id,
                     seq,
                     thread_cwd,
                     thread_mcp,
@@ -1328,10 +1354,12 @@ impl Engine {
                 self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
             );
             let worker_tx = self.worker_tx.clone();
+            let tab_id = self.active_tab_id;
             std::thread::spawn(move || {
                 acp_session_and_prompt(
                     conn,
                     worker_tx,
+                    tab_id,
                     seq,
                     cwd,
                     mcp_servers,
@@ -2283,6 +2311,7 @@ impl Engine {
                             id_rpc,
                             PendingRpcEntry {
                                 sent_at: Instant::now(),
+                                tab_id: self.active_tab_id,
                                 request: PendingRpcRequest::AcpWrite {
                                     request_id: id,
                                     conn,

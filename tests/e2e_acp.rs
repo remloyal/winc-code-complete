@@ -2365,3 +2365,268 @@ async fn e2e_acp_initialize_timeout_reports_error_and_logs_tab_shows_log_file() 
     assert!(status.success(), "plugin exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn wait_log_count(path: &PathBuf, needle: &str, expected: usize) -> String {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let log = fs::read_to_string(path).unwrap_or_default();
+            if log.lines().filter(|line| line.contains(needle)).count() >= expected {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {expected}x {needle:?}; got: {}",
+            fs::read_to_string(path).unwrap_or_default()
+        )
+    })
+}
+
+#[tokio::test]
+async fn e2e_acp_multiple_tabs_keep_sessions_and_route_background_events() {
+    let root =
+        std::env::temp_dir().join(format!("winc_complete_acp_tabs_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    // First tab conversation.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "first tab" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Hello from ACP.")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+
+    // New tab starts its own ACP process/session while the first tab stays open.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_new" }
+    }))
+    .await;
+    let two_tabs = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1").is_some()
+                && find_node(nodes, "session_tab:2").is_some()
+                && find_node(nodes, "acp_config:model").is_some()
+        })
+        .await;
+    let tabs_text = two_tabs.to_string();
+    assert!(tabs_text.contains("first tab"), "{tabs_text}");
+    wait_log_count(&mock_log, "session/new:", 2).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "second tab" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("second tab")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+
+    // Switching back keeps the first tab's messages and ACP session without reconnecting.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("first tab")
+            && !text.contains("ACP agent error")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "third tab1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    wait_log(&mock_log, &["prompt: third tab1"]).await;
+    let log = wait_log_count(&mock_log, "session/new:", 2).await;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("session/new:"))
+            .count(),
+        2,
+        "switching tabs must not recreate ACP sessions: {log}"
+    );
+
+    // Start a slow turn in tab 1, switch to tab 2, and verify the background turn still finishes.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SLOW background job" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:2" }
+    }))
+    .await;
+    let tab2_active = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(&msg["params"]["nodes"], "session_tab:2")
+                    .is_some_and(|node| node["primary"] == true)
+        })
+        .await;
+    assert!(
+        tab2_active.to_string().contains("second tab"),
+        "tab 2 should keep its conversation: {tab2_active}"
+    );
+    wait_log(&mock_log, &["slow trigger", "slow done"]).await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "session_tab:1")
+                .is_some_and(|node| !node["text"].as_str().unwrap_or("").starts_with("●"))
+    })
+    .await;
+
+    // Switching back shows the completed background reply.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("ACP_SLOW background job")
+            && text.contains("Hello from ACP.")
+    })
+    .await;
+
+    // Closing the active tab switches back to the remaining tab and removes its button.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:2" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "session_tab:2")
+                .is_some_and(|node| node["primary"] == true)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_close:2" }
+    }))
+    .await;
+    let closed = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1").is_some()
+                && find_node(nodes, "session_tab:2").is_none()
+        })
+        .await;
+    assert!(
+        closed.to_string().contains("ACP_SLOW background job"),
+        "tab 1 should remain active after closing tab 2: {closed}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}

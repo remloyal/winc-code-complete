@@ -1828,6 +1828,11 @@ pub fn run_mock_agent() {
                         }),
                     );
                 }
+                if prompt.contains("ACP_SLOW") {
+                    log("slow trigger");
+                    thread::sleep(Duration::from_millis(400));
+                    log("slow done");
+                }
                 chunk(&mut out, &session, "Hello from ACP.");
                 if prompt.contains("permission") {
                     let rid = next_id;

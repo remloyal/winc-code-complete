@@ -5112,3 +5112,260 @@ async fn e2e_chat_in_conversation_search_filters_messages() {
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     server.abort();
 }
+
+#[tokio::test]
+async fn e2e_chat_multiple_tabs_preserve_drafts_and_background_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(Mutex::new(0usize));
+    let counter_srv = counter.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some((_headers, body)) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let index = {
+                let mut n = counter_srv.lock().await;
+                *n += 1;
+                *n
+            };
+            let slow = body.to_string().contains("SLOW background");
+            if slow {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let chunk = json!({
+                "choices": [{ "delta": { "content": format!("Reply {index}") } }]
+            });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = HostClient::spawn("tabs").await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": format!("http://{addr}/v1"),
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "autoContext": false
+            },
+            "workspace": { "path": "C:/tmp/proj" },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+
+    // First tab conversation + draft.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello one" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reply 1")
+            && text.contains("\"id\":\"send\"")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "draft one" }
+    }))
+    .await;
+
+    // Open a second tab and send a turn there.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_new" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "session_tab:1").is_some()
+            && find_node(nodes, "session_tab:2").is_some()
+            && !msg.to_string().contains("Reply 1")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello two" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reply 2")
+            && text.contains("\"id\":\"send\"")
+    })
+    .await;
+
+    // Switch back to tab 1: messages and draft are restored.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reply 1")
+            && text.contains("\"value\":\"draft one\"")
+            && find_node(&msg["params"]["nodes"], "session_tab:1")
+                .is_some_and(|node| node["primary"] == true)
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:2" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Reply 2")
+            && !text.contains("Reply 1")
+            && text.contains("\"value\":\"\"")
+    })
+    .await;
+
+    // Start a slow turn in tab 2, switch to tab 1 while it runs, and verify the reply is routed
+    // back to tab 2 without leaking into tab 1.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "SLOW background" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    let background_render = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Reply 1")
+                && !text.contains("SLOW background")
+                && find_node(nodes, "session_tab:2")
+                    .is_some_and(|node| !node["text"].as_str().unwrap_or("").starts_with("●"))
+        })
+        .await;
+    assert!(
+        !background_render.to_string().contains("Reply 3"),
+        "background reply must not leak into tab 1: {background_render}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:2" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("SLOW background")
+            && text.contains("Reply 3")
+    })
+    .await;
+
+    // Closing the active tab falls back to tab 1 with its draft and messages intact.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_close:2" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "session_tab:1").is_some()
+            && find_node(nodes, "session_tab:2").is_none()
+            && text.contains("Reply 1")
+            && text.contains("\"value\":\"draft one\"")
+    })
+    .await;
+
+    // Closing the last tab opens a fresh conversation tab; the old chat stays in history.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_close:1" }
+    }))
+    .await;
+    let last_closed = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1").is_none()
+                && find_node(nodes, "session_tab:3").is_some()
+                && text.contains("Ask about your code.")
+                && !text.contains("Reply 1")
+        })
+        .await;
+    assert!(
+        last_closed.to_string().contains("session_tab_new"),
+        "{last_closed}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = std::fs::remove_file(host.settings_path);
+}

@@ -214,6 +214,22 @@ impl Drop for HistoryLock {
     }
 }
 
+/// Per-tab UI/stream state held in `ChatSession` so switching open tabs restores each
+/// conversation's draft, attachments, streaming buffer and notices.
+#[derive(Default)]
+pub struct SessionUiState {
+    pub draft: String,
+    pub attached: Vec<ContextItem>,
+    pub attached_images: Vec<ImageAttachment>,
+    pub streaming: bool,
+    pub stream_buf: String,
+    pub last_error: Option<String>,
+    pub notice: Option<String>,
+    pub usage: TokenUsage,
+    pub pending_delete: Option<u64>,
+    pub show_help: bool,
+}
+
 pub struct ChatSession {
     pub conversations: Vec<Conversation>,
     pub active: usize,
@@ -250,6 +266,51 @@ impl Default for ChatSession {
 }
 
 impl ChatSession {
+    /// Moves the active tab's UI/stream state out, leaving empty defaults behind.
+    pub fn take_ui_state(&mut self) -> SessionUiState {
+        SessionUiState {
+            draft: std::mem::take(&mut self.draft),
+            attached: std::mem::take(&mut self.attached),
+            attached_images: std::mem::take(&mut self.attached_images),
+            streaming: std::mem::replace(&mut self.streaming, false),
+            stream_buf: std::mem::take(&mut self.stream_buf),
+            last_error: self.last_error.take(),
+            notice: self.notice.take(),
+            usage: std::mem::take(&mut self.usage),
+            pending_delete: self.pending_delete.take(),
+            show_help: std::mem::replace(&mut self.show_help, false),
+        }
+    }
+
+    pub fn apply_ui_state(&mut self, state: SessionUiState) {
+        self.draft = state.draft;
+        self.attached = state.attached;
+        self.attached_images = state.attached_images;
+        self.streaming = state.streaming;
+        self.stream_buf = state.stream_buf;
+        self.last_error = state.last_error;
+        self.notice = state.notice;
+        self.usage = state.usage;
+        self.pending_delete = state.pending_delete;
+        self.show_help = state.show_help;
+    }
+
+    pub fn active_conversation_id(&self) -> u64 {
+        self.current().id
+    }
+
+    pub fn activate_conversation(&mut self, conversation_id: u64) -> bool {
+        let Some(idx) = self
+            .conversations
+            .iter()
+            .position(|conversation| conversation.id == conversation_id)
+        else {
+            return false;
+        };
+        self.active = idx;
+        true
+    }
+
     pub fn load(history_path: PathBuf) -> Self {
         let mut session = Self {
             conversations: Vec::new(),
@@ -325,26 +386,6 @@ impl ChatSession {
         self.usage = TokenUsage::default();
         self.show_help = false;
         self.save();
-    }
-
-    pub fn switch_conversation(&mut self, conversation_id: u64) {
-        if self.streaming {
-            return;
-        }
-        if let Some(idx) = self
-            .conversations
-            .iter()
-            .position(|c| c.id == conversation_id)
-        {
-            self.active = idx;
-            self.attached.clear();
-            self.attached_images.clear();
-            self.last_error = None;
-            self.notice = None;
-            self.pending_delete = None;
-            self.show_help = false;
-            self.save();
-        }
     }
 
     pub fn clear_current(&mut self) {

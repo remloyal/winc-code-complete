@@ -34,6 +34,7 @@ use crate::autocomplete::postprocess::{
     advance_position, clean_completion, clean_final_completion, normalize_lf,
 };
 use crate::autocomplete::WorkerEvent;
+use crate::chat::page;
 use crate::chat::panel_settings::SavedPanelSettings;
 use crate::config::{apply_autocomplete_role, ConfigIssue, PluginConfig, Provider};
 use crate::i18n::UiLocale;
@@ -92,7 +93,17 @@ struct PendingTrigger {
 #[derive(Debug)]
 struct PendingRpcEntry {
     sent_at: Instant,
+    tab_id: u64,
     request: PendingRpcRequest,
+}
+
+/// An open (inactive) session tab. The active tab lives in `Engine::chat`; its session UI state
+/// lives in `ChatRuntime::session` and its per-tab state in `ChatRuntime::tab`.
+pub(super) struct OpenTab {
+    pub id: u64,
+    pub conversation_id: u64,
+    pub tab: crate::chat::TabState,
+    pub ui: crate::chat::session::SessionUiState,
 }
 
 /// One file staged by a multi-file `apply_patch` call.
@@ -359,6 +370,14 @@ pub struct Engine {
     next_rpc_id: u64,
 
     chat: crate::chat::ChatRuntime,
+    /// Inactive open session tabs (the active tab is `chat`).
+    tabs: Vec<OpenTab>,
+    /// Display order of all open tab ids (including the active tab).
+    tab_order: Vec<u64>,
+    active_tab_id: u64,
+    next_tab_id: u64,
+    /// True while dispatching a background tab's async event so UI output stays suppressed.
+    background_dispatch: bool,
     chat_client: Option<crate::chat::llm::ChatClient>,
     terminal_history: crate::chat::context_extras::TerminalHistory,
     embeddings_index: Option<std::sync::Arc<crate::autocomplete::embeddings::EmbeddingIndex>>,
@@ -412,6 +431,11 @@ impl Engine {
             pending: HashMap::new(),
             next_rpc_id: 0,
             chat: crate::chat::ChatRuntime::default(),
+            tabs: Vec::new(),
+            tab_order: vec![1],
+            active_tab_id: 1,
+            next_tab_id: 2,
+            background_dispatch: false,
             chat_client: crate::chat::llm::ChatClient::new().ok(),
             terminal_history: crate::chat::context_extras::TerminalHistory::default(),
             embeddings_index: None,
@@ -433,6 +457,522 @@ impl Engine {
         self.in_flight = None;
         if let Some(handle) = self.in_flight_task.take() {
             handle.abort();
+        }
+    }
+
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        id
+    }
+
+    fn conversation_title(&self, conversation_id: u64) -> String {
+        self.chat
+            .session
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .map(|conversation| conversation.title.clone())
+            .unwrap_or_else(|| "New chat".to_owned())
+    }
+
+    fn capture_active_tab(&mut self) -> OpenTab {
+        let id = self.active_tab_id;
+        let conversation_id = self.chat.session.active_conversation_id();
+        let ui = self.chat.session.take_ui_state();
+        let tab = std::mem::take(&mut self.chat.tab);
+        OpenTab {
+            id,
+            conversation_id,
+            tab,
+            ui,
+        }
+    }
+
+    fn load_active_tab(&mut self, tab: OpenTab) {
+        self.chat.tab = tab.tab;
+        self.chat.session.apply_ui_state(tab.ui);
+        if !self.chat.session.activate_conversation(tab.conversation_id) {
+            if self.chat.session.conversations.is_empty() {
+                self.chat.session.push_empty_conversation();
+            }
+            self.chat.session.active = self
+                .chat
+                .session
+                .active
+                .min(self.chat.session.conversations.len().saturating_sub(1));
+        }
+        self.active_tab_id = tab.id;
+    }
+
+    pub(super) fn tab_id_for_conversation(&self, conversation_id: u64) -> Option<u64> {
+        if self.chat.session.active_conversation_id() == conversation_id {
+            return Some(self.active_tab_id);
+        }
+        self.tabs
+            .iter()
+            .find(|tab| tab.conversation_id == conversation_id)
+            .map(|tab| tab.id)
+    }
+
+    fn current_tab_is_reusable(&self) -> bool {
+        self.chat.session.current().messages.is_empty()
+            && !self.chat.session.streaming
+            && !self.chat.agent_turn_active
+            && self
+                .chat
+                .acp
+                .as_ref()
+                .is_none_or(|rt| rt.session_id.is_none())
+    }
+
+    fn clear_ui_modes(&mut self) {
+        self.chat.history_mode = false;
+        self.chat.settings_mode = false;
+        self.chat.model_picker = None;
+        self.chat.pending_models_profile = None;
+        self.chat.connection_test = None;
+        self.chat.log_view = None;
+        self.chat.session.pending_delete = None;
+        page::set_chat_search(false, String::new());
+    }
+
+    pub(super) fn session_tab_views(&self) -> Vec<page::SessionTabView> {
+        self.tab_order
+            .iter()
+            .filter_map(|id| {
+                if *id == self.active_tab_id {
+                    Some(page::SessionTabView {
+                        id: *id,
+                        title: self.chat.session.current().title.clone(),
+                        active: true,
+                        streaming: self.chat.session.streaming
+                            || self.chat.agent_turn_active
+                            || self.chat.acp_prewarm_seq.is_some(),
+                    })
+                } else {
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.id == *id)
+                        .map(|tab| page::SessionTabView {
+                            id: *id,
+                            title: self.conversation_title(tab.conversation_id),
+                            active: false,
+                            streaming: tab.ui.streaming
+                                || tab.tab.agent_turn_active
+                                || tab.tab.acp_prewarm_seq.is_some(),
+                        })
+                }
+            })
+            .collect()
+    }
+
+    /// Switches the active session tab, preserving each tab's conversation, ACP process and
+    /// in-flight streaming state.
+    pub(super) fn switch_tab(&mut self, tab_id: u64) {
+        if tab_id == self.active_tab_id {
+            return;
+        }
+        let Some(pos) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let old = self.capture_active_tab();
+        let target = self.tabs.remove(pos);
+        self.tabs.push(old);
+        self.load_active_tab(target);
+        self.clear_ui_modes();
+        self.chat.session.save();
+        self.sync_acp_view();
+        self.render_chat_full();
+        if self.chat.open {
+            self.focus_chat_input();
+        }
+        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+            self.prewarm_acp();
+        }
+    }
+
+    /// Routes an async event to `tab_id`, temporarily swapping a background tab into place when
+    /// needed so existing handlers keep working; UI rendering stays suppressed while background.
+    pub(super) fn with_tab_event<F>(&mut self, tab_id: u64, render_after: bool, f: F) -> bool
+    where
+        F: FnOnce(&mut Self),
+    {
+        if tab_id == self.active_tab_id {
+            f(self);
+            return true;
+        }
+        let Some(pos) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let old_id = self.active_tab_id;
+        let old_conv = self.chat.session.active_conversation_id();
+        let old_ui = self.chat.session.take_ui_state();
+        let old_tab = std::mem::take(&mut self.chat.tab);
+        let target = self.tabs.remove(pos);
+        self.chat.tab = target.tab;
+        self.chat.session.apply_ui_state(target.ui);
+        self.chat
+            .session
+            .activate_conversation(target.conversation_id);
+        self.active_tab_id = target.id;
+        let previous_background = self.background_dispatch;
+        self.background_dispatch = true;
+        f(self);
+        let new_ui = self.chat.session.take_ui_state();
+        let new_tab = std::mem::take(&mut self.chat.tab);
+        self.tabs.push(OpenTab {
+            id: target.id,
+            conversation_id: target.conversation_id,
+            tab: new_tab,
+            ui: new_ui,
+        });
+        self.chat.session.apply_ui_state(old_ui);
+        if !self.chat.session.activate_conversation(old_conv) {
+            self.chat.session.active = self
+                .chat
+                .session
+                .active
+                .min(self.chat.session.conversations.len().saturating_sub(1));
+        }
+        self.chat.tab = old_tab;
+        self.active_tab_id = old_id;
+        self.background_dispatch = previous_background;
+        self.sync_acp_view();
+        if render_after && self.chat.open && !previous_background {
+            self.render_chat_full();
+        }
+        true
+    }
+
+    fn reuse_current_tab(&mut self, agent_mode: bool, title_reset: bool) {
+        self.chat_reset_acp();
+        self.clear_background_terminals();
+        self.chat.agent_always_allow.clear();
+        let usage = TokenUsage::default();
+        self.chat
+            .session
+            .apply_ui_state(crate::chat::session::SessionUiState {
+                usage,
+                ..Default::default()
+            });
+        if title_reset {
+            let conv = self.chat.session.current_mut();
+            conv.title = "New chat".to_owned();
+            conv.summary = None;
+        }
+        self.chat.tab = crate::chat::TabState::default();
+        self.chat.tab.agent_mode = agent_mode;
+        self.clear_ui_modes();
+        self.sync_acp_view();
+        self.render_chat_full();
+        if self.chat.open {
+            self.focus_chat_input();
+        }
+        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+            self.prewarm_acp();
+        }
+    }
+
+    /// Creates a new session tab (or resets the current empty tab) with a fresh conversation.
+    pub(super) fn open_new_chat_tab(&mut self, agent_mode: bool) {
+        if self.current_tab_is_reusable() {
+            self.reuse_current_tab(agent_mode, true);
+            return;
+        }
+        let old = self.capture_active_tab();
+        self.tabs.push(old);
+        self.chat.session.new_conversation();
+        self.chat
+            .session
+            .apply_ui_state(crate::chat::session::SessionUiState::default());
+        let id = self.alloc_tab_id();
+        self.active_tab_id = id;
+        self.tab_order.push(id);
+        self.chat.tab = crate::chat::TabState::default();
+        self.chat.tab.agent_mode = agent_mode;
+        self.clear_ui_modes();
+        self.sync_acp_view();
+        self.render_chat_full();
+        if self.chat.open {
+            self.focus_chat_input();
+        }
+        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+            self.prewarm_acp();
+        }
+    }
+
+    /// Opens a saved conversation in a tab (reusing an empty active tab when possible).
+    pub(super) fn open_conversation_tab(&mut self, conversation_id: u64) {
+        if !self
+            .chat
+            .session
+            .conversations
+            .iter()
+            .any(|conversation| conversation.id == conversation_id)
+        {
+            return;
+        }
+        if let Some(tab_id) = self.tab_id_for_conversation(conversation_id) {
+            if tab_id == self.active_tab_id {
+                self.clear_ui_modes();
+                self.render_chat_full();
+                if self.chat.open {
+                    self.focus_chat_input();
+                }
+            } else {
+                self.switch_tab(tab_id);
+            }
+            return;
+        }
+        let agent_mode = self.chat.agent_mode;
+        if self.current_tab_is_reusable() {
+            self.chat_reset_acp();
+            self.clear_background_terminals();
+            self.chat.agent_always_allow.clear();
+            self.chat
+                .session
+                .apply_ui_state(crate::chat::session::SessionUiState::default());
+            self.chat.session.activate_conversation(conversation_id);
+            self.chat.tab = crate::chat::TabState::default();
+            self.chat.tab.agent_mode = agent_mode;
+            self.clear_ui_modes();
+            self.sync_acp_view();
+            self.render_chat_full();
+            if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp
+            {
+                self.prewarm_acp();
+            }
+            return;
+        }
+        let old = self.capture_active_tab();
+        self.tabs.push(old);
+        let id = self.alloc_tab_id();
+        self.active_tab_id = id;
+        self.tab_order.push(id);
+        self.chat.tab = crate::chat::TabState::default();
+        self.chat.tab.agent_mode = agent_mode;
+        self.chat
+            .session
+            .apply_ui_state(crate::chat::session::SessionUiState::default());
+        self.chat.session.activate_conversation(conversation_id);
+        self.clear_ui_modes();
+        self.sync_acp_view();
+        self.render_chat_full();
+        if self.chat.open {
+            self.focus_chat_input();
+        }
+        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+            self.prewarm_acp();
+        }
+    }
+
+    fn stop_inactive_tab_resources(&mut self, tab: &mut OpenTab) {
+        if let Some(task) = tab.tab.task.take() {
+            task.abort();
+        }
+        if let Some(acp) = tab.tab.acp.take() {
+            acp.conn.stop(acp.session_id);
+        }
+        tab.tab.acp_permission = None;
+        tab.tab.acp_resume_candidate = None;
+        tab.tab.acp_prompt_blocks = None;
+        tab.tab.acp_auth_retry = None;
+        tab.tab.acp_prewarm_seq = None;
+        tab.tab.acp_pending_prompt = None;
+        tab.tab.todo_items.clear();
+        tab.ui.streaming = false;
+        tab.ui.stream_buf.clear();
+        let ids: Vec<u64> = tab
+            .tab
+            .background_terminals
+            .drain(..)
+            .map(|(id, _)| id)
+            .collect();
+        tab.tab.background_terminal_exits.clear();
+        for id in ids {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
+        }
+    }
+
+    fn reset_active_tab_for_discard(&mut self) {
+        if let Some(task) = self.chat.task.take() {
+            task.abort();
+        }
+        if let Some(acp) = self.chat.acp.take() {
+            acp.conn.stop(acp.session_id);
+        }
+        self.chat.acp_permission = None;
+        self.chat.acp_resume_candidate = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
+        self.chat.acp_prewarm_seq = None;
+        self.chat.acp_pending_prompt = None;
+        self.chat.todo_items.clear();
+        self.chat.agent_turn_active = false;
+        self.chat.pending_approval = None;
+        self.chat.agent_in_flight.clear();
+        self.chat.pending_tool_calls.clear();
+        let ids: Vec<u64> = self
+            .chat
+            .background_terminals
+            .drain(..)
+            .map(|(id, _)| id)
+            .collect();
+        self.chat.background_terminal_exits.clear();
+        for id in ids {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
+        }
+        self.chat
+            .session
+            .apply_ui_state(crate::chat::session::SessionUiState::default());
+        self.chat.tab = crate::chat::TabState::default();
+        self.page_reset_acp_view();
+    }
+
+    fn page_reset_acp_view(&mut self) {
+        page::set_acp_view(None);
+    }
+
+    pub(super) fn close_tab(&mut self, tab_id: u64) {
+        if !self.tab_order.contains(&tab_id) {
+            return;
+        }
+        let Some(position) = self.tab_order.iter().position(|id| *id == tab_id) else {
+            return;
+        };
+        if tab_id == self.active_tab_id {
+            self.reset_active_tab_for_discard();
+            self.pending.retain(|_, entry| entry.tab_id != tab_id);
+            self.tab_order.remove(position);
+            if self.tab_order.is_empty() {
+                let new_id = self.alloc_tab_id();
+                self.chat.session.apply_ui_state(Default::default());
+                self.chat
+                    .session
+                    .activate_conversation(self.chat.session.current().id);
+                self.chat.session.new_conversation();
+                self.active_tab_id = new_id;
+                self.tab_order.push(new_id);
+                self.chat.tab = crate::chat::TabState::default();
+            } else {
+                let next_position = position.min(self.tab_order.len().saturating_sub(1));
+                let next_id = self.tab_order[next_position];
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == next_id) {
+                    let target = self.tabs.remove(index);
+                    self.load_active_tab(target);
+                }
+            }
+            self.sync_acp_view();
+            self.render_chat_full();
+            if self.chat.open && !self.chat.history_mode && !self.chat.settings_mode {
+                self.focus_chat_input();
+            }
+            if !self.chat.history_mode
+                && !self.chat.settings_mode
+                && self.chat.agent_mode
+                && self.config.agent_backend == crate::config::AgentBackend::Acp
+            {
+                self.prewarm_acp();
+            }
+        } else if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            let mut tab = self.tabs.remove(index);
+            self.stop_inactive_tab_resources(&mut tab);
+            self.pending.retain(|_, entry| entry.tab_id != tab_id);
+            self.tab_order.retain(|id| *id != tab_id);
+            self.render_chat_full();
+        }
+    }
+
+    pub(super) fn reset_all_acp(&mut self) {
+        self.chat_reset_acp();
+        for tab in &mut self.tabs {
+            if let Some(task) = tab.tab.task.take() {
+                task.abort();
+            }
+            if let Some(acp) = tab.tab.acp.take() {
+                acp.conn.stop(acp.session_id);
+            }
+            tab.tab.acp_permission = None;
+            tab.tab.acp_resume_candidate = None;
+            tab.tab.acp_prompt_blocks = None;
+            tab.tab.acp_auth_retry = None;
+            tab.tab.acp_prewarm_seq = None;
+            tab.tab.acp_pending_prompt = None;
+            tab.tab.todo_items.clear();
+            tab.tab.stream_seq = tab.tab.stream_seq.wrapping_add(1);
+            tab.tab.agent_turn_active = false;
+            tab.tab.pending_approval = None;
+            tab.tab.agent_in_flight.clear();
+            tab.tab.pending_tool_calls.clear();
+            tab.ui.streaming = false;
+            tab.ui.stream_buf.clear();
+        }
+    }
+
+    pub(super) fn clear_all_background_terminals(&mut self) {
+        self.clear_background_terminals();
+        let mut remaining = Vec::new();
+        for tab in &mut self.tabs {
+            let ids: Vec<u64> = tab
+                .tab
+                .background_terminals
+                .drain(..)
+                .map(|(id, _)| id)
+                .collect();
+            tab.tab.background_terminal_exits.clear();
+            remaining.extend(ids);
+        }
+        for id in remaining {
+            let request_id = self.alloc_id();
+            self.pending.insert(
+                request_id,
+                PendingRpcEntry {
+                    sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
+                    request: PendingRpcRequest::Ignore,
+                },
+            );
+            self.rpc
+                .request(request_id, "winc/closeTerminal", json!({ "id": id }));
+        }
+    }
+
+    pub(super) fn shutdown_all_tabs(&mut self) {
+        self.clear_all_background_terminals();
+        self.chat_reset_acp();
+        for tab in &mut self.tabs {
+            if let Some(task) = tab.tab.task.take() {
+                task.abort();
+            }
+            if let Some(acp) = tab.tab.acp.take() {
+                acp.conn.stop(acp.session_id);
+            }
+            tab.tab.acp_permission = None;
+            tab.tab.acp_pending_prompt = None;
+        }
+        if let Some(task) = self.chat.task.take() {
+            task.abort();
         }
     }
 
@@ -481,6 +1021,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::TerminalList,
             },
         );
@@ -598,33 +1139,70 @@ impl Engine {
 
     pub fn handle_worker_event(&mut self, event: WorkerEvent) {
         match event {
-            WorkerEvent::ChatDelta { seq, text } => {
-                self.chat_worker_event(seq, Some(text), None);
+            WorkerEvent::ChatDelta { tab_id, seq, text } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_worker_event(seq, Some(text), None);
+                });
             }
-            WorkerEvent::ChatDone { seq, result } => {
+            WorkerEvent::ChatDone {
+                tab_id,
+                seq,
+                result,
+            } => {
                 let mapped = result.map_err(|e| format!("{}: {}", e.short_label(), e.detail()));
-                self.chat_worker_event(seq, None, Some(mapped));
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.chat_worker_event(seq, None, Some(mapped));
+                });
             }
-            WorkerEvent::ChatTest { seq, result } => {
-                self.chat_connection_test_event(seq, result);
+            WorkerEvent::ChatTest {
+                tab_id,
+                seq,
+                result,
+            } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.chat_connection_test_event(seq, result);
+                });
             }
             WorkerEvent::ChatTitle {
+                tab_id,
                 conversation_id,
                 generation,
                 old_title,
                 result,
-            } => self.chat_title_event(conversation_id, generation, old_title, result),
+            } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.chat_title_event(conversation_id, generation, old_title, result);
+                });
+            }
             WorkerEvent::ProfileModels { profile_id, result } => {
                 self.chat_profile_models_event(profile_id, result);
             }
-            WorkerEvent::AgentFetch { call_id, result } => {
-                self.chat_agent_fetch_event(call_id, result);
+            WorkerEvent::AgentFetch {
+                tab_id,
+                call_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_fetch_event(call_id, result);
+                });
             }
-            WorkerEvent::AgentRead { call_id, result } => {
-                self.chat_agent_read_event(call_id, result);
+            WorkerEvent::AgentRead {
+                tab_id,
+                call_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_read_event(call_id, result);
+                });
             }
-            WorkerEvent::AgentSubagent { call_id, result } => {
-                self.chat_agent_subagent_event(call_id, result);
+            WorkerEvent::AgentSubagent {
+                tab_id,
+                call_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_subagent_event(call_id, result);
+                });
             }
             WorkerEvent::McpReady {
                 generation,
@@ -632,13 +1210,24 @@ impl Engine {
                 tools,
                 prompts,
             } => self.chat_mcp_ready(generation, connections, tools, prompts),
-            WorkerEvent::McpCall { call_id, result } => {
-                self.chat_mcp_call_event(call_id, result);
+            WorkerEvent::McpCall {
+                tab_id,
+                call_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_mcp_call_event(call_id, result);
+                });
             }
             WorkerEvent::McpPromptReady {
+                tab_id,
                 original_rest,
                 result,
-            } => self.chat_mcp_prompt_event(original_rest, result),
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_mcp_prompt_event(original_rest, result);
+                });
+            }
             WorkerEvent::EmbeddingsReady { generation, result } => {
                 if generation == self.embeddings_generation {
                     match result {
@@ -657,8 +1246,14 @@ impl Engine {
                     }
                 }
             }
-            WorkerEvent::CodebaseReady { input, result } => {
-                self.chat_codebase_event(input, result);
+            WorkerEvent::CodebaseReady {
+                tab_id,
+                input,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_codebase_event(input, result);
+                });
             }
             WorkerEvent::NextEdit {
                 document,
@@ -668,10 +1263,31 @@ impl Engine {
             } => {
                 self.chat_next_edit_event(document, revision, before, result);
             }
-            WorkerEvent::AgentCodebase { call_id, result } => {
-                self.chat_agent_codebase_event(call_id, result);
+            WorkerEvent::AgentCodebase {
+                tab_id,
+                call_id,
+                result,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_codebase_event(call_id, result);
+                });
             }
-            WorkerEvent::Acp { event } => self.chat_acp_event(event),
+            WorkerEvent::Acp { tab_id, event } => {
+                let render_after = matches!(
+                    &event,
+                    crate::acp::AcpEvent::PromptDone { .. }
+                        | crate::acp::AcpEvent::ControlDone { .. }
+                        | crate::acp::AcpEvent::SessionReady { .. }
+                        | crate::acp::AcpEvent::ListDone { .. }
+                        | crate::acp::AcpEvent::Incoming {
+                            incoming: crate::acp::Incoming::Closed,
+                            ..
+                        }
+                );
+                self.with_tab_event(tab_id, render_after, |engine| {
+                    engine.chat_acp_event(event);
+                });
+            }
             WorkerEvent::Partial {
                 seq,
                 document,
@@ -882,7 +1498,7 @@ impl Engine {
             "winc/exit" => {
                 self.exit = true;
                 self.cancel_in_flight();
-                self.chat_reset_acp();
+                self.shutdown_all_tabs();
                 self.stop_mcp();
             }
             _ => {}
@@ -970,6 +1586,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::Ignore,
             },
         );
@@ -1019,7 +1636,7 @@ impl Engine {
         self.last_error = None;
         self.request_api_key(false, None);
         self.update_status();
-        self.chat_reset_acp();
+        self.reset_all_acp();
         self.chat_on_settings_changed();
         self.refresh_embeddings_index();
     }
@@ -1202,8 +1819,8 @@ impl Engine {
     }
 
     fn on_workspace_changed(&mut self, params: &Value) {
-        self.chat_reset_acp();
-        self.clear_background_terminals();
+        self.reset_all_acp();
+        self.clear_all_background_terminals();
         self.workspace_root = extract_workspace_root(params);
         self.refresh_mcp();
         self.refresh_embeddings_index();
@@ -1604,6 +2221,17 @@ impl Engine {
         let Some(entry) = self.pending.remove(&id) else {
             return;
         };
+        let tab_id = entry.tab_id;
+        if tab_id == self.active_tab_id {
+            self.handle_response_entry(entry, msg);
+        } else {
+            self.with_tab_event(tab_id, true, |engine| {
+                engine.handle_response_entry(entry, msg);
+            });
+        }
+    }
+
+    fn handle_response_entry(&mut self, entry: PendingRpcEntry, msg: &Value) {
         if matches!(
             &entry.request,
             PendingRpcRequest::ChatGetSecret { .. }
@@ -1710,6 +2338,7 @@ impl Engine {
                         request_id,
                         PendingRpcEntry {
                             sent_at: Instant::now(),
+                            tab_id: self.active_tab_id,
                             request: PendingRpcRequest::TerminalOutput,
                         },
                     );
@@ -1925,6 +2554,7 @@ impl Engine {
                     id,
                     PendingRpcEntry {
                         sent_at: Instant::now(),
+                        tab_id: self.active_tab_id,
                         request: PendingRpcRequest::LspDiagnostics { document },
                     },
                 );
@@ -1985,6 +2615,7 @@ impl Engine {
                 id,
                 PendingRpcEntry {
                     sent_at: Instant::now(),
+                    tab_id: self.active_tab_id,
                     request: PendingRpcRequest::LspLookup {
                         document,
                         revision,
@@ -2594,6 +3225,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::GetSecret {
                     provider: self.config.provider,
                     notify_if_missing,
@@ -2638,6 +3270,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::ResyncEditor,
             },
         );
@@ -2653,6 +3286,7 @@ impl Engine {
             id,
             PendingRpcEntry {
                 sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
                 request: PendingRpcRequest::LspServers { document },
             },
         );

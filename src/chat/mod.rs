@@ -273,9 +273,9 @@ impl ModelPickerState {
     }
 }
 
-pub struct ChatRuntime {
-    pub session: ChatSession,
-    pub open: bool,
+/// Per-tab runtime state (everything except the shared conversation store and global UI/workspace
+/// state). `ChatRuntime` derefs to this struct, so existing field access keeps working.
+pub struct TabState {
     pub dirty_full: bool,
     pub dirty_stream: bool,
     pub flush_at: Option<Instant>,
@@ -283,21 +283,8 @@ pub struct ChatRuntime {
     /// Model name used for the in-flight chat/agent stream (for per-message cost).
     pub stream_model: Option<String>,
     pub next_seq: u64,
-    pub history_mode: bool,
-    pub settings_mode: bool,
-    pub settings_draft: crate::chat::panel_settings::SettingsDraft,
-    /// Active category tab in the in-page settings view (0..=5).
-    pub settings_tab: usize,
-    /// Cached log file tail shown in the settings Logs tab.
-    pub log_view: Option<String>,
-    /// Fetched model candidate picker open over the settings view.
-    pub model_picker: Option<ModelPickerState>,
-    /// Profile id of an in-flight "fetch available models" request.
-    pub pending_models_profile: Option<String>,
     /// Reasoning API value selected in the composer for the active model (None = default).
     pub reasoning_effort: Option<String>,
-    pub connection_test: Option<ConnectionTest>,
-    pub connection_test_seq: u64,
     /// True while an export write/keep request is in flight.
     pub export_pending: bool,
     /// Monotonic id for background auto-title requests.
@@ -316,7 +303,6 @@ pub struct ChatRuntime {
     pub background_terminals: Vec<(u64, String)>,
     /// Exit labels for background terminals reported by `winc/terminalExited`.
     pub background_terminal_exits: HashMap<u64, String>,
-    pub last_action: Option<(String, Instant)>,
     pub apply_targets: HashMap<(u64, usize), ApplyTarget>,
     pub pending_apply_target: Option<ApplyTarget>,
     pub task: Option<JoinHandle<()>>,
@@ -336,14 +322,6 @@ pub struct ChatRuntime {
     pub turn_expanded: String,
     /// Task list for the current conversation (from `update_todo` or ACP `plan`).
     pub todo_items: Vec<TodoItem>,
-    /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
-    pub mcp_tools: Vec<crate::mcp::McpTool>,
-    /// MCP prompt templates advertised by connected servers (server name, prompt).
-    pub mcp_prompts: Vec<(String, crate::mcp::McpPrompt)>,
-    pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
-    pub mcp_generation: u64,
-    /// True when the last `refresh_mcp` was requested by the user (show completion notice).
-    pub mcp_refresh_notice: bool,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -358,33 +336,18 @@ pub struct ChatRuntime {
     pub acp_prewarm_seq: Option<u64>,
     /// Prompt waiting for the in-flight ACP session setup to finish.
     pub acp_pending_prompt: Option<(u64, Vec<Value>)>,
-    /// Next connection id assigned to a spawned ACP agent process.
-    pub next_acp_conn_id: u64,
 }
 
-impl Default for ChatRuntime {
+impl Default for TabState {
     fn default() -> Self {
         Self {
-            session: ChatSession::default(),
-            open: false,
             dirty_full: false,
             dirty_stream: false,
             flush_at: None,
             stream_seq: 0,
             stream_model: None,
             next_seq: 1,
-            history_mode: false,
-            settings_mode: false,
-            settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
-                &crate::config::PluginConfig::default(),
-            ),
-            settings_tab: 0,
-            log_view: None,
-            model_picker: None,
-            pending_models_profile: None,
             reasoning_effort: None,
-            connection_test: None,
-            connection_test_seq: 0,
             export_pending: false,
             title_generation: 0,
             symbol_lookup: None,
@@ -394,7 +357,6 @@ impl Default for ChatRuntime {
             winc_terminal_id: None,
             background_terminals: Vec::new(),
             background_terminal_exits: HashMap::new(),
-            last_action: None,
             apply_targets: HashMap::new(),
             pending_apply_target: None,
             task: None,
@@ -409,11 +371,6 @@ impl Default for ChatRuntime {
             turn_context: Vec::new(),
             turn_expanded: String::new(),
             todo_items: Vec::new(),
-            mcp_tools: Vec::new(),
-            mcp_prompts: Vec::new(),
-            mcp_connections: Vec::new(),
-            mcp_generation: 0,
-            mcp_refresh_notice: false,
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,
@@ -421,8 +378,80 @@ impl Default for ChatRuntime {
             acp_auth_retry: None,
             acp_prewarm_seq: None,
             acp_pending_prompt: None,
-            next_acp_conn_id: 0,
         }
+    }
+}
+
+pub struct ChatRuntime {
+    pub session: ChatSession,
+    pub open: bool,
+    pub history_mode: bool,
+    pub settings_mode: bool,
+    pub settings_draft: crate::chat::panel_settings::SettingsDraft,
+    /// Active category tab in the in-page settings view (0..=5).
+    pub settings_tab: usize,
+    /// Cached log file tail shown in the settings Logs tab.
+    pub log_view: Option<String>,
+    /// Fetched model candidate picker open over the settings view.
+    pub model_picker: Option<ModelPickerState>,
+    /// Profile id of an in-flight "fetch available models" request.
+    pub pending_models_profile: Option<String>,
+    pub connection_test: Option<ConnectionTest>,
+    pub connection_test_seq: u64,
+    /// MCP tools discovered from workspace `.winc-complete/mcp.json` / `.mcp.json`.
+    pub mcp_tools: Vec<crate::mcp::McpTool>,
+    /// MCP prompt templates advertised by connected servers (server name, prompt).
+    pub mcp_prompts: Vec<(String, crate::mcp::McpPrompt)>,
+    pub mcp_connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+    pub mcp_generation: u64,
+    /// True when the last `refresh_mcp` was requested by the user (show completion notice).
+    pub mcp_refresh_notice: bool,
+    /// Next connection id assigned to a spawned ACP agent process (shared across tabs).
+    pub next_acp_conn_id: u64,
+    /// Last UI action id/time for duplicate click suppression (shared across tabs).
+    pub last_action: Option<(String, Instant)>,
+    pub tab: TabState,
+}
+
+impl Default for ChatRuntime {
+    fn default() -> Self {
+        Self {
+            session: ChatSession::default(),
+            open: false,
+            history_mode: false,
+            settings_mode: false,
+            settings_draft: crate::chat::panel_settings::SettingsDraft::from_config(
+                &crate::config::PluginConfig::default(),
+            ),
+            settings_tab: 0,
+            log_view: None,
+            model_picker: None,
+            pending_models_profile: None,
+            connection_test: None,
+            connection_test_seq: 0,
+            mcp_tools: Vec::new(),
+            mcp_prompts: Vec::new(),
+            mcp_connections: Vec::new(),
+            mcp_generation: 0,
+            mcp_refresh_notice: false,
+            next_acp_conn_id: 0,
+            last_action: None,
+            tab: TabState::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for ChatRuntime {
+    type Target = TabState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tab
+    }
+}
+
+impl std::ops::DerefMut for ChatRuntime {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tab
     }
 }
 

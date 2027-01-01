@@ -62,6 +62,15 @@ pub struct AcpUsageView {
     pub cost: Option<String>,
 }
 
+/// One open session tab rendered in the chat header tab bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionTabView {
+    pub id: u64,
+    pub title: String,
+    pub active: bool,
+    pub streaming: bool,
+}
+
 /// One stored ACP session shown in the top-right menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpSessionView {
@@ -358,6 +367,8 @@ pub struct ChatViewOptions<'a> {
     pub settings_draft: Option<&'a SettingsDraft>,
     /// Active category tab in the in-page settings view (0..=5).
     pub settings_tab: usize,
+    /// Open session tabs shown at the top of the chat view.
+    pub session_tabs: &'a [SessionTabView],
     /// Persistent log file path shown in the Logs tab.
     pub log_path: Option<&'a str>,
     /// Recent log text shown in the Logs tab.
@@ -712,6 +723,57 @@ fn build_header(session: &ChatSession, opts: &ChatViewOptions) -> Value {
         "gap": 4,
         "children": top_children
     })];
+    if !opts.history_mode && !opts.settings_mode && !opts.session_tabs.is_empty() {
+        let close_tip = match locale {
+            UiLocale::En => "Close session tab",
+            UiLocale::Zh => "关闭会话标签页",
+        };
+        let new_tip = match locale {
+            UiLocale::En => "New session tab",
+            UiLocale::Zh => "新建会话标签页",
+        };
+        let mut row = Vec::new();
+        for tab in opts.session_tabs {
+            let title = clip_chars(&tab.title, 24);
+            let label = if tab.streaming {
+                format!("● {title}")
+            } else {
+                title.clone()
+            };
+            let tip = if tab.streaming {
+                match locale {
+                    UiLocale::En => format!("{} · running", tab.title),
+                    UiLocale::Zh => format!("{} · 运行中", tab.title),
+                }
+            } else {
+                tab.title.clone()
+            };
+            row.push(button(
+                &format!("session_tab:{}", tab.id),
+                &label,
+                tab.active,
+                !tab.active,
+                true,
+                &tip,
+            ));
+            row.push(button(
+                &format!("session_tab_close:{}", tab.id),
+                "×",
+                false,
+                true,
+                true,
+                close_tip,
+            ));
+        }
+        row.push(button("session_tab_new", "+", false, true, true, new_tip));
+        children.push(json!({
+            "type": "box",
+            "id": "session_tabs",
+            "direction": "row",
+            "gap": 4,
+            "children": row
+        }));
+    }
     if !opts.history_mode && !opts.settings_mode {
         children.push(json!({
             "type": "box",
@@ -4304,6 +4366,7 @@ mod tests {
             edited_paths: &[],
             settings_draft: None,
             settings_tab: 0,
+            session_tabs: &[],
             log_path: None,
             log_text: None,
             model_picker: None,
@@ -4973,6 +5036,42 @@ mod tests {
         assert!(!text.contains("为附加代码编写单元测试"), "{text}");
         assert!(!text.contains("导出当前对话：/export md"), "{text}");
         set_acp_view(None);
+    }
+
+    #[test]
+    fn renders_session_tabs_with_active_and_streaming_state() {
+        let s = sample_session();
+        let tabs = vec![
+            SessionTabView {
+                id: 1,
+                title: "Main chat".into(),
+                active: true,
+                streaming: true,
+            },
+            SessionTabView {
+                id: 2,
+                title: "Other".into(),
+                active: false,
+                streaming: false,
+            },
+        ];
+        let mut opts = base_opts("m", UiLocale::En);
+        opts.session_tabs = &tabs;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"session_tabs\""), "{text}");
+        assert!(text.contains("\"id\":\"session_tab:1\""), "{text}");
+        assert!(text.contains("\"id\":\"session_tab:2\""), "{text}");
+        assert!(text.contains("\"id\":\"session_tab_close:1\""), "{text}");
+        assert!(text.contains("\"id\":\"session_tab_new\""), "{text}");
+        assert!(text.contains("● Main chat"), "{text}");
+        assert!(text.contains("\"primary\":true"), "{text}");
+
+        let mut history = tabs.clone();
+        history[0].streaming = false;
+        opts.session_tabs = &history;
+        opts.history_mode = true;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(!text.contains("session_tab:1"), "{text}");
     }
 
     #[test]
