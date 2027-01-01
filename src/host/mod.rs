@@ -1347,9 +1347,13 @@ impl Engine {
 
     pub(super) fn reset_all_acp(&mut self) {
         self.chat_reset_acp();
+        self.chat.acp_queue.clear();
+        self.chat.acp_send_after_stop = None;
         let mut owners = Vec::new();
         let mut auth_terminals = Vec::new();
         for tab in &mut self.tabs {
+            tab.tab.acp_queue.clear();
+            tab.tab.acp_send_after_stop = None;
             if let Some(task) = tab.tab.task.take() {
                 task.abort();
             }
@@ -2138,6 +2142,8 @@ impl Engine {
         self.update_status();
         if reset_active_acp {
             self.chat_reset_acp();
+            self.chat.acp_queue.clear();
+            self.chat.acp_send_after_stop = None;
             self.prewarm_acp();
         }
         self.chat_on_settings_changed();

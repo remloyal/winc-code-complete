@@ -1059,6 +1059,165 @@ impl Engine {
         self.focus_chat_input();
     }
 
+    fn acp_can_queue(&self) -> bool {
+        self.chat.agent_mode
+            && self.active_acp_backend()
+            && (self.chat.acp.is_some() || self.chat.acp_prewarm_seq.is_some())
+    }
+
+    /// Queues the current composer content while an ACP turn is running.
+    fn enqueue_acp_followup(&mut self) {
+        let text = self.chat.session.draft.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let context = std::mem::take(&mut self.chat.session.attached);
+        let images = std::mem::take(&mut self.chat.session.attached_images);
+        self.chat.session.draft.clear();
+        self.chat.acp_queue_next_id = self.chat.acp_queue_next_id.wrapping_add(1).max(1);
+        let id = self.chat.acp_queue_next_id;
+        self.chat.acp_queue.push(crate::chat::AcpQueuedMessage {
+            id,
+            text,
+            context,
+            images,
+            paused: false,
+        });
+        self.set_chat_input("");
+        self.render_chat_full();
+        self.focus_chat_input();
+    }
+
+    /// Removes a queued message and sends it through the normal composer path when idle.
+    fn send_acp_queued_message(&mut self, id: u64) -> bool {
+        let Some(index) = self
+            .chat
+            .acp_queue
+            .iter()
+            .position(|item| item.id == id)
+        else {
+            return false;
+        };
+        if self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+        {
+            return false;
+        }
+        let item = self.chat.acp_queue.remove(index);
+        let text = item.text;
+        self.chat.session.draft = text.clone();
+        self.chat.session.attached = item.context;
+        self.chat.session.attached_images = item.images;
+        self.chat.session.notice = None;
+        self.start_chat_turn();
+        if self.chat.session.draft.trim() == text.trim() && !self.chat.session.streaming {
+            let context = std::mem::take(&mut self.chat.session.attached);
+            let images = std::mem::take(&mut self.chat.session.attached_images);
+            self.chat.session.draft.clear();
+            self.chat.acp_queue.insert(
+                index,
+                crate::chat::AcpQueuedMessage {
+                    id,
+                    text,
+                    context,
+                    images,
+                    paused: true,
+                },
+            );
+            self.set_chat_input("");
+            self.render_chat_full();
+            return false;
+        }
+        true
+    }
+
+    fn clear_acp_queue(&mut self) {
+        self.chat.acp_queue.clear();
+        self.chat.acp_send_after_stop = None;
+    }
+
+    pub(super) fn acp_pause_queue(&mut self) {
+        for item in &mut self.chat.acp_queue {
+            item.paused = true;
+        }
+        self.chat.acp_send_after_stop = None;
+    }
+
+    /// Sends the next queued message after a turn ends, or pauses the queue after Stop/error.
+    pub(super) fn acp_queue_after_turn(&mut self, cancelled: bool) {
+        let explicit = self.chat.acp_send_after_stop.take();
+        if explicit.is_some() {
+            for item in &mut self.chat.acp_queue {
+                item.paused = false;
+            }
+        } else if cancelled {
+            self.acp_pause_queue();
+            self.render_chat_full();
+            return;
+        }
+        let target = explicit.or_else(|| {
+            self.chat
+                .acp_queue
+                .iter()
+                .find(|item| !item.paused)
+                .map(|item| item.id)
+        });
+        if let Some(id) = target {
+            if self.send_acp_queued_message(id) {
+                return;
+            }
+        }
+        self.render_chat_full();
+    }
+
+    fn acp_queue_remove(&mut self, id: u64) {
+        self.chat.acp_queue.retain(|item| item.id != id);
+        if self.chat.acp_send_after_stop == Some(id) {
+            self.chat.acp_send_after_stop = None;
+        }
+        self.render_chat_full();
+    }
+
+    fn acp_queue_stop_send(&mut self, id: u64) {
+        if !self.chat.acp_queue.iter().any(|item| item.id == id) {
+            return;
+        }
+        if self.chat.session.streaming {
+            if !self.acp_can_queue() {
+                return;
+            }
+            self.chat.acp_send_after_stop = Some(id);
+            for item in &mut self.chat.acp_queue {
+                item.paused = false;
+            }
+            self.stop_acp_turn();
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Stopping the current reply…".to_owned(),
+                UiLocale::Zh => "正在停止当前回复…".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        self.acp_queue_send_now(id);
+    }
+
+    fn acp_queue_send_now(&mut self, id: u64) {
+        if !self.chat.acp_queue.iter().any(|item| item.id == id) {
+            return;
+        }
+        if self.chat.session.streaming {
+            self.acp_queue_stop_send(id);
+            return;
+        }
+        for item in &mut self.chat.acp_queue {
+            item.paused = false;
+        }
+        if !self.send_acp_queued_message(id) {
+            self.render_chat_full();
+        }
+    }
+
     fn apply_mention_suggestion(&mut self, index: usize) {
         if self.chat.session.streaming {
             return;
@@ -1141,6 +1300,7 @@ impl Engine {
                     return;
                 }
                 self.chat_reset_acp();
+                self.clear_acp_queue();
                 self.chat.session.clear_current();
                 self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
@@ -1276,6 +1436,7 @@ impl Engine {
                     return;
                 }
                 self.chat_reset_acp();
+                self.clear_acp_queue();
                 self.chat.agent_mode = !self.chat.agent_mode;
                 self.save_tabs_state();
                 self.clear_background_terminals();
@@ -1538,6 +1699,18 @@ impl Engine {
                         if let Ok(index) = index.parse::<usize>() {
                             self.apply_acp_argument_choice(index);
                         }
+                    }
+                } else if let Some(rest) = id.strip_prefix("acp_queue_remove:") {
+                    if let Ok(item_id) = rest.parse::<u64>() {
+                        self.acp_queue_remove(item_id);
+                    }
+                } else if let Some(rest) = id.strip_prefix("acp_queue_stop_send:") {
+                    if let Ok(item_id) = rest.parse::<u64>() {
+                        self.acp_queue_stop_send(item_id);
+                    }
+                } else if let Some(rest) = id.strip_prefix("acp_queue_send:") {
+                    if let Ok(item_id) = rest.parse::<u64>() {
+                        self.acp_queue_send_now(item_id);
                     }
                 } else if let Some(idx_str) = id.strip_prefix("mention:") {
                     if let Ok(index) = idx_str.parse::<usize>() {
@@ -2556,6 +2729,7 @@ impl Engine {
         }
         if self.chat.session.branch_from_message(idx).is_some() {
             self.chat_reset_acp();
+            self.clear_acp_queue();
             self.clear_background_terminals();
             self.chat.agent_always_allow.clear();
             self.chat.history_mode = false;
@@ -3688,6 +3862,7 @@ impl Engine {
                 }
                 if agent_changed || (launch_changed && self.active_acp_backend()) {
                     self.chat_reset_acp();
+                    self.clear_acp_queue();
                 }
                 self.chat.settings_mode = false;
                 self.chat.history_mode = false;
@@ -3721,6 +3896,7 @@ impl Engine {
                 // their per-conversation agent choices.
                 self.chat.session.set_current_agent_choice(None, None);
                 self.chat_reset_acp();
+                self.clear_acp_queue();
                 self.clear_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
@@ -4164,6 +4340,7 @@ impl Engine {
             model_picker: self.chat.model_picker.as_ref(),
             acp_option_picker: self.chat.acp_option_picker.as_ref(),
             acp_session_picker: self.chat.acp_session_picker.as_ref(),
+            acp_queue: &self.chat.acp_queue,
             has_overrides: self
                 .panel_settings
                 .as_ref()
@@ -4392,6 +4569,9 @@ impl Engine {
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
         {
+            if self.chat.session.streaming && self.acp_can_queue() {
+                self.enqueue_acp_followup();
+            }
             return;
         }
         self.chat.acp_option_picker = None;
@@ -4405,6 +4585,7 @@ impl Engine {
         let acp_command = self.acp_advertises_command(&input);
         if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
+            self.clear_acp_queue();
             self.chat.history_mode = false;
             self.set_chat_input("");
             self.render_chat_full();
@@ -5530,6 +5711,7 @@ impl Engine {
         self.chat.pending_approval = None;
         self.chat.acp_permission = None;
         self.chat.pending_apply_target = None;
+        self.acp_pause_queue();
         self.render_chat_full();
     }
 
@@ -5541,6 +5723,7 @@ impl Engine {
             && self.active_acp_backend()
             && self.chat.session.streaming
         {
+            self.acp_pause_queue();
             self.stop_acp_turn();
         }
         let was_active = self.chat.agent_turn_active

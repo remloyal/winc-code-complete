@@ -498,6 +498,20 @@ fn filter_acp_prompt_blocks(
         .collect()
 }
 
+fn filter_acp_mcp_servers(
+    servers: Vec<Value>,
+    capabilities: &crate::acp::Capabilities,
+) -> Vec<Value> {
+    servers
+        .into_iter()
+        .filter(|server| match server.get("type").and_then(Value::as_str) {
+            Some("http") => capabilities.mcp_http,
+            Some("sse") => capabilities.mcp_sse,
+            _ => true,
+        })
+        .collect()
+}
+
 /// Creates a session on an initialized connection and optionally sends a prompt.
 #[allow(clippy::too_many_arguments)]
 fn acp_session_and_prompt(
@@ -526,6 +540,7 @@ fn acp_session_and_prompt(
     } else {
         Vec::new()
     };
+    let mcp_servers = filter_acp_mcp_servers(mcp_servers, &capabilities);
     let started = (|| -> Result<String, AcpError> {
         let mut resumed = None;
         if capabilities.resume {
@@ -759,6 +774,23 @@ impl Engine {
         self.workspace_root
             .as_deref()
             .map(crate::mcp::workspace_mcp_servers)
+            .unwrap_or_default()
+    }
+
+    /// Workspace MCP servers filtered by the transports the agent advertises.
+    fn acp_workspace_mcp_servers_for(
+        &self,
+        capabilities: &crate::acp::Capabilities,
+    ) -> Vec<Value> {
+        self.workspace_root
+            .as_deref()
+            .map(|root| {
+                crate::mcp::workspace_mcp_servers_for_capabilities(
+                    root,
+                    capabilities.mcp_http,
+                    capabilities.mcp_sse,
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -1051,7 +1083,7 @@ impl Engine {
 
     #[allow(dead_code)]
     fn acp_reopen_session(&mut self, session_id: String, cwd: String, load: bool) -> bool {
-        let Some((supported, conn)) = self.chat.acp.as_ref().map(|rt| {
+        let Some((supported, conn, capabilities)) = self.chat.acp.as_ref().map(|rt| {
             (
                 if load {
                     rt.capabilities.load
@@ -1059,6 +1091,7 @@ impl Engine {
                     rt.capabilities.resume
                 },
                 rt.conn.clone(),
+                rt.capabilities.clone(),
             )
         }) else {
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
@@ -1076,12 +1109,8 @@ impl Engine {
                 )
             };
         }
-        let mcp_servers = self.acp_workspace_mcp_servers();
-        let supports_additional = self
-            .chat
-            .acp
-            .as_ref()
-            .is_some_and(|rt| rt.capabilities.additional_directories);
+        let mcp_servers = self.acp_workspace_mcp_servers_for(&capabilities);
+        let supports_additional = capabilities.additional_directories;
         let additional_directories = if supports_additional {
             self.acp_additional_directories()
         } else {
@@ -1230,7 +1259,7 @@ impl Engine {
             }
             return;
         }
-        let mcp_servers = self.acp_workspace_mcp_servers();
+        let mcp_servers = self.acp_workspace_mcp_servers_for(&capabilities);
         let additional_directories = if capabilities.additional_directories {
             self.acp_additional_directories()
         } else {
@@ -1298,11 +1327,11 @@ impl Engine {
     /// Calls experimental `session/fork` when the agent advertises the capability.
     #[allow(dead_code)]
     pub fn acp_fork_session(&mut self, session_id: String, cwd: String) -> bool {
-        let Some((supported, conn)) = self
+        let Some((supported, conn, capabilities)) = self
             .chat
             .acp
             .as_ref()
-            .map(|rt| (rt.capabilities.fork, rt.conn.clone()))
+            .map(|rt| (rt.capabilities.fork, rt.conn.clone(), rt.capabilities.clone()))
         else {
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
@@ -1312,12 +1341,8 @@ impl Engine {
                 "ACP agent 不支持派生会话。",
             );
         }
-        let mcp_servers = self.acp_workspace_mcp_servers();
-        let supports_additional = self
-            .chat
-            .acp
-            .as_ref()
-            .is_some_and(|rt| rt.capabilities.additional_directories);
+        let mcp_servers = self.acp_workspace_mcp_servers_for(&capabilities);
+        let supports_additional = capabilities.additional_directories;
         let additional_directories = if supports_additional {
             self.acp_additional_directories()
         } else {
@@ -1963,6 +1988,7 @@ impl Engine {
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .unwrap_or("end_turn");
+                let cancelled = stop == "cancelled";
                 match stop {
                     "end_turn" => {
                         if self.chat.session.stream_buf.trim().is_empty() {
@@ -1988,6 +2014,7 @@ impl Engine {
                     }
                 }
                 self.render_chat_full();
+                self.acp_queue_after_turn(cancelled);
             }
             Err(err) => {
                 let attempted = self.chat.acp_prompt_blocks.take();
@@ -3249,6 +3276,7 @@ impl Engine {
     }
 
     fn acp_closed(&mut self) {
+        self.acp_pause_queue();
         if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
             cleanup_terminals(owner);
         }

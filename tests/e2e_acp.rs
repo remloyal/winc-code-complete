@@ -1970,7 +1970,12 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let params: Value =
         serde_json::from_str(session_new.trim_start_matches("session/new: ")).unwrap();
     let servers = params["mcpServers"].as_array().expect("mcpServers array");
-    assert_eq!(servers.len(), 3, "{params}");
+    // The mock advertises HTTP MCP support but not SSE, so the SSE server is filtered out.
+    assert_eq!(servers.len(), 2, "{params}");
+    assert!(
+        servers.iter().all(|server| server["name"] != "legacy"),
+        "SSE MCP server must be filtered when the agent does not advertise sse support: {params}"
+    );
     let by_name = |name: &str| {
         servers
             .iter()
@@ -1985,9 +1990,6 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     assert_eq!(remote["type"], "http");
     assert_eq!(remote["url"], "https://example.com/mcp");
     assert_eq!(remote["headers"]["Authorization"], "Bearer secret");
-    let legacy = by_name("legacy");
-    assert_eq!(legacy["type"], "sse");
-    assert_eq!(legacy["url"], "https://example.com/sse");
     assert_eq!(
         params["additionalDirectories"],
         json!([root.join("extra").to_string_lossy()]),
@@ -2055,8 +2057,8 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         serde_json::from_str(load_line.trim_start_matches("session/load: ")).unwrap();
     assert_eq!(
         load_params["mcpServers"].as_array().map(Vec::len),
-        Some(3),
-        "{load_params}"
+        Some(2),
+        "session/load should filter MCP servers by agent capabilities: {load_params}"
     );
     assert_eq!(
         load_params["additionalDirectories"],
@@ -3315,6 +3317,287 @@ async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
         conversation_with("hello pi")["agent_backend"],
         "acp"
     );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_acp_queued_followups_stop_send_and_remove() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_queue_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn(&history_path, &mock_log).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    // Queue a follow-up while the first turn is running; it is sent automatically after the turn.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SLOW first turn" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "queued follow up" }
+    }))
+    .await;
+    let queued = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Queued · queued follow up")
+                && text.contains("acp_queue_stop_send:1")
+                && text.contains("acp_queue_remove:1")
+                && text.contains("\"value\":\"\"")
+        })
+        .await;
+    assert!(
+        queued.to_string().contains("Queue a follow-up"),
+        "{queued}"
+    );
+    wait_log(&mock_log, &["prompt: queued follow up"]).await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("queued follow up")
+            && !text.contains("Queued · queued follow up")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    assert_eq!(log_count(&mock_log, "prompt: queued follow up"), 1);
+
+    // Stop pauses queued messages; Send now sends one later.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SLOW second turn" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "paused message" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Queued · paused message")
+            && text.contains("acp_queue_stop_send:2")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "stop" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Stopped.")
+            && text.contains("Not sent · paused message")
+            && text.contains("acp_queue_send:2")
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !fs::read_to_string(&mock_log)
+            .unwrap_or_default()
+            .contains("prompt: paused message"),
+        "stopped queue must not auto-send"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_queue_send:2" }
+    }))
+    .await;
+    wait_log(&mock_log, &["prompt: paused message"]).await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("paused message")
+            && !text.contains("Not sent · paused message")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+
+    // Stop and send cancels the current turn and sends the chosen queued message.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SLOW third turn" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "stop and send message" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Queued · stop and send message")
+            && text.contains("acp_queue_stop_send:3")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_queue_stop_send:3" }
+    }))
+    .await;
+    wait_log(&mock_log, &["prompt: stop and send message"]).await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("stop and send message")
+            && !text.contains("acp_queue_stop_send:3")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
+
+    // Removing a queued message drops it without sending.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_SLOW fourth turn" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "stop").is_some()
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "to remove" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Queued · to remove")
+            && text.contains("acp_queue_remove:4")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "acp_queue_remove:4" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && !text.contains("Queued · to remove")
+            && !text.contains("acp_queue_remove:4")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !fs::read_to_string(&mock_log)
+            .unwrap_or_default()
+            .contains("prompt: to remove"),
+        "removed queued message must not be sent"
+    );
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+            && find_node(&msg["params"]["nodes"], "stop").is_none()
+    })
+    .await;
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

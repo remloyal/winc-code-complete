@@ -17,8 +17,8 @@ use crate::chat::panel_settings::{
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
 use crate::chat::{
-    AcpCompactionState, AcpOptionPickerState, AcpSessionPickerState, ConnectionTest, EditedFile,
-    ModelPickerState, TodoItem, TodoStatus,
+    AcpCompactionState, AcpOptionPickerState, AcpQueuedMessage, AcpSessionPickerState,
+    ConnectionTest, EditedFile, ModelPickerState, TodoItem, TodoStatus,
 };
 use crate::i18n::UiLocale;
 
@@ -416,6 +416,8 @@ pub struct ChatViewOptions<'a> {
     pub acp_option_picker: Option<&'a AcpOptionPickerState>,
     /// Searchable picker over stored ACP sessions shown above the composer.
     pub acp_session_picker: Option<&'a AcpSessionPickerState>,
+    /// Follow-up messages queued while an ACP turn is running.
+    pub acp_queue: &'a [AcpQueuedMessage],
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
@@ -4212,6 +4214,102 @@ fn acp_option_popup_node(picker: &AcpOptionPickerState, locale: UiLocale) -> Val
     })
 }
 
+/// Follow-up messages queued while an ACP turn is running.
+pub fn acp_queue_card(queue: &[AcpQueuedMessage], streaming: bool, locale: UiLocale) -> Value {
+    let empty = json!({
+        "type": "box",
+        "id": "acp_queue_card",
+        "children": []
+    });
+    if queue.is_empty() {
+        return empty;
+    }
+    let mut rows = vec![muted_text(&match locale {
+        UiLocale::En => format!("Queued messages ({})", queue.len()),
+        UiLocale::Zh => format!("排队消息（{}）", queue.len()),
+    })];
+    for item in queue {
+        let status = if item.paused {
+            match locale {
+                UiLocale::En => "Not sent",
+                UiLocale::Zh => "未发送",
+            }
+        } else {
+            match locale {
+                UiLocale::En => "Queued",
+                UiLocale::Zh => "排队中",
+            }
+        };
+        let text = clip_chars(item.text.trim(), 120);
+        let mut buttons = Vec::new();
+        if item.paused || !streaming {
+            let label = match locale {
+                UiLocale::En => "Send now",
+                UiLocale::Zh => "立即发送",
+            };
+            buttons.push(button(
+                &format!("acp_queue_send:{}", item.id),
+                label,
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Send this queued message now",
+                    UiLocale::Zh => "立即发送这条排队消息",
+                },
+            ));
+        } else {
+            let label = match locale {
+                UiLocale::En => "Stop and send",
+                UiLocale::Zh => "停止并发送",
+            };
+            buttons.push(button(
+                &format!("acp_queue_stop_send:{}", item.id),
+                label,
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Stop the current reply and send this message",
+                    UiLocale::Zh => "停止当前回复并发送这条消息",
+                },
+            ));
+        }
+        let remove = match locale {
+            UiLocale::En => "Remove",
+            UiLocale::Zh => "移除",
+        };
+        buttons.push(button(
+            &format!("acp_queue_remove:{}", item.id),
+            remove,
+            false,
+            true,
+            true,
+            remove,
+        ));
+        rows.push(json!({
+            "type": "box",
+            "gap": 2,
+            "children": [
+                muted_text(&format!("{status} · {text}")),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": buttons
+                })
+            ]
+        }));
+    }
+    json!({
+        "type": "box",
+        "id": "acp_queue_card",
+        "style": "surface",
+        "gap": 4,
+        "children": rows
+    })
+}
+
 /// Command palette / `/help` card shown above the composer. The node always exists (with id
 /// `slash_panel`) so `winc/update` can refresh it on each input event.
 pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
@@ -4815,9 +4913,21 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     ) {
         children.push(acp_session_popup_node(menu, picker, locale));
     }
+    children.push(acp_queue_card(
+        opts.acp_queue,
+        session.streaming,
+        locale,
+    ));
 
     let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
-    let placeholder = if acp_command_count > 0 {
+    let placeholder = if session.streaming && acp.is_some() {
+        match locale {
+            UiLocale::En => {
+                "Queue a follow-up… (Enter to queue, Shift+Enter newline)".to_owned()
+            }
+            UiLocale::Zh => "输入后续消息…（Enter 排队，Shift+Enter 换行）".to_owned(),
+        }
+    } else if acp_command_count > 0 {
         match locale {
             UiLocale::En => format!(
                 "Describe what to build… (Enter to send, Shift+Enter newline; type / for {acp_command_count} ACP commands)"
@@ -5054,6 +5164,22 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     }
     actions.push(json!({ "type": "box", "grow": true, "children": [] }));
     if session.streaming {
+        if opts.agent_mode && acp.is_some() {
+            actions.push(button(
+                "send",
+                match locale {
+                    UiLocale::En => "Send",
+                    UiLocale::Zh => "发送",
+                },
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Queue follow-up message",
+                    UiLocale::Zh => "排队发送后续消息",
+                },
+            ));
+        }
         actions.push(button(
             "stop",
             match locale {
@@ -5250,6 +5376,7 @@ mod tests {
             model_picker: None,
             acp_option_picker: None,
             acp_session_picker: None,
+            acp_queue: &[],
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
@@ -6487,6 +6614,60 @@ mod tests {
         let bar = acp_command_bar(&session, UiLocale::En).to_string();
         assert!(bar.contains("Input: <name>"), "{bar}");
         assert!(!bar.contains("acp_arg:"), "{bar}");
+        set_acp_view(None);
+    }
+
+    #[test]
+    fn renders_acp_queue_card_with_actions_and_queue_placeholder() {
+        let queue = vec![
+            crate::chat::AcpQueuedMessage {
+                id: 1,
+                text: "follow up".into(),
+                context: Vec::new(),
+                images: Vec::new(),
+                paused: false,
+            },
+            crate::chat::AcpQueuedMessage {
+                id: 2,
+                text: "not sent".into(),
+                context: Vec::new(),
+                images: Vec::new(),
+                paused: true,
+            },
+        ];
+        let streaming = acp_queue_card(&queue, true, UiLocale::En).to_string();
+        assert!(streaming.contains("Queued messages (2)"), "{streaming}");
+        assert!(streaming.contains("Queued · follow up"), "{streaming}");
+        assert!(streaming.contains("Not sent · not sent"), "{streaming}");
+        assert!(streaming.contains("acp_queue_stop_send:1"), "{streaming}");
+        assert!(streaming.contains("Stop and send"), "{streaming}");
+        assert!(streaming.contains("acp_queue_remove:1"), "{streaming}");
+        assert!(streaming.contains("acp_queue_send:2"), "{streaming}");
+        assert!(streaming.contains("Send now"), "{streaming}");
+
+        let idle = acp_queue_card(&queue, false, UiLocale::En).to_string();
+        assert!(idle.contains("acp_queue_send:1"), "{idle}");
+        assert!(!idle.contains("acp_queue_stop_send:1"), "{idle}");
+
+        set_acp_view(Some(AcpView {
+            commands: vec![crate::acp::AcpCommand {
+                name: "review".into(),
+                description: "Review".into(),
+                input_hint: None,
+            }],
+            ..Default::default()
+        }));
+        let mut session = sample_session();
+        session.streaming = true;
+        let mut opts = base_opts("ACP · Mock", UiLocale::En);
+        opts.agent_mode = true;
+        opts.acp_queue = &queue;
+        let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+        assert!(text.contains("Queue a follow-up"), "{text}");
+        assert!(text.contains("\"id\":\"acp_queue_card\""), "{text}");
+        assert!(text.contains("acp_queue_stop_send:1"), "{text}");
+        assert!(text.contains("\"id\":\"send\""), "{text}");
+        assert!(text.contains("\"id\":\"stop\""), "{text}");
         set_acp_view(None);
     }
 }

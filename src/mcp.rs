@@ -2256,6 +2256,23 @@ pub fn workspace_mcp_servers(workspace_root: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Keeps only the workspace MCP servers whose transport the ACP agent advertises support for.
+/// Stdio servers are always kept; HTTP/SSE entries require the corresponding capability.
+pub fn workspace_mcp_servers_for_capabilities(
+    workspace_root: &Path,
+    allow_http: bool,
+    allow_sse: bool,
+) -> Vec<Value> {
+    workspace_mcp_servers(workspace_root)
+        .into_iter()
+        .filter(|server| match server.get("type").and_then(Value::as_str) {
+            Some("http") => allow_http,
+            Some("sse") => allow_sse,
+            _ => true,
+        })
+        .collect()
+}
+
 fn string_map(pairs: &[(String, String)]) -> serde_json::Map<String, Value> {
     pairs
         .iter()
@@ -3037,6 +3054,17 @@ mod tests {
         assert_eq!(sse["type"], "sse");
         assert_eq!(sse["url"], "https://example.com/sse");
         assert!(sse.get("headers").is_none());
+
+        let stdio_only = workspace_mcp_servers_for_capabilities(&root, false, false);
+        assert_eq!(stdio_only.len(), 2);
+        assert!(stdio_only.iter().all(|item| item.get("type").is_none()));
+        let http_only = workspace_mcp_servers_for_capabilities(&root, true, false);
+        assert_eq!(http_only.len(), 3);
+        assert!(http_only.iter().all(|item| item["type"] != "sse"));
+        assert_eq!(
+            workspace_mcp_servers_for_capabilities(&root, false, true).len(),
+            3
+        );
 
         fs::remove_dir_all(root.join(".winc-complete")).unwrap();
         fs::write(

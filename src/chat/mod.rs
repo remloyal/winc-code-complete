@@ -314,6 +314,17 @@ impl ModelPickerState {
     }
 }
 
+/// One follow-up message queued while an ACP turn is running.
+#[derive(Debug, Clone)]
+pub struct AcpQueuedMessage {
+    pub id: u64,
+    pub text: String,
+    pub context: Vec<ContextItem>,
+    pub images: Vec<crate::chat::image::ImageAttachment>,
+    /// True after Stop/error: the message is kept but waits for an explicit Send now.
+    pub paused: bool,
+}
+
 /// Per-tab runtime state (everything except the shared conversation store and global UI/workspace
 /// state). `ChatRuntime` derefs to this struct, so existing field access keeps working.
 pub struct TabState {
@@ -385,6 +396,11 @@ pub struct TabState {
     pub acp_pending_prompt: Option<(u64, Vec<Value>)>,
     /// Winc terminal id opened for a terminal-based ACP sign-in method.
     pub acp_auth_terminal: Option<u64>,
+    /// Follow-up messages queued while an ACP turn is running.
+    pub acp_queue: Vec<AcpQueuedMessage>,
+    pub acp_queue_next_id: u64,
+    /// Queued message to send once the current ACP turn has been cancelled.
+    pub acp_send_after_stop: Option<u64>,
 }
 
 impl Default for TabState {
@@ -431,6 +447,9 @@ impl Default for TabState {
             acp_prewarm_seq: None,
             acp_pending_prompt: None,
             acp_auth_terminal: None,
+            acp_queue: Vec::new(),
+            acp_queue_next_id: 0,
+            acp_send_after_stop: None,
         }
     }
 }
