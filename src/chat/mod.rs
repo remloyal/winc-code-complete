@@ -717,6 +717,43 @@ impl Default for TabState {
     }
 }
 
+impl TabState {
+    /// Clears fields shared by built-in and ACP turns (streaming turn/tool/approval state).
+    pub fn clear_turn_state(&mut self) {
+        self.agent_turn_active = false;
+        self.agent_steps = 0;
+        self.pending_tool_calls.clear();
+        self.agent_in_flight.clear();
+        self.pending_approval = None;
+        self.acp_permissions.clear();
+        self.acp_pref_queue.clear();
+        self.pending_apply_target = None;
+    }
+
+    /// Clears ACP prompt/session-setup bookkeeping kept across turns.
+    pub fn clear_acp_prompt_state(&mut self) {
+        self.acp_prompt_blocks = None;
+        self.acp_auth_retry = None;
+        self.acp_prewarm_seq = None;
+        self.acp_pending_prompt = None;
+        self.acp_prompt_in_flight = false;
+        self.acp_stop_sent_at = None;
+        self.acp_stop_deadline = None;
+        self.acp_pref_queue.clear();
+    }
+
+    /// Clears ACP session-scoped transcript cards and resume/session UI state.
+    pub fn clear_acp_session_state(&mut self) {
+        self.todo_items.clear();
+        self.acp_plans.clear();
+        self.acp_compaction = None;
+        self.acp_deferred_load_seq = None;
+        self.acp_resume_candidate = None;
+        self.acp_subagents.clear();
+        self.acp_subagent_open = None;
+    }
+}
+
 /// State of a user-triggered MCP server check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpCheckState {

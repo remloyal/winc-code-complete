@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::agent_backend::ApprovalAction;
 
 impl Engine {
     /// Drills into a command group (`/morph:`, `/goal`, `/dcp-` …), keeping the slash palette
@@ -159,7 +160,7 @@ impl Engine {
 
     /// Queues the current composer content while an ACP turn is running. Image-only and
     /// context-only follow-ups are allowed, matching ACP prompt blocks.
-    pub(super) fn enqueue_acp_followup(&mut self) {
+    pub(in crate::host) fn enqueue_acp_followup(&mut self) {
         let text = self.chat.session.draft.trim().to_owned();
         let context = std::mem::take(&mut self.chat.session.attached);
         let images = std::mem::take(&mut self.chat.session.attached_images);
@@ -590,48 +591,13 @@ impl Engine {
             "retry" => self.retry_last_turn(),
             "stop" => self.stop_chat_stream(),
             "tool_allow" => {
-                if !self.chat.acp_permissions.is_empty() {
-                    self.answer_acp_permission(crate::acp::PermissionDecision::AllowOnce);
-                } else if let Some(pending) = self.chat.pending_approval.take() {
-                    self.render_chat_full();
-                    self.execute_tool_call(pending.call, pending.args);
-                }
+                self.answer_approval_action(ApprovalAction::AllowOnce);
             }
             "tool_allow_all" => {
-                if !self.chat.acp_permissions.is_empty() {
-                    self.answer_acp_permission(crate::acp::PermissionDecision::AllowAlways);
-                } else if let Some(pending) = self.chat.pending_approval.take() {
-                    let tool_name = pending.call.name.clone();
-                    self.chat.agent_always_allow.insert(tool_name.clone());
-                    let saved = self.persist_always_allow_tool(&tool_name);
-                    self.chat.session.notice = Some(match (saved, self.locale) {
-                        (Ok(()), UiLocale::En) => {
-                            format!("Always allowing {tool_name} in all conversations.")
-                        }
-                        (Ok(()), UiLocale::Zh) => {
-                            format!("所有对话中都将自动允许 {tool_name}。")
-                        }
-                        (Err(err), UiLocale::En) => {
-                            format!("Always allowing {tool_name} in this conversation (not saved: {err}).")
-                        }
-                        (Err(err), UiLocale::Zh) => {
-                            format!("本对话内将自动允许 {tool_name}（未保存设置：{err}）。")
-                        }
-                    });
-                    self.render_chat_full();
-                    self.execute_tool_call(pending.call, pending.args);
-                }
+                self.answer_approval_action(ApprovalAction::AllowAlways);
             }
             "tool_deny" => {
-                if !self.chat.acp_permissions.is_empty() {
-                    self.answer_acp_permission(crate::acp::PermissionDecision::Deny);
-                } else if let Some(pending) = self.chat.pending_approval.take() {
-                    self.append_agent_tool_result(
-                        &pending.call.id,
-                        "Denied by user. Do not retry this action.",
-                    );
-                    self.process_next_tool_call();
-                }
+                self.answer_approval_action(ApprovalAction::Deny);
             }
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),

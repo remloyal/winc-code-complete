@@ -1,7 +1,8 @@
 use super::*;
+use crate::host::agent_backend::ApprovalAction;
 
 impl Engine {
-    pub(super) fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
+    pub(in crate::host) fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
         self.chat.stream_model = Some(cfg.model.clone());
         let base_system = if self.chat.agent_mode {
             tools::agent_system_prompt(self.workspace_root.as_deref())
@@ -116,73 +117,55 @@ impl Engine {
 
     pub(in crate::host) fn finish_chat_error(&mut self, err: String) {
         self.chat.session.finish_stream(Err(err));
-        self.chat.agent_turn_active = false;
-        self.chat.agent_steps = 0;
-        self.chat.pending_tool_calls.clear();
-        self.chat.agent_in_flight.clear();
-        self.chat.pending_approval = None;
-        self.chat.acp_permissions.clear();
-        self.chat.acp_pref_queue.clear();
-        self.chat.pending_apply_target = None;
+        self.chat.clear_turn_state();
         self.acp_pause_queue();
         self.render_chat_full();
     }
 
     pub(super) fn stop_chat_stream(&mut self) {
-        let acp_backend = self.chat.agent_mode && self.active_acp_backend();
-        let acp_streaming = acp_backend && self.chat.session.streaming;
-        if acp_backend
-            && !acp_streaming
-            && self.chat.acp_prompt_in_flight
-            && self.chat.acp_stop_sent_at.is_some()
-            && self.chat.acp.is_some()
-        {
-            // Second Stop while the agent still has not answered: force restart it.
-            self.acp_force_restart_after_stop(
-                "ACP agent was stuck and has been restarted.",
-                "ACP agent 未响应停止，已重启。",
-            );
-            return;
-        }
-        if let Some(task) = self.chat.task.take() {
-            task.abort();
-        }
-        if acp_streaming {
-            self.acp_pause_queue();
-            self.stop_acp_turn();
-            let now = Instant::now();
-            let timeout = std::env::var("WINC_COMPLETE_ACP_STOP_TIMEOUT_MS")
-                .ok()
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(|ms| ms.clamp(50, 60_000))
-                .map(Duration::from_millis)
-                .unwrap_or_else(|| Duration::from_secs(4));
-            self.chat.acp_stop_sent_at = Some(now);
-            self.chat.acp_stop_deadline = Some(now + timeout);
-        }
-        let was_active = self.chat.agent_turn_active
-            || self.chat.pending_approval.is_some()
-            || self.chat.session.streaming;
-        self.chat.agent_turn_active = false;
-        self.chat.agent_steps = 0;
-        self.chat.pending_tool_calls.clear();
-        self.chat.agent_in_flight.clear();
-        self.chat.pending_approval = None;
-        self.chat.pending_apply_target = None;
-        self.chat.acp_prompt_blocks = None;
-        self.chat.acp_auth_retry = None;
-        self.chat.acp_pending_prompt = None;
-        let stopped = self.chat.session.stop_stream();
-        if stopped || was_active {
-            self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
-            if was_active {
-                self.chat.session.notice = Some(match self.locale {
-                    UiLocale::En => "Stopped.".to_owned(),
-                    UiLocale::Zh => "已停止。".to_owned(),
-                });
+        self.cancel_active_turn();
+    }
+
+    /// Answers a pending built-in tool approval (`tool_allow*`/`tool_deny` action).
+    pub(in crate::host) fn answer_builtin_approval(&mut self, action: ApprovalAction) -> bool {
+        let Some(pending) = self.chat.pending_approval.take() else {
+            return false;
+        };
+        match action {
+            ApprovalAction::AllowOnce => {
+                self.render_chat_full();
+                self.execute_tool_call(pending.call, pending.args);
             }
-            self.render_chat_full();
+            ApprovalAction::AllowAlways => {
+                let tool_name = pending.call.name.clone();
+                self.chat.agent_always_allow.insert(tool_name.clone());
+                let saved = self.persist_always_allow_tool(&tool_name);
+                self.chat.session.notice = Some(match (saved, self.locale) {
+                    (Ok(()), UiLocale::En) => {
+                        format!("Always allowing {tool_name} in all conversations.")
+                    }
+                    (Ok(()), UiLocale::Zh) => {
+                        format!("所有对话中都将自动允许 {tool_name}。")
+                    }
+                    (Err(err), UiLocale::En) => {
+                        format!("Always allowing {tool_name} in this conversation (not saved: {err}).")
+                    }
+                    (Err(err), UiLocale::Zh) => {
+                        format!("本对话内将自动允许 {tool_name}（未保存设置：{err}）。")
+                    }
+                });
+                self.render_chat_full();
+                self.execute_tool_call(pending.call, pending.args);
+            }
+            ApprovalAction::Deny => {
+                self.append_agent_tool_result(
+                    &pending.call.id,
+                    "Denied by user. Do not retry this action.",
+                );
+                self.process_next_tool_call();
+            }
         }
+        true
     }
 
     // ---------------------------------------------------------------------

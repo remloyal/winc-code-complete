@@ -35,29 +35,15 @@ impl Engine {
     /// Stops the ACP agent process (if any) and clears ACP state. Called when a conversation is
     /// reset/switched, the mode changes, settings change, the workspace changes, or on exit.
     pub fn chat_reset_acp(&mut self) {
-        self.chat.acp_permissions.clear();
-        self.chat.acp_pref_queue.clear();
-        self.chat.todo_items.clear();
-        self.chat.acp_plans.clear();
-        self.chat.acp_compaction = None;
-        self.chat.acp_subagents.clear();
-        self.chat.acp_subagent_open = None;
-        self.chat.acp_deferred_load_seq = None;
+        self.chat.clear_turn_state();
+        self.chat.clear_acp_prompt_state();
+        self.chat.clear_acp_session_state();
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
         self.chat.acp_option_picker = None;
         self.chat.acp_session_picker = None;
         self.chat.pending_models_profile = None;
-        self.chat.agent_in_flight.clear();
-        self.chat.acp_resume_candidate = None;
-        self.chat.acp_prompt_blocks = None;
-        self.chat.acp_auth_retry = None;
-        self.chat.acp_prewarm_seq = None;
-        self.chat.acp_pending_prompt = None;
-        self.chat.acp_prompt_in_flight = false;
-        self.chat.acp_stop_sent_at = None;
-        self.chat.acp_stop_deadline = None;
         self.close_acp_auth_terminal();
         page::set_chat_search(false, String::new());
         if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
@@ -114,17 +100,10 @@ impl Engine {
 
     /// Discards streaming turn, thought, error and usage state of the ACP session.
     fn acp_clear_turn_state(&mut self) {
-        self.chat.acp_permissions.clear();
-        self.chat.acp_pref_queue.clear();
+        self.chat.clear_turn_state();
         self.chat.session.streaming = false;
         self.chat.session.stream_buf.clear();
         self.chat.session.last_error = None;
-        self.chat.agent_turn_active = false;
-        self.chat.agent_steps = 0;
-        self.chat.pending_tool_calls.clear();
-        self.chat.agent_in_flight.clear();
-        self.chat.pending_approval = None;
-        self.chat.pending_apply_target = None;
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;
         self.chat.acp_prewarm_seq = None;

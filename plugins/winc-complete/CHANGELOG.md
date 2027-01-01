@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Unified session backend facade (refactor)
+- Added `src/host/agent_backend/` (`BackendDriver` + stateless `BuiltinDriver`/`AcpDriver` adapters) so turn start, stop/cancel, follow-up queueing, approval answers and post-turn queue handling route through one backend seam; behavior is unchanged and `AgentBackend { Builtin, Acp }` persisted values remain compatible.
+- Consolidated tab turn state cleanup into `TabState::clear_turn_state` / `clear_acp_prompt_state` / `clear_acp_session_state`, reused by error finish, ACP reset and turn discard paths; approval actions now dispatch through the unified backend approval entry.
+- Tests: 269 unit + 79 e2e (31 ACP, 18 Agent, 24 Chat, 6 protocol) = 348 passing; clippy clean.
+- No version number change (version stays 0.0.20).
+
 ### ACP attachment-only follow-ups and slash keyboard navigation
 - **Attachment-only follow-ups**: ACP prompts and queued follow-ups may now contain only attached context items or images without text (`prepare_user_turn_raw` allows attachment-only turns; the composer/queue accept an empty draft when images/context are attached). Queue cards show fallback labels such as `1 context item(s)` / `1 个上下文` instead of an empty text; attachment items are still cleared from the composer when queued and sent as embedded `resource`/image prompt blocks. E2E queues a context-only follow-up during a slow turn and verifies the agent receives a `resource` block with no text.
 - **Slash palette keyboard navigation**: while the slash palette shows actionable entries, the composer input declares `keys` (`up`, `down`, `tab`, `enter`, `escape`) and the palette marks the selected button with primary styling. Up/Down wrap the highlight (with `winc/reveal`), Tab/Enter activate the highlighted command/group/argument option without sending (clearing the click-dedupe guard), and Escape closes the palette until the draft changes again. Input node updates are sent only when key declaration toggles. Unit and chat e2e cover target order, selection styling, key declaration, Down/Up/Enter insertion and Escape closing.

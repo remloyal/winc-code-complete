@@ -1,8 +1,10 @@
 use super::*;
+use crate::host::agent_backend::active_driver;
 
 impl Engine {
     pub(super) fn start_chat_turn(&mut self) {
-        let acp_backend = self.chat.agent_mode && self.active_acp_backend();
+        let driver = active_driver(self);
+        let acp_backend = driver.caps().raw_prompt;
         let input = self.chat.session.draft.trim().to_owned();
         let has_images = !self.chat.session.attached_images.is_empty();
         let has_context = !self.chat.session.attached.is_empty();
@@ -13,10 +15,10 @@ impl Engine {
             || self.chat.subagents_active()
         {
             if self.chat.session.streaming
-                && self.acp_can_queue()
+                && driver.can_queue(self)
                 && (!input.is_empty() || can_send_empty)
             {
-                self.enqueue_acp_followup();
+                driver.enqueue_followup(self);
             }
             return;
         }
@@ -341,8 +343,8 @@ impl Engine {
             self.auto_attach_context();
             notice
         };
-        let acp_backend =
-            self.chat.agent_mode && self.active_acp_backend();
+        let driver = active_driver(self);
+        let acp_backend = driver.caps().raw_prompt;
         if !acp_backend {
             if let Some(model) = self.active_saved_model_profile() {
                 let has_images = !self.chat.session.attached_images.is_empty();
@@ -415,52 +417,6 @@ impl Engine {
                 }
             });
         }
-        let acp_blocks = if self.chat.agent_mode
-            && self.active_acp_backend()
-        {
-            let mut blocks: Vec<Value> = context
-                .iter()
-                .map(|item| {
-                    crate::acp::context_resource_block(
-                        &item.label,
-                        &item.code,
-                        self.workspace_root.as_deref(),
-                    )
-                })
-                .collect();
-            if !expanded.trim().is_empty() {
-                blocks.push(json!({ "type": "text", "text": expanded.clone() }));
-            }
-            if let Some(last_user) = self
-                .chat
-                .session
-                .current()
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-            {
-                for image in &last_user.images {
-                    if image.is_svg() {
-                        blocks.push(json!({
-                            "type": "text",
-                            "text": format!("[SVG image: {}]", image.name)
-                        }));
-                        continue;
-                    }
-                    match image.acp_block() {
-                        Ok(block) => blocks.push(block),
-                        Err(err) => blocks.push(json!({
-                            "type": "text",
-                            "text": format!("[image unavailable: {} ({err})]", image.name)
-                        })),
-                    }
-                }
-            }
-            Some(blocks)
-        } else {
-            None
-        };
         self.chat.pending_apply_target = turn_target;
         self.chat.turn_expanded = expanded;
         self.chat.turn_context = context;
@@ -468,36 +424,6 @@ impl Engine {
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
-        if let Some(blocks) = acp_blocks {
-            self.chat.agent_turn_active = false;
-            self.chat.agent_steps = 0;
-            self.chat.pending_tool_calls.clear();
-            self.chat.agent_in_flight.clear();
-            self.chat.pending_approval = None;
-            self.chat.acp_permissions.clear();
-            self.chat.acp_pref_queue.clear();
-            self.set_chat_input("");
-            self.render_chat_full();
-            log_debug!("acp turn seq={}", seq);
-            self.start_acp_prompt(seq, blocks);
-            return;
-        }
-        let cfg = ChatModelConfig::resolve(&self.config);
-        if self.chat.agent_mode {
-            self.chat.agent_turn_active = true;
-            self.chat.agent_steps = 0;
-            self.chat.pending_tool_calls.clear();
-            self.chat.agent_in_flight.clear();
-            self.chat.pending_approval = None;
-        }
-        self.set_chat_input("");
-        self.render_chat_full();
-        log_debug!(
-            "chat turn seq={} agent={} model={}",
-            seq,
-            self.chat.agent_mode,
-            cfg.model
-        );
-        self.dispatch_chat_model(seq, cfg);
+        driver.start_turn(self, seq);
     }
 }

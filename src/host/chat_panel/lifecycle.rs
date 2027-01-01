@@ -532,7 +532,7 @@ impl Engine {
         self.chat.dirty_stream = false;
     }
 
-    pub(super) fn set_chat_input(&self, value: &str) {
+    pub(in crate::host) fn set_chat_input(&self, value: &str) {
         self.rpc.notify(
             "winc/setInput",
             json!({ "page": page::PAGE_ID, "id": page::INPUT_ID, "value": value }),

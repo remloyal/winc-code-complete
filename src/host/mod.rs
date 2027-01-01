@@ -4,6 +4,7 @@
 //! caret, settings/secrets, schedules debounced FIM requests, and drives ghost text.
 
 mod acp_panel;
+mod agent_backend;
 pub mod chat_panel;
 pub mod documents;
 pub mod editor;

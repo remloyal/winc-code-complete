@@ -2,6 +2,7 @@ use serde_json::Value;
 
 use crate::acp::{auth_error, AcpError, AcpEvent, Incoming};
 use crate::autocomplete::WorkerEvent;
+use crate::host::agent_backend::active_driver;
 use crate::chat::page;
 use crate::i18n::UiLocale;
 use crate::{log_debug, log_warn};
@@ -397,7 +398,7 @@ impl Engine {
                     }
                 }
                 self.render_chat_full();
-                self.acp_queue_after_turn(cancelled);
+                active_driver(self).after_turn(self, cancelled);
             }
             Err(err) => {
                 let attempted = self.chat.acp_prompt_blocks.take();
