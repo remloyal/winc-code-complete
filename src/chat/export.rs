@@ -516,6 +516,8 @@ mod tests {
             pinned: false,
             title_locked: false,
             acp_session_id: None,
+            agent_backend: None,
+            acp_agent: None,
         }
     }
 

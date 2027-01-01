@@ -3,7 +3,7 @@
 //! `fs/read_text_file`, staged `fs/write_text_file` and Keep/Undo review.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -2976,6 +2976,344 @@ async fn e2e_acp_multiple_tabs_keep_sessions_and_route_background_events() {
     assert!(
         closed.to_string().contains("ACP_SLOW background job"),
         "tab 1 should remain active after closing tab 2: {closed}"
+    );
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn write_mock_preset_wrapper(dir: &Path, program: &str, marker: &str, launch_log: &Path) {
+    let exe = env!("CARGO_BIN_EXE_winc-complete");
+    let log = launch_log.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let script =
+            format!("@echo {marker}>>\"{log}\"\r\n@\"{exe}\" --acp-mock %*\r\n");
+        fs::write(dir.join(format!("{program}.cmd")), script).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\necho {marker} >> \"{log}\"\nexec \"{exe}\" --acp-mock \"$@\"\n"
+        );
+        let path = dir.join(program);
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+}
+
+fn path_with_prepended(dir: &Path) -> String {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(current) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&current));
+    }
+    std::env::join_paths(paths)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn log_count(path: &Path, needle: &str) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+#[tokio::test]
+async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_agent_tabs_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let preset_log = root.join("preset-launch.log");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    write_mock_preset_wrapper(&bin_dir, "opencode", "PRESET_OPENCODE", &preset_log);
+    write_mock_preset_wrapper(&bin_dir, "pi-acp", "PRESET_PI", &preset_log);
+    let path = path_with_prepended(&bin_dir);
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[("PATH", path.as_str())],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "opencode"
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("ACP · opencode")
+            && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+    })
+    .await;
+    wait_log_count(&preset_log, "PRESET_OPENCODE", 1).await;
+    wait_log_count(&mock_log, "session/new:", 1).await;
+
+    // Tab 1 uses the opencode preset and gets its own session.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "first opencode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Hello from ACP.")
+            && text.contains("first opencode")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+    wait_log(&mock_log, &["prompt: first opencode"]).await;
+
+    // Open a second tab (inherits opencode) and prewarm it.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab_new" }
+    }))
+    .await;
+    let tab2 = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1").is_some()
+                && find_node(nodes, "session_tab:2").is_some()
+                && find_node(nodes, "acp_config:model").is_some()
+                && msg.to_string().contains("ACP · opencode")
+        })
+        .await;
+    wait_log_count(&preset_log, "PRESET_OPENCODE", 2).await;
+    wait_log_count(&mock_log, "session/new:", 2).await;
+
+    // Switch this new tab to the pi preset: it opens a new pi tab and leaves the opencode tabs
+    // untouched.
+    let pi_index = menu_index(&tab2, "pi").expect("pi menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": pi_index }
+    }))
+    .await;
+    let pi_tab = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Switched to ACP agent: pi")
+                && text.contains("ACP · pi")
+                && find_node(&msg["params"]["nodes"], "session_tab:3").is_some()
+        })
+        .await;
+    assert!(!pi_tab.to_string().contains("ACP · opencode"), "{pi_tab}");
+    wait_log_count(&preset_log, "PRESET_PI", 1).await;
+    wait_log_count(&mock_log, "session/new:", 3).await;
+
+    // Tab 1 still has its opencode agent/session; switching back must not relaunch or reset it.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("ACP · opencode")
+            && text.contains("first opencode")
+            && !text.contains("ACP · pi")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(log_count(&preset_log, "PRESET_OPENCODE"), 2);
+    assert_eq!(log_count(&preset_log, "PRESET_PI"), 1);
+    assert_eq!(log_count(&mock_log, "session/new:"), 3);
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "again opencode" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("again opencode")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+    wait_log(&mock_log, &["prompt: again opencode"]).await;
+    assert_eq!(log_count(&mock_log, "session/new:"), 3);
+
+    // The pi tab keeps its own agent and works independently.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:3" }
+    }))
+    .await;
+    let pi_ready = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("ACP · pi")
+                && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
+        })
+        .await;
+    assert!(
+        !find_node(&pi_ready["params"]["nodes"], "chat_root")
+            .unwrap()
+            .to_string()
+            .contains("first opencode"),
+        "pi tab must not show tab 1 messages: {pi_ready}"
+    );
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "hello pi" }
+    }))
+    .await;
+    let pi_replied = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Hello from ACP.")
+                && text.contains("hello pi")
+                && find_node(&msg["params"]["nodes"], "send").is_some()
+        })
+        .await;
+    wait_log(&mock_log, &["prompt: hello pi"]).await;
+    assert_eq!(log_count(&mock_log, "session/new:"), 3);
+
+    // Switching to the built-in agent opens a built-in tab without touching existing ACP tabs.
+    let builtin_index = menu_index(&pi_replied, "Built-in Agent").expect("Built-in menu item");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/change",
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": builtin_index }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Switched to Built-in Agent.")
+            && text.contains("Mode: Agent")
+            && !text.contains("ACP · ")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(log_count(&preset_log, "PRESET_OPENCODE"), 2);
+    assert_eq!(log_count(&preset_log, "PRESET_PI"), 1);
+    assert_eq!(log_count(&mock_log, "session/new:"), 3);
+
+    // Switching back to the pi tab still shows ACP · pi and keeps its session.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "session_tab:3" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("ACP · pi")
+            && text.contains("hello pi")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "pi again" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("pi again")
+            && find_node(&msg["params"]["nodes"], "send").is_some()
+    })
+    .await;
+    wait_log(&mock_log, &["prompt: pi again"]).await;
+    assert_eq!(log_count(&mock_log, "session/new:"), 3);
+
+    // Per-conversation agent choices are persisted in chat history.
+    let history: Value =
+        serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+    let conversations = history["conversations"].as_array().unwrap();
+    let conversation_with = |needle: &str| {
+        conversations
+            .iter()
+            .find(|conversation| conversation.to_string().contains(needle))
+            .unwrap_or_else(|| panic!("missing conversation containing {needle}: {history}"))
+    };
+    assert_eq!(
+        conversation_with("first opencode")["acp_agent"],
+        "opencode"
+    );
+    assert_eq!(conversation_with("hello pi")["acp_agent"], "pi");
+    assert_eq!(
+        conversation_with("hello pi")["agent_backend"],
+        "acp"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

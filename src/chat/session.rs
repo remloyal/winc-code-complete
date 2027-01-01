@@ -174,6 +174,12 @@ pub struct Conversation {
     /// ACP agent session associated with this conversation, resumed when reopening it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// Per-conversation agent backend override (`builtin` / `acp`); None uses global config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_backend: Option<String>,
+    /// Per-conversation ACP agent preset override; None uses global config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +380,8 @@ impl ChatSession {
                 pinned: false,
                 title_locked: false,
                 acp_session_id: None,
+                agent_backend: None,
+                acp_agent: None,
             },
         );
         self.next_id += 1;
@@ -579,6 +587,17 @@ impl ChatSession {
         self.save();
     }
 
+    /// Records per-conversation agent backend/preset overrides; None falls back to global config.
+    pub fn set_current_agent_choice(&mut self, backend: Option<String>, acp_agent: Option<String>) {
+        let conv = self.current_mut();
+        if conv.agent_backend == backend && conv.acp_agent == acp_agent {
+            return;
+        }
+        conv.agent_backend = backend;
+        conv.acp_agent = acp_agent;
+        self.save();
+    }
+
     /// Toggles the pinned flag of a conversation; returns the new state.
     pub fn toggle_pin_conversation(&mut self, conversation_id: u64) -> Option<bool> {
         if self.streaming {
@@ -622,6 +641,8 @@ impl ChatSession {
         let messages = current.messages[..=idx].to_vec();
         let summary = current.summary.clone();
         let title = short_title(&format!("Branch: {}", current.title));
+        let agent_backend = current.agent_backend.clone();
+        let acp_agent = current.acp_agent.clone();
         let id = self.next_id;
         self.next_id += 1;
         self.conversations.insert(
@@ -635,6 +656,8 @@ impl ChatSession {
                 pinned: false,
                 title_locked: false,
                 acp_session_id: None,
+                agent_backend,
+                acp_agent,
             },
         );
         self.active = 0;
@@ -681,6 +704,8 @@ impl ChatSession {
             self.next_id += 1;
             conv.pinned = false;
             conv.acp_session_id = None;
+            conv.agent_backend = None;
+            conv.acp_agent = None;
             imported.push(conv);
         }
         if imported.is_empty() {
@@ -1969,6 +1994,16 @@ mod tests {
             .prepare_user_turn("@src/main.rs 解释这个函数")
             .unwrap();
         assert_eq!(session.current().title, "解释这个函数");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn conversation_persists_per_agent_choice_overrides() {
+        let (path, mut session) = temp_session("agent-choice");
+        session.set_current_agent_choice(Some("acp".into()), Some("pi".into()));
+        let reloaded = ChatSession::load(path.clone());
+        assert_eq!(reloaded.current().agent_backend.as_deref(), Some("acp"));
+        assert_eq!(reloaded.current().acp_agent.as_deref(), Some("pi"));
         let _ = fs::remove_file(path);
     }
 }

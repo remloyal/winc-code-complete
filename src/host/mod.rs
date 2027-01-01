@@ -834,6 +834,94 @@ impl Engine {
         page::set_chat_search(false, String::new());
     }
 
+    /// Agent backend effective for the active conversation (per-conversation override or global).
+    pub(super) fn active_agent_backend(&self) -> crate::config::AgentBackend {
+        self.chat
+            .session
+            .current()
+            .agent_backend
+            .as_deref()
+            .map(crate::config::AgentBackend::parse)
+            .unwrap_or(self.config.agent_backend)
+    }
+
+    pub(super) fn active_acp_backend(&self) -> bool {
+        self.active_agent_backend() == crate::config::AgentBackend::Acp
+    }
+
+    /// ACP preset effective for the active conversation (per-conversation override or global).
+    pub(super) fn active_acp_agent(&self) -> String {
+        self.chat
+            .session
+            .current()
+            .acp_agent
+            .as_deref()
+            .map(crate::config::normalize_acp_agent_preset)
+            .unwrap_or_else(|| crate::config::normalize_acp_agent_preset(&self.config.acp_agent))
+    }
+
+    /// Global plugin config with the active conversation's backend/ACP preset applied.
+    pub(super) fn active_acp_config(&self) -> PluginConfig {
+        let mut config = self.config.clone();
+        config.agent_backend = self.active_agent_backend();
+        config.acp_agent = self.active_acp_agent();
+        config
+    }
+
+    pub(super) fn active_acp_label(&self) -> String {
+        self.active_acp_config().acp_label()
+    }
+
+    pub(super) fn active_acp_command_line(&self) -> Option<String> {
+        self.active_acp_config().acp_command_line()
+    }
+
+    fn active_agent_choice(&self) -> (crate::config::AgentBackend, String) {
+        (self.active_agent_backend(), self.active_acp_agent())
+    }
+
+    pub(super) fn set_active_agent_choice(
+        &mut self,
+        backend: crate::config::AgentBackend,
+        acp_agent: &str,
+    ) {
+        let backend_name = match backend {
+            crate::config::AgentBackend::Builtin => "builtin",
+            crate::config::AgentBackend::Acp => "acp",
+        };
+        self.chat.session.set_current_agent_choice(
+            Some(backend_name.to_owned()),
+            Some(crate::config::normalize_acp_agent_preset(acp_agent)),
+        );
+    }
+
+    /// Snapshots the current global agent defaults onto existing conversations so a later
+    /// default change only affects new/selected conversations instead of unifying every tab.
+    pub(super) fn freeze_conversation_agents(&mut self, skip_conversation_id: Option<u64>) {
+        let backend_name = match self.config.agent_backend {
+            crate::config::AgentBackend::Builtin => "builtin",
+            crate::config::AgentBackend::Acp => "acp",
+        };
+        let acp_agent = crate::config::normalize_acp_agent_preset(&self.config.acp_agent);
+        let mut changed = false;
+        for conversation in &mut self.chat.session.conversations {
+            if skip_conversation_id == Some(conversation.id) {
+                continue;
+            }
+            if conversation.agent_backend.is_none() {
+                conversation.agent_backend = Some(backend_name.to_owned());
+                changed = true;
+            }
+            if conversation.acp_agent.is_none() {
+                conversation.acp_agent = Some(acp_agent.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.chat.session.save();
+        }
+    }
+
     pub(super) fn session_tab_views(&self) -> Vec<page::SessionTabView> {
         let tab_title = |id: u64, title: String| {
             if title.trim() == "New chat" {
@@ -896,7 +984,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+        if self.chat.agent_mode && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -954,7 +1042,12 @@ impl Engine {
         true
     }
 
-    fn reuse_current_tab(&mut self, agent_mode: bool, title_reset: bool) {
+    fn reuse_current_tab(
+        &mut self,
+        agent_mode: bool,
+        title_reset: bool,
+        agent_choice: Option<(crate::config::AgentBackend, String)>,
+    ) {
         self.chat_reset_acp();
         self.clear_background_terminals();
         self.chat.agent_always_allow.clear();
@@ -969,6 +1062,10 @@ impl Engine {
             let conv = self.chat.session.current_mut();
             conv.title = "New chat".to_owned();
             conv.summary = None;
+            conv.acp_session_id = None;
+        }
+        if let Some((backend, acp_agent)) = agent_choice {
+            self.set_active_agent_choice(backend, &acp_agent);
         }
         self.chat.tab = crate::chat::TabState::default();
         self.chat.tab.agent_mode = agent_mode;
@@ -979,7 +1076,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+        if self.chat.agent_mode && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -987,13 +1084,26 @@ impl Engine {
     /// Creates a new session tab with a fresh conversation. When `reuse_empty` is true, a
     /// completely untouched empty tab is reset instead (used by backend switching).
     pub(super) fn open_new_chat_tab(&mut self, agent_mode: bool, reuse_empty: bool) {
+        self.open_new_chat_tab_with_agent(agent_mode, reuse_empty, None);
+    }
+
+    /// Like `open_new_chat_tab`, optionally applying an explicit agent backend/ACP preset to
+    /// the new/reset conversation. Other tabs keep their own ACP agent and running session.
+    pub(super) fn open_new_chat_tab_with_agent(
+        &mut self,
+        agent_mode: bool,
+        reuse_empty: bool,
+        agent_choice: Option<(crate::config::AgentBackend, String)>,
+    ) {
+        let inherited = agent_choice.unwrap_or_else(|| self.active_agent_choice());
         if reuse_empty && self.current_tab_is_reusable() {
-            self.reuse_current_tab(agent_mode, true);
+            self.reuse_current_tab(agent_mode, true, Some(inherited));
             return;
         }
         let old = self.capture_active_tab();
         self.tabs.push(old);
         self.chat.session.new_conversation();
+        self.set_active_agent_choice(inherited.0, &inherited.1);
         self.chat
             .session
             .apply_ui_state(crate::chat::session::SessionUiState::default());
@@ -1009,7 +1119,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+        if self.chat.agent_mode && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -1052,8 +1162,7 @@ impl Engine {
             self.save_tabs_state();
             self.sync_acp_view();
             self.render_chat_full();
-            if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp
-            {
+            if self.chat.agent_mode && self.active_acp_backend() {
                 self.prewarm_acp();
             }
             return;
@@ -1076,7 +1185,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+        if self.chat.agent_mode && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -1222,7 +1331,7 @@ impl Engine {
             if !self.chat.history_mode
                 && !self.chat.settings_mode
                 && self.chat.agent_mode
-                && self.config.agent_backend == crate::config::AgentBackend::Acp
+                && self.active_acp_backend()
             {
                 self.prewarm_acp();
             }
@@ -1969,6 +2078,7 @@ impl Engine {
     }
 
     fn on_settings_changed(&mut self, params: &Value) {
+        let mut reset_active_acp = false;
         if let Some(settings) = params.get("settings") {
             self.raw_settings = settings.clone();
             let mut new_cfg = PluginConfig::from_settings(settings);
@@ -2001,17 +2111,35 @@ impl Engine {
                 self.missing_key_poll = None;
                 self.last_error = None;
             }
+            let old_backend = self.config.agent_backend;
+            let old_acp_agent = crate::config::normalize_acp_agent_preset(&self.config.acp_agent);
+            let old_acp_command = self.config.acp_command.clone();
+            let old_acp_init = self.config.acp_init_command.clone();
+            let active_conversation = self.chat.session.active_conversation_id();
+            self.freeze_conversation_agents(Some(active_conversation));
             let config_file_changed = new_cfg.config_file != self.config.config_file;
             self.api_key_setting = new_key_setting;
             self.config = new_cfg;
             if config_file_changed {
                 self.watch_config_file();
             }
+            let agent_changed = self.config.agent_backend != old_backend
+                || crate::config::normalize_acp_agent_preset(&self.config.acp_agent)
+                    != old_acp_agent;
+            let launch_changed = self.config.acp_command != old_acp_command
+                || self.config.acp_init_command != old_acp_init;
+            if agent_changed {
+                self.chat.session.set_current_agent_choice(None, None);
+            }
+            reset_active_acp = agent_changed || launch_changed;
         }
         self.last_error = None;
         self.request_api_key(false, None);
         self.update_status();
-        self.reset_all_acp();
+        if reset_active_acp {
+            self.chat_reset_acp();
+            self.prewarm_acp();
+        }
         self.chat_on_settings_changed();
         self.refresh_embeddings_index();
     }

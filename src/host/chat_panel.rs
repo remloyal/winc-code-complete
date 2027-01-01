@@ -175,7 +175,7 @@ impl Engine {
         if !self.config.auto_title {
             return;
         }
-        if self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp {
+        if self.chat.agent_mode && self.active_acp_backend() {
             return;
         }
         let Some((old_title, first_user)) = self
@@ -332,7 +332,7 @@ impl Engine {
                 self.refresh_chat_commands();
                 self.render_chat_full();
                 if self.chat.agent_mode
-                    && self.config.agent_backend == crate::config::AgentBackend::Acp
+                    && self.active_acp_backend()
                 {
                     self.prewarm_acp();
                 }
@@ -979,7 +979,7 @@ impl Engine {
         if self.chat.session.streaming || self.chat.agent_turn_active {
             return;
         }
-        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        if !(self.chat.agent_mode && self.active_acp_backend())
         {
             return;
         }
@@ -1025,7 +1025,7 @@ impl Engine {
         if self.chat.session.streaming || self.chat.agent_turn_active {
             return;
         }
-        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
+        if !(self.chat.agent_mode && self.active_acp_backend())
         {
             return;
         }
@@ -1926,10 +1926,10 @@ impl Engine {
     }
 
     fn acp_menu_view(&self) -> page::AcpMenuView {
-        let enabled = self.config.agent_backend == crate::config::AgentBackend::Acp;
+        let enabled = self.active_acp_backend();
         let mut view = page::AcpMenuView {
             enabled,
-            current_agent: self.config.acp_agent.clone(),
+            current_agent: self.active_acp_agent(),
             agent_mode: self.chat.agent_mode,
             ..Default::default()
         };
@@ -3666,11 +3666,29 @@ impl Engine {
         } else {
             overrides.clone().save().map(|_| Some(overrides))
         };
+        let old_backend = self.config.agent_backend;
+        let old_acp_agent = crate::config::normalize_acp_agent_preset(&self.config.acp_agent);
+        let old_acp_command = self.config.acp_command.clone();
+        let old_acp_init = self.config.acp_init_command.clone();
+        let active_conversation = self.chat.session.active_conversation_id();
         match result {
             Ok(saved) => {
+                self.freeze_conversation_agents(Some(active_conversation));
                 self.panel_settings = saved;
                 self.rebuild_config_with_overrides();
-                self.reset_all_acp();
+                let agent_changed = self.config.agent_backend != old_backend
+                    || crate::config::normalize_acp_agent_preset(&self.config.acp_agent)
+                        != old_acp_agent;
+                let launch_changed = self.config.acp_command != old_acp_command
+                    || self.config.acp_init_command != old_acp_init;
+                if agent_changed {
+                    // The active conversation follows the updated settings defaults; other
+                    // conversations keep their own per-conversation agent choice.
+                    self.chat.session.set_current_agent_choice(None, None);
+                }
+                if agent_changed || (launch_changed && self.active_acp_backend()) {
+                    self.chat_reset_acp();
+                }
                 self.chat.settings_mode = false;
                 self.chat.history_mode = false;
                 self.chat.session.last_error = None;
@@ -3678,6 +3696,7 @@ impl Engine {
                     UiLocale::En => "Saved page settings.".to_owned(),
                     UiLocale::Zh => "已保存页面设置。".to_owned(),
                 });
+                self.sync_acp_view();
                 self.render_chat_full();
                 self.prewarm_acp();
             }
@@ -3692,12 +3711,17 @@ impl Engine {
     }
 
     fn reset_panel_settings(&mut self) {
+        let active_conversation = self.chat.session.active_conversation_id();
         match panel_settings::remove_stored() {
             Ok(()) => {
+                self.freeze_conversation_agents(Some(active_conversation));
                 self.panel_settings = None;
                 self.rebuild_config_with_overrides();
-                self.reset_all_acp();
-                self.clear_all_background_terminals();
+                // The active conversation follows the reset defaults; other conversations keep
+                // their per-conversation agent choices.
+                self.chat.session.set_current_agent_choice(None, None);
+                self.chat_reset_acp();
+                self.clear_background_terminals();
                 self.chat.settings_draft = SettingsDraft::from_config(&self.config);
                 self.chat.connection_test = None;
                 self.chat.connection_test_seq = self.chat.connection_test_seq.wrapping_add(1);
@@ -3708,8 +3732,10 @@ impl Engine {
                     UiLocale::En => "Reset to default settings.".to_owned(),
                     UiLocale::Zh => "已恢复默认设置。".to_owned(),
                 });
+                self.sync_acp_view();
                 self.render_chat_full();
                 self.sync_settings_inputs();
+                self.prewarm_acp();
             }
             Err(err) => {
                 self.chat.session.last_error = Some(format!("settings reset failed: {err}"));
@@ -3895,6 +3921,8 @@ impl Engine {
         if let Some(agent) = agent {
             draft.acp_agent = agent.to_owned();
         }
+        let backend_eff = crate::config::AgentBackend::parse(backend);
+        let agent_eff = crate::config::normalize_acp_agent_preset(&draft.acp_agent);
         let base = self.base_winc_config();
         let overrides = draft.to_overrides(&base);
         let result = if overrides.is_empty() {
@@ -3904,12 +3932,17 @@ impl Engine {
         };
         match result {
             Ok(saved) => {
+                // Existing conversations keep their own ACP agent; only the new/reset active tab
+                // gets the chosen backend/preset.
+                self.freeze_conversation_agents(None);
                 self.panel_settings = saved;
                 self.rebuild_config_with_overrides();
-                self.reset_all_acp();
-                self.clear_all_background_terminals();
-                self.open_new_chat_tab(true, true);
-                if self.config.agent_backend == crate::config::AgentBackend::Builtin {
+                self.open_new_chat_tab_with_agent(
+                    true,
+                    true,
+                    Some((backend_eff, agent_eff.clone())),
+                );
+                if backend_eff == crate::config::AgentBackend::Builtin {
                     self.chat.session.notice = Some(match self.locale {
                         UiLocale::En => "Switched to Built-in Agent.".to_owned(),
                         UiLocale::Zh => "已切换到内置 Agent。".to_owned(),
@@ -3918,12 +3951,13 @@ impl Engine {
                     self.focus_chat_input();
                     return;
                 }
-                let agent_label = page::acp_agent_label(&self.config.acp_agent, self.locale);
+                let agent_label = page::acp_agent_label(&agent_eff, self.locale);
                 self.chat.session.notice = Some(match self.locale {
                     UiLocale::En => format!("Switched to ACP agent: {agent_label}"),
                     UiLocale::Zh => format!("已切换 ACP agent：{agent_label}"),
                 });
-                if self.config.acp_agent == "custom" && self.config.acp_command_line().is_none() {
+                let acp_config = self.active_acp_config();
+                if agent_eff == "custom" && acp_config.acp_command_line().is_none() {
                     self.chat.settings_mode = true;
                     self.chat.settings_tab = 3;
                     self.chat.settings_draft = SettingsDraft::from_config_with_saved(
@@ -4044,9 +4078,9 @@ impl Engine {
         }
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = if self.chat.agent_mode
-            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.active_acp_backend()
         {
-            format!("ACP · {}", self.config.acp_label())
+            format!("ACP · {}", self.active_acp_label())
         } else {
             format!("{}/{}", cfg.provider.as_str(), cfg.model)
         };
@@ -4062,7 +4096,7 @@ impl Engine {
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));
         let approval_policy = if self.chat.agent_mode
-            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.active_acp_backend()
         {
             None
         } else {
@@ -4085,7 +4119,7 @@ impl Engine {
         let acp_menu = self.acp_menu_view();
         let mcp_servers = self.mcp_server_views();
         let acp_agent_mode =
-            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+            self.chat.agent_mode && self.active_acp_backend();
         let logs_tab = self.chat.settings_mode && self.chat.settings_tab == 5;
         if logs_tab && self.chat.log_view.is_none() {
             self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
@@ -4169,9 +4203,9 @@ impl Engine {
         }
         let cfg = ChatModelConfig::resolve(&self.config);
         let label = if self.chat.agent_mode
-            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.active_acp_backend()
         {
-            format!("ACP · {}", self.config.acp_label())
+            format!("ACP · {}", self.active_acp_label())
         } else {
             format!("{}/{}", cfg.provider.as_str(), cfg.model)
         };
@@ -4367,7 +4401,7 @@ impl Engine {
             return;
         }
         let acp_backend =
-            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+            self.chat.agent_mode && self.active_acp_backend();
         let acp_command = self.acp_advertises_command(&input);
         if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
@@ -4849,7 +4883,7 @@ impl Engine {
             notice
         };
         let acp_backend =
-            self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp;
+            self.chat.agent_mode && self.active_acp_backend();
         if !acp_backend {
             if let Some(model) = self.active_saved_model_profile() {
                 let has_images = !self.chat.session.attached_images.is_empty();
@@ -4923,7 +4957,7 @@ impl Engine {
             });
         }
         let acp_blocks = if self.chat.agent_mode
-            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.active_acp_backend()
         {
             let mut blocks: Vec<Value> = context
                 .iter()
@@ -5504,7 +5538,7 @@ impl Engine {
             task.abort();
         }
         if self.chat.agent_mode
-            && self.config.agent_backend == crate::config::AgentBackend::Acp
+            && self.active_acp_backend()
             && self.chat.session.streaming
         {
             self.stop_acp_turn();

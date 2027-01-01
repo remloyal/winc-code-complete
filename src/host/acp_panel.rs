@@ -773,9 +773,7 @@ impl Engine {
 
     /// Mirrors the active ACP session state into the page snapshot used by the renderer.
     pub(super) fn sync_acp_view(&self) {
-        let view = if self.config.agent_backend == crate::config::AgentBackend::Acp
-            && self.chat.agent_mode
-        {
+        let view = if self.active_acp_backend() && self.chat.agent_mode {
             self.chat
                 .acp
                 .as_ref()
@@ -794,8 +792,7 @@ impl Engine {
 
     /// True when the input starts with a slash command advertised by the active ACP agent.
     pub(super) fn acp_advertises_command(&self, input: &str) -> bool {
-        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
-        {
+        if !(self.chat.agent_mode && self.active_acp_backend()) {
             return false;
         }
         let Some(name) = input
@@ -1373,7 +1370,7 @@ impl Engine {
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
             || !self.chat.agent_mode
-            || self.config.agent_backend != crate::config::AgentBackend::Acp
+            || !self.active_acp_backend()
         {
             self.chat.acp_auth_retry = Some(blocks);
             return false;
@@ -1439,7 +1436,8 @@ impl Engine {
     /// Starts the ACP connection / session setup and optionally sends the first prompt.
     fn spawn_acp_session_setup(&mut self, seq: u64, blocks: Option<Vec<Value>>) -> bool {
         let is_prompt = blocks.is_some();
-        let Some(command) = self.config.acp_command_line() else {
+        let acp_config = self.active_acp_config();
+        let Some(command) = acp_config.acp_command_line() else {
             let message = self.acp_text(
                 "ACP agent command is not configured (set acpAgent or acpCommand in plugin settings).",
                 "未配置 ACP agent 命令（请在插件设置中选择 acpAgent 或填写 acpCommand）。",
@@ -1465,7 +1463,7 @@ impl Engine {
                 .acp_resume_candidate
                 .take()
                 .or_else(|| self.stored_resume_candidate());
-            let launch_line = self.config.acp_launch_line(&command);
+            let launch_line = acp_config.acp_launch_line(&command);
             let launch = if let Some(line) = &launch_line {
                 launch_for_shell_line(line)
             } else {
@@ -1482,11 +1480,11 @@ impl Engine {
                 }
             };
             let mut launch = launch;
-            launch.env.extend(self.config.acp_environment());
+            launch.env.extend(acp_config.acp_environment());
             let display_line = launch_line.as_deref().unwrap_or(&command);
             log_debug!(
                 "acp launch: preset={} command={} launch={} cwd={} env={:?}",
-                self.config.acp_agent,
+                acp_config.acp_agent,
                 command,
                 display_line,
                 cwd,
@@ -1697,8 +1695,7 @@ impl Engine {
     /// Connects to the configured ACP agent and creates a session before the first prompt so
     /// model/mode/configOptions are available in the composer.
     pub(super) fn prewarm_acp(&mut self) {
-        if !(self.chat.agent_mode && self.config.agent_backend == crate::config::AgentBackend::Acp)
-        {
+        if !(self.chat.agent_mode && self.active_acp_backend()) {
             return;
         }
         if self.chat.session.streaming
@@ -1713,7 +1710,7 @@ impl Engine {
             .acp
             .as_ref()
             .is_some_and(|rt| rt.session_id.is_some())
-            || self.config.acp_command_line().is_none()
+            || self.active_acp_command_line().is_none()
         {
             return;
         }
@@ -1886,8 +1883,9 @@ impl Engine {
         }
         let mut message = base;
         if process_error || !stderr.trim().is_empty() {
-            if let Some(command) = self.config.acp_command_line() {
-                let line = self.config.acp_launch_line(&command).unwrap_or(command);
+            let acp_config = self.active_acp_config();
+            if let Some(command) = acp_config.acp_command_line() {
+                let line = acp_config.acp_launch_line(&command).unwrap_or(command);
                 message.push_str(&match self.locale {
                     UiLocale::En => format!("\nCommand: {line}"),
                     UiLocale::Zh => format!("\n命令：{line}"),
