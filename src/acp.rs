@@ -900,6 +900,13 @@ pub enum Update {
     Thought(String),
     Tool(ToolReport),
     Plan(Vec<(String, String)>),
+    /// `plan_update` (experimental): entries of one plan id.
+    PlanEntries {
+        plan_id: String,
+        entries: Vec<(String, String)>,
+    },
+    /// `plan_removed` (experimental): remove all entries of one plan id.
+    PlanRemoved(String),
     Commands(Vec<AcpCommand>),
     ConfigOptions(Vec<ConfigOption>),
     Mode(String),
@@ -1028,6 +1035,66 @@ fn chunk_text(update: &Value) -> Option<String> {
     update.get("content").and_then(content_value_text)
 }
 
+/// Reads `entries` of a legacy `plan` update or `plan_update` items payload.
+fn plan_entries(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    Some((
+                        entry.get("content").and_then(Value::as_str)?.to_owned(),
+                        entry
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Converts markdown plan content into entries, preferring `- [ ]` / `- [x]` checklist lines
+/// and falling back to plain bullet/body lines when no checklist is present.
+fn plan_markdown_entries(content: &str) -> Vec<(String, String)> {
+    let mut checklist = Vec::new();
+    let mut fallback = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- [ ]")
+            .or_else(|| trimmed.strip_prefix("* [ ]"))
+        {
+            checklist.push((rest.trim().to_owned(), "pending".to_owned()));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- [x]")
+            .or_else(|| trimmed.strip_prefix("- [X]"))
+            .or_else(|| trimmed.strip_prefix("* [x]"))
+            .or_else(|| trimmed.strip_prefix("* [X]"))
+        {
+            checklist.push((rest.trim().to_owned(), "completed".to_owned()));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            fallback.push((rest.trim().to_owned(), "pending".to_owned()));
+        } else if !trimmed.starts_with('#') && !trimmed.starts_with("```") {
+            fallback.push((trimmed.to_owned(), "pending".to_owned()));
+        }
+    }
+    if checklist.is_empty() {
+        fallback
+    } else {
+        checklist
+    }
+}
+
 /// Reads the `update` object of a `session/update` notification.
 pub fn update(update: &Value) -> Update {
     match update.get("sessionUpdate").and_then(Value::as_str) {
@@ -1039,27 +1106,49 @@ pub fn update(update: &Value) -> Update {
         Some("tool_call" | "tool_call_update") => {
             tool_report(update).map_or(Update::Ignored, Update::Tool)
         }
-        Some("plan") => Update::Plan(
-            update
-                .get("entries")
-                .and_then(Value::as_array)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|entry| {
-                            Some((
-                                entry.get("content").and_then(Value::as_str)?.to_owned(),
-                                entry
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("pending")
-                                    .to_owned(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
+        Some("plan") => Update::Plan(plan_entries(&update["entries"])),
+        Some("plan_update") => {
+            let plan = &update["plan"];
+            let plan_id = plan
+                .get("planId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            match plan.get("type").and_then(Value::as_str) {
+                Some("items") => Update::PlanEntries {
+                    plan_id,
+                    entries: plan_entries(&plan["entries"]),
+                },
+                Some("markdown") => Update::PlanEntries {
+                    plan_id,
+                    entries: plan_markdown_entries(
+                        plan.get("content").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                },
+                Some("file") => {
+                    let uri = plan
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|uri| !uri.is_empty());
+                    Update::PlanEntries {
+                        plan_id,
+                        entries: uri
+                            .map(|uri| vec![(format!("Plan file: {uri}"), "pending".to_owned())])
+                            .unwrap_or_default(),
+                    }
+                }
+                _ => Update::Ignored,
+            }
+        }
+        Some("plan_removed") => update
+            .get("planId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| Update::PlanRemoved(id.to_owned()))
+            .unwrap_or(Update::Ignored),
         Some("config_option_update") => {
             Update::ConfigOptions(config_options(&update["configOptions"]))
         }
@@ -2039,6 +2128,33 @@ pub fn run_mock_agent() {
                         }),
                     );
                 }
+                if prompt.contains("ACP_PLAN_REMOVE") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "plan_removed",
+                            "planId": "mock-plan"
+                        }),
+                    );
+                } else if prompt.contains("ACP_PLAN") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({
+                            "sessionUpdate": "plan_update",
+                            "plan": {
+                                "type": "items",
+                                "planId": "mock-plan",
+                                "entries": [
+                                    { "content": "Inspect files", "status": "completed", "priority": "high" },
+                                    { "content": "Implement change", "status": "in_progress", "priority": "high" },
+                                    { "content": "Run tests", "status": "pending", "priority": "medium" }
+                                ]
+                            }
+                        }),
+                    );
+                }
                 if prompt.contains("ACP_SESSION_TITLE") {
                     update(
                         &mut out,
@@ -2415,6 +2531,65 @@ mod tests {
             assert_eq!(npx.program, "cmd");
             assert_eq!(npx.args[0], "/C");
         }
+    }
+
+    #[test]
+    fn parses_plan_updates_and_removals() {
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "items",
+                    "planId": "plan-1",
+                    "entries": [
+                        { "content": "Inspect files", "status": "completed", "priority": "high" },
+                        { "content": "Implement change", "status": "in_progress", "priority": "high" }
+                    ]
+                }
+            })),
+            Update::PlanEntries {
+                plan_id: "plan-1".into(),
+                entries: vec![
+                    ("Inspect files".into(), "completed".into()),
+                    ("Implement change".into(), "in_progress".into())
+                ],
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "markdown",
+                    "planId": "plan-md",
+                    "content": "# Plan\n- [x] Done item\n- [ ] Next item\n"
+                }
+            })),
+            Update::PlanEntries {
+                plan_id: "plan-md".into(),
+                entries: vec![
+                    ("Done item".into(), "completed".into()),
+                    ("Next item".into(), "pending".into())
+                ],
+            }
+        );
+        assert_eq!(
+            update(&json!({
+                "sessionUpdate": "plan_update",
+                "plan": { "type": "file", "planId": "plan-file", "uri": "file:///plan.md" }
+            })),
+            Update::PlanEntries {
+                plan_id: "plan-file".into(),
+                entries: vec![("Plan file: file:///plan.md".into(), "pending".into())],
+            }
+        );
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "plan_removed", "planId": " plan-1 " })),
+            Update::PlanRemoved("plan-1".into())
+        );
+        assert_eq!(
+            update(&json!({ "sessionUpdate": "plan_removed" })),
+            Update::Ignored
+        );
     }
 
     #[test]

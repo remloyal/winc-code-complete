@@ -1317,10 +1317,14 @@ async fn e2e_acp_modes_config_commands_and_thought() {
     )
     .await;
     let capability_log =
-        wait_log(&mock_log, &["\"configOptions\":{\"boolean\":{}}"]).await;
+        wait_log(&mock_log, &["\"configOptions\":{\"boolean\":{}}", "\"plan\":{}"]).await;
     assert!(
         capability_log.contains("\"configOptions\":{\"boolean\":{}}"),
         "initialize should advertise boolean session config option support: {capability_log}"
+    );
+    assert!(
+        capability_log.contains("\"plan\":{}"),
+        "initialize should advertise plan_update support: {capability_log}"
     );
 
     // Commands advertised by the ACP agent take precedence over colliding local built-ins and
@@ -1362,6 +1366,44 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         !log.contains("Write focused unit tests"),
         "local /test expansion must be skipped for ACP-owned command: {log}"
     );
+
+    // Experimental plan_update/plan_removed drive the todo card.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_PLAN" }
+    }))
+    .await;
+    let planned = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "todo_card").is_some()
+                && find_node(nodes, "send").is_some()
+                && find_node(nodes, "stop").is_none()
+                && text.contains("Inspect files")
+                && text.contains("Implement change")
+                && text.contains("Run tests")
+                && text.contains("1/3")
+        })
+        .await;
+    assert!(planned.to_string().contains("todo_card"), "{planned}");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 42, "id": "input", "value": "ACP_PLAN_REMOVE" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let nodes = &msg["params"]["nodes"];
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && find_node(nodes, "todo_card").is_none()
+            && find_node(nodes, "send").is_some()
+            && find_node(nodes, "stop").is_none()
+            && msg.to_string().contains("ACP_PLAN_REMOVE")
+    })
+    .await;
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

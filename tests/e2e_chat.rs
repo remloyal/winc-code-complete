@@ -5411,6 +5411,16 @@ async fn e2e_chat_multiple_tabs_preserve_drafts_and_background_stream() {
 async fn e2e_chat_open_tabs_restore_after_restart() {
     let tag = "persist_tabs";
     let mut host = HostClient::spawn(tag).await;
+    let png_dir = host.history_path.with_extension("assets");
+    let _ = std::fs::remove_dir_all(&png_dir);
+    std::fs::create_dir_all(&png_dir).unwrap();
+    let png_path = png_dir.join("shot.png");
+    std::fs::write(
+        &png_path,
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+    )
+    .unwrap();
+    host.choose_file_path = Some(png_path.to_string_lossy().to_string());
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/initialize",
@@ -5481,6 +5491,32 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
     .await;
     host.send(json!({
         "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "attach_image" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("shot.png")
+            && text.contains("rmimg:0")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "attach" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("test.py:2")
+            && text.contains("rmctx:0")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
         "method": "winc/input",
         "params": {
             "page": "chat", "tab": 42, "id": "input", "value": "draft on tab two"
@@ -5502,6 +5538,15 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
     assert_eq!(saved["tabs"][1]["agent_mode"], json!(true), "{saved}");
     assert_eq!(saved["tabs"][0]["agent_mode"], json!(false), "{saved}");
     assert_eq!(saved["tabs"][1]["draft"], json!("draft on tab two"), "{saved}");
+    assert!(
+        saved["tabs"][1]["attached"][0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("test.py:2"),
+        "{saved}"
+    );
+    assert_eq!(saved["tabs"][1]["attached"][0]["code"], json!("return x"), "{saved}");
+    assert_eq!(saved["tabs"][1]["attached_images"][0]["name"], json!("shot.png"), "{saved}");
     let history_path = host.history_path.clone();
     let settings_path = host.settings_path.clone();
 
@@ -5554,6 +5599,10 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
                 && text.contains("New chat #2")
                 && text.contains("Mode: Agent")
                 && text.contains("\"value\":\"draft on tab two\"")
+                && text.contains("test.py:2")
+                && text.contains("shot.png")
+                && text.contains("rmctx:0")
+                && text.contains("rmimg:0")
         })
         .await;
     assert!(
@@ -5577,8 +5626,10 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
         })
         .await;
     assert!(
-        !switched.to_string().contains("draft on tab two"),
-        "tab 1 should not inherit tab 2's restored draft: {switched}"
+        !switched.to_string().contains("draft on tab two")
+            && !switched.to_string().contains("test.py:2")
+            && !switched.to_string().contains("shot.png"),
+        "tab 1 should not inherit tab 2's restored draft/attachments: {switched}"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
@@ -5591,4 +5642,5 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
     let _ = std::fs::remove_file(history_path);
     let _ = std::fs::remove_file(tabs_path);
     let _ = std::fs::remove_file(settings_path);
+    let _ = std::fs::remove_dir_all(&png_dir);
 }

@@ -1173,6 +1173,7 @@ impl Engine {
             }
             "todo_clear" => {
                 self.chat.todo_items.clear();
+                self.chat.acp_plans.clear();
                 self.render_chat_full();
             }
             "mcp_refresh" => {

@@ -349,6 +349,61 @@ struct StoredTabState {
     agent_mode: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     draft: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attached: Vec<StoredContextItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attached_images: Vec<crate::chat::image::ImageAttachment>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredContextItem {
+    label: String,
+    code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<StoredApplyTarget>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredApplyTarget {
+    document: u64,
+    start_line: usize,
+    start_column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+impl StoredContextItem {
+    fn from_item(item: &crate::chat::session::ContextItem) -> Self {
+        Self {
+            label: item.label.clone(),
+            code: item.code.clone(),
+            target: item.target.map(|target| StoredApplyTarget {
+                document: target.document,
+                start_line: target.start.line,
+                start_column: target.start.column,
+                end_line: target.end.line,
+                end_column: target.end.column,
+            }),
+        }
+    }
+
+    fn into_item(self) -> crate::chat::session::ContextItem {
+        crate::chat::session::ContextItem {
+            label: self.label,
+            code: self.code,
+            target: self.target.map(|target| crate::chat::session::ApplyTarget {
+                document: target.document,
+                start: Position {
+                    line: target.start_line,
+                    column: target.start_column,
+                },
+                end: Position {
+                    line: target.end_line,
+                    column: target.end_column,
+                },
+            }),
+        }
+    }
 }
 
 pub struct Engine {
@@ -534,10 +589,19 @@ impl Engine {
         let active_conversation = valid[active_index].conversation_id;
         let active_mode = valid[active_index].agent_mode;
         let active_draft = valid[active_index].draft.clone();
+        let active_attached = valid[active_index]
+            .attached
+            .iter()
+            .cloned()
+            .map(StoredContextItem::into_item)
+            .collect();
+        let active_images = valid[active_index].attached_images.clone();
         self.chat
             .session
             .apply_ui_state(crate::chat::session::SessionUiState {
                 draft: active_draft,
+                attached: active_attached,
+                attached_images: active_images,
                 ..Default::default()
             });
         if !self.chat.session.activate_conversation(active_conversation) {
@@ -559,6 +623,12 @@ impl Engine {
                 },
                 ui: crate::chat::session::SessionUiState {
                     draft: tab.draft,
+                    attached: tab
+                        .attached
+                        .into_iter()
+                        .map(StoredContextItem::into_item)
+                        .collect(),
+                    attached_images: tab.attached_images,
                     ..Default::default()
                 },
             })
@@ -588,6 +658,14 @@ impl Engine {
                     conversation_id: self.chat.session.active_conversation_id(),
                     agent_mode: self.chat.agent_mode,
                     draft: self.chat.session.draft.clone(),
+                    attached: self
+                        .chat
+                        .session
+                        .attached
+                        .iter()
+                        .map(StoredContextItem::from_item)
+                        .collect(),
+                    attached_images: self.chat.session.attached_images.clone(),
                 });
             } else if let Some(tab) = self.tabs.iter().find(|tab| tab.id == *id) {
                 tabs.push(StoredTabState {
@@ -595,6 +673,13 @@ impl Engine {
                     conversation_id: tab.conversation_id,
                     agent_mode: tab.tab.agent_mode,
                     draft: tab.ui.draft.clone(),
+                    attached: tab
+                        .ui
+                        .attached
+                        .iter()
+                        .map(StoredContextItem::from_item)
+                        .collect(),
+                    attached_images: tab.ui.attached_images.clone(),
                 });
             }
         }
@@ -1008,6 +1093,7 @@ impl Engine {
         tab.tab.acp_prewarm_seq = None;
         tab.tab.acp_pending_prompt = None;
         tab.tab.todo_items.clear();
+        tab.tab.acp_plans.clear();
         tab.ui.streaming = false;
         tab.ui.stream_buf.clear();
         let mut ids: Vec<u64> = tab
@@ -1050,6 +1136,7 @@ impl Engine {
         self.chat.acp_prewarm_seq = None;
         self.chat.acp_pending_prompt = None;
         self.chat.todo_items.clear();
+        self.chat.acp_plans.clear();
         self.chat.agent_turn_active = false;
         self.chat.pending_approval = None;
         self.chat.agent_in_flight.clear();
@@ -1164,6 +1251,7 @@ impl Engine {
                 auth_terminals.push(id);
             }
             tab.tab.todo_items.clear();
+            tab.tab.acp_plans.clear();
             tab.tab.stream_seq = tab.tab.stream_seq.wrapping_add(1);
             tab.tab.agent_turn_active = false;
             tab.tab.pending_approval = None;

@@ -647,6 +647,7 @@ impl Engine {
     pub fn chat_reset_acp(&mut self) {
         self.chat.acp_permission = None;
         self.chat.todo_items.clear();
+        self.chat.acp_plans.clear();
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
@@ -1360,6 +1361,7 @@ impl Engine {
                             "fs": { "readTextFile": true, "writeTextFile": true },
                             "terminal": true,
                             "auth": { "terminal": true },
+                            "plan": {},
                             "session": { "configOptions": { "boolean": {} } }
                         },
                         "clientInfo": {
@@ -1993,6 +1995,7 @@ impl Engine {
             rt.reopen_backup = None;
         }
         self.chat.todo_items.clear();
+        self.chat.acp_plans.clear();
         self.chat.acp_resume_candidate = None;
         self.acp_clear_turn_state();
     }
@@ -2202,18 +2205,40 @@ impl Engine {
             }
             Update::Tool(report) => self.acp_record_tool(&report),
             Update::Plan(entries) => {
-                self.chat.todo_items = entries
-                    .iter()
-                    .filter(|(content, _)| !content.trim().is_empty())
-                    .map(|(content, status)| crate::chat::TodoItem {
-                        text: content.trim().chars().take(160).collect(),
-                        status: match status.as_str() {
-                            "completed" => crate::chat::TodoStatus::Completed,
-                            "in_progress" | "in-progress" => crate::chat::TodoStatus::InProgress,
-                            _ => crate::chat::TodoStatus::Pending,
-                        },
-                    })
-                    .collect();
+                self.chat.acp_plans.clear();
+                self.chat.acp_plans.push(("default".to_owned(), entries));
+                self.rebuild_acp_plan_todos();
+                self.render_chat_full();
+            }
+            Update::PlanEntries { plan_id, entries } => {
+                let plan_id = if plan_id.trim().is_empty() {
+                    "default".to_owned()
+                } else {
+                    plan_id.trim().to_owned()
+                };
+                if let Some(existing) = self
+                    .chat
+                    .acp_plans
+                    .iter_mut()
+                    .find(|(existing_id, _)| existing_id == &plan_id)
+                {
+                    existing.1 = entries;
+                } else {
+                    self.chat.acp_plans.push((plan_id, entries));
+                }
+                self.rebuild_acp_plan_todos();
+                self.render_chat_full();
+            }
+            Update::PlanRemoved(plan_id) => {
+                let plan_id = if plan_id.trim().is_empty() {
+                    "default"
+                } else {
+                    plan_id.trim()
+                };
+                self.chat
+                    .acp_plans
+                    .retain(|(existing_id, _)| existing_id != plan_id);
+                self.rebuild_acp_plan_todos();
                 self.render_chat_full();
             }
             Update::Thought(text) => {
@@ -2286,7 +2311,29 @@ impl Engine {
         }
     }
 
-    /// Applies `session_info_update`: updates the session-list entry and, when the user has not
+    /// Rebuilds the visible todo card from all ACP plan entries in order.
+    fn rebuild_acp_plan_todos(&mut self) {
+        let mut items = Vec::new();
+        for (_, entries) in &self.chat.acp_plans {
+            for (content, status) in entries {
+                let text: String = content.trim().chars().take(160).collect();
+                if text.is_empty() {
+                    continue;
+                }
+                items.push(crate::chat::TodoItem {
+                    text,
+                    status: match status.as_str() {
+                        "completed" => crate::chat::TodoStatus::Completed,
+                        "in_progress" | "in-progress" => crate::chat::TodoStatus::InProgress,
+                        _ => crate::chat::TodoStatus::Pending,
+                    },
+                });
+            }
+        }
+        self.chat.todo_items = items;
+    }
+
+    /// Applies `session_info_update` (experimental): updates the session-list entry and, when the user has not
     /// manually renamed the conversation, the active conversation title (shown on the tab).
     fn acp_apply_session_info(
         &mut self,

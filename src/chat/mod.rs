@@ -354,6 +354,8 @@ pub struct TabState {
     pub turn_expanded: String,
     /// Task list for the current conversation (from `update_todo` or ACP `plan`).
     pub todo_items: Vec<TodoItem>,
+    /// ACP `plan_update` entries by plan id, flattened into `todo_items`.
+    pub acp_plans: Vec<(String, Vec<(String, String)>)>,
 
     // ACP backend state
     pub acp: Option<AcpRuntime>,
@@ -405,6 +407,7 @@ impl Default for TabState {
             turn_context: Vec::new(),
             turn_expanded: String::new(),
             todo_items: Vec::new(),
+            acp_plans: Vec::new(),
             acp: None,
             acp_permission: None,
             acp_resume_candidate: None,
