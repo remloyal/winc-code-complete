@@ -29,6 +29,16 @@ async fn main() {
         mcp::run_mock_server();
         return;
     }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crate::log_error!("panic: {info}");
+        default_hook(info);
+    }));
+    crate::log_debug!(
+        "winc-complete {} starting (log file: {})",
+        env!("CARGO_PKG_VERSION"),
+        logging::log_file_path().display()
+    );
 
     let fim = match FimClient::new() {
         Ok(client) => client,

@@ -35,6 +35,8 @@ use super::{
     StagedPatchWrite,
 };
 
+const LOG_VIEW_MAX_CHARS: usize = 80_000;
+
 enum DirectPatchAction {
     Delete {
         path: std::path::PathBuf,
@@ -1063,11 +1065,13 @@ impl Engine {
                 }
                 if self.chat.settings_mode {
                     self.chat.settings_mode = false;
+                    self.chat.log_view = None;
                     self.chat.session.notice = None;
                 } else {
                     self.chat.settings_mode = true;
                     self.chat.history_mode = false;
                     self.chat.settings_tab = 0;
+                    self.chat.log_view = None;
                     self.chat.settings_draft = SettingsDraft::from_config_with_saved(
                         &self.config,
                         self.panel_settings.as_ref(),
@@ -1084,9 +1088,35 @@ impl Engine {
             "test_connection" => self.start_connection_test(),
             "settings_back" => {
                 self.chat.settings_mode = false;
+                self.chat.log_view = None;
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
                 self.chat.session.notice = None;
+                self.render_chat_full();
+            }
+            "logs_refresh" => {
+                self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Logs refreshed.".to_owned(),
+                    UiLocale::Zh => "日志已刷新。".to_owned(),
+                });
+                self.render_chat_full();
+            }
+            "logs_clear" => {
+                let message = match crate::logging::clear_log_file() {
+                    Ok(()) => {
+                        self.chat.log_view = Some(String::new());
+                        match self.locale {
+                            UiLocale::En => "Log file cleared.".to_owned(),
+                            UiLocale::Zh => "日志文件已清空。".to_owned(),
+                        }
+                    }
+                    Err(err) => match self.locale {
+                        UiLocale::En => format!("Could not clear logs: {err}"),
+                        UiLocale::Zh => format!("清空日志失败：{err}"),
+                    },
+                };
+                self.chat.session.notice = Some(message);
                 self.render_chat_full();
             }
             "save_settings" => self.save_panel_settings(),
@@ -1342,7 +1372,11 @@ impl Engine {
                     self.apply_profile_model_picker();
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
                     if let Ok(tab) = tab_str.parse::<usize>() {
-                        self.chat.settings_tab = tab.min(4);
+                        self.chat.settings_tab = tab.min(5);
+                        if self.chat.settings_tab == 5 {
+                            self.chat.log_view =
+                                Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
+                        }
                         self.render_chat_full();
                     }
                 } else if let Some(name) = id.strip_prefix("insertcmd:") {
@@ -3626,6 +3660,18 @@ impl Engine {
         } else {
             self.quick_model_state()
         };
+        let logs_tab = self.chat.settings_mode && self.chat.settings_tab == 5;
+        if logs_tab && self.chat.log_view.is_none() {
+            self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
+        }
+        let log_path = crate::logging::log_file_path()
+            .to_string_lossy()
+            .into_owned();
+        let log_text = if logs_tab {
+            self.chat.log_view.as_deref()
+        } else {
+            None
+        };
         let opts = page::ChatViewOptions {
             model_label: &label,
             locale: self.locale,
@@ -3636,6 +3682,8 @@ impl Engine {
             edited_paths: &self.chat.edited_paths,
             settings_draft,
             settings_tab: self.chat.settings_tab,
+            log_path: Some(&log_path),
+            log_text,
             model_picker: self.chat.model_picker.as_ref(),
             has_overrides: self
                 .panel_settings

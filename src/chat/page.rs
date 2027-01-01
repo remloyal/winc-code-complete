@@ -356,8 +356,12 @@ pub struct ChatViewOptions<'a> {
     pub pending_approval: Option<(&'a str, &'a str)>,
     pub edited_paths: &'a [EditedFile],
     pub settings_draft: Option<&'a SettingsDraft>,
-    /// Active category tab in the in-page settings view (0..=4).
+    /// Active category tab in the in-page settings view (0..=5).
     pub settings_tab: usize,
+    /// Persistent log file path shown in the Logs tab.
+    pub log_path: Option<&'a str>,
+    /// Recent log text shown in the Logs tab.
+    pub log_text: Option<&'a str>,
     /// Fetched candidate model picker shown instead of the settings tabs while open.
     pub model_picker: Option<&'a ModelPickerState>,
     pub has_overrides: bool,
@@ -1112,7 +1116,7 @@ fn settings_section(title: &str, body: Vec<Value>) -> Value {
     })
 }
 
-fn settings_tab_titles(locale: UiLocale) -> [&'static str; 5] {
+fn settings_tab_titles(locale: UiLocale) -> [&'static str; 6] {
     match locale {
         UiLocale::En => [
             "Model & service",
@@ -1120,6 +1124,7 @@ fn settings_tab_titles(locale: UiLocale) -> [&'static str; 5] {
             "Embeddings",
             "Agent & context",
             "Project rules",
+            "Logs",
         ],
         UiLocale::Zh => [
             "模型与服务",
@@ -1127,6 +1132,7 @@ fn settings_tab_titles(locale: UiLocale) -> [&'static str; 5] {
             "嵌入检索",
             "Agent 与上下文",
             "项目规则",
+            "日志",
         ],
     }
 }
@@ -2240,6 +2246,77 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         }),
     )];
 
+    // 6. Logs
+    let log_path = opts.log_path.unwrap_or("").trim();
+    let mut logs = vec![
+        muted_text(match locale {
+            UiLocale::En => {
+                "All plugin logs (including DEBUG) are appended to the file below, including ACP launch commands, agent stderr and errors. The plugin does not log API keys; agent stderr is recorded as-is."
+            }
+            UiLocale::Zh => {
+                "插件的全部日志（含 DEBUG，包含 ACP 启动命令、Agent stderr 与错误）都会追加写入下面的文件；插件不会主动记录 API Key，Agent stderr 会原样记录。"
+            }
+        }),
+        json!({
+            "type": "text",
+            "mono": true,
+            "text": if log_path.is_empty() { "(unknown)" } else { log_path }
+        }),
+        json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                button(
+                    "logs_refresh",
+                    match locale {
+                        UiLocale::En => "Refresh logs",
+                        UiLocale::Zh => "刷新日志",
+                    },
+                    false,
+                    true,
+                    true,
+                    match locale {
+                        UiLocale::En => "Reload the current log file",
+                        UiLocale::Zh => "重新读取当前日志文件",
+                    }
+                ),
+                button(
+                    "logs_clear",
+                    match locale {
+                        UiLocale::En => "Clear log file",
+                        UiLocale::Zh => "清空日志文件",
+                    },
+                    false,
+                    true,
+                    true,
+                    match locale {
+                        UiLocale::En => "Truncate the log file",
+                        UiLocale::Zh => "清空日志文件内容",
+                    }
+                )
+            ]
+        }),
+    ];
+    let log_text = opts.log_text.unwrap_or("");
+    if log_text.trim().is_empty() {
+        logs.push(muted_text(match locale {
+            UiLocale::En => "No log entries yet.",
+            UiLocale::Zh => "暂无日志。",
+        }));
+    } else {
+        logs.push(json!({
+            "type": "box",
+            "id": "logs_view",
+            "gap": 2,
+            "children": [json!({
+                "type": "text",
+                "mono": true,
+                "text": log_text
+            })]
+        }));
+    }
+
     let active_tab = opts.settings_tab.min(tab_titles.len() - 1);
     let mut tab_buttons = Vec::new();
     for (index, title) in tab_titles.iter().enumerate() {
@@ -2266,6 +2343,7 @@ fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> Value {
         (tab_titles[2], embeddings),
         (tab_titles[3], agent),
         (tab_titles[4], rules),
+        (tab_titles[5], logs),
     ];
     let (title, body) = sections
         .into_iter()
@@ -4160,6 +4238,8 @@ mod tests {
             edited_paths: &[],
             settings_draft: None,
             settings_tab: 0,
+            log_path: None,
+            log_text: None,
             model_picker: None,
             has_overrides: false,
             api_key_present: false,
@@ -4377,6 +4457,7 @@ mod tests {
         assert!(text.contains("settings_form"));
         assert!(text.contains("settings_tabs"));
         assert!(text.contains("settings_tab:0"));
+        assert!(text.contains("settings_tab:5"));
         assert!(text.contains("prof:0:provider"));
         assert!(text.contains("prof:0:base_url"));
         assert!(text.contains("prof:0:chat"));
@@ -4407,6 +4488,21 @@ mod tests {
         assert!(text.contains("mcp_refresh"));
         assert!(text.contains("未连接 MCP 服务器"));
         assert!(text.contains("正在使用页面设置"));
+
+        let logs = {
+            let mut opts = base_opts("m", UiLocale::Zh);
+            opts.settings_mode = true;
+            opts.settings_tab = 5;
+            opts.settings_draft = Some(&draft);
+            opts.log_path = Some("/tmp/winc-complete.log");
+            opts.log_text = Some("2027-01-01 [DEBUG] acp launch line\nline two");
+            serde_json::to_string(&build_nodes(&s, &opts)).unwrap()
+        };
+        assert!(logs.contains("logs_refresh"), "{logs}");
+        assert!(logs.contains("logs_clear"), "{logs}");
+        assert!(logs.contains("/tmp/winc-complete.log"), "{logs}");
+        assert!(logs.contains("logs_view"), "{logs}");
+        assert!(logs.contains("acp launch line\\nline two"), "{logs}");
 
         let error = ConnectionTest::Error("HTTP 401: bad key".into());
         let text = {

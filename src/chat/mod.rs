@@ -286,8 +286,10 @@ pub struct ChatRuntime {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub settings_draft: crate::chat::panel_settings::SettingsDraft,
-    /// Active category tab in the in-page settings view (0..=4).
+    /// Active category tab in the in-page settings view (0..=5).
     pub settings_tab: usize,
+    /// Cached log file tail shown in the settings Logs tab.
+    pub log_view: Option<String>,
     /// Fetched model candidate picker open over the settings view.
     pub model_picker: Option<ModelPickerState>,
     /// Profile id of an in-flight "fetch available models" request.
@@ -377,6 +379,7 @@ impl Default for ChatRuntime {
                 &crate::config::PluginConfig::default(),
             ),
             settings_tab: 0,
+            log_view: None,
             model_picker: None,
             pending_models_profile: None,
             reasoning_effort: None,

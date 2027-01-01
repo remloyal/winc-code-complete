@@ -212,21 +212,28 @@ pub fn normalize_acp_agent_preset(value: &str) -> String {
     .to_owned()
 }
 
-fn program_path_on_path(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        if cfg!(windows) {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let candidate = dir.join(format!("{name}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        } else {
-            let candidate = dir.join(name);
+fn program_in_dir(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        for ext in ["exe", "cmd", "bat", "com"] {
+            let candidate = dir.join(format!("{name}.{ext}"));
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    } else {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn program_path_on_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if let Some(found) = program_in_dir(&dir, name) {
+            return Some(found);
         }
     }
     None
@@ -306,17 +313,22 @@ fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 fn resolve_npx_prefix() -> Option<String> {
+    // Prefer fnm's configured default Node even when another npx is on PATH (for example a
+    // parent shell's fnm multishell at an older version); pi and other npm agents are installed
+    // under the default version.
+    if let Some(dir) = fnm_node_installation() {
+        if let (Some(node), Some(cli)) = (node_exe_in(&dir), npx_cli_in(&dir)) {
+            return Some(format!(
+                "\"{}\" \"{}\"",
+                node.to_string_lossy(),
+                cli.to_string_lossy()
+            ));
+        }
+    }
     if program_on_path("npx") {
         return Some("npx".to_owned());
     }
-    let dir = fnm_node_installation()?;
-    let node = node_exe_in(&dir)?;
-    let cli = npx_cli_in(&dir)?;
-    Some(format!(
-        "\"{}\" \"{}\"",
-        node.to_string_lossy(),
-        cli.to_string_lossy()
-    ))
+    None
 }
 
 fn acp_preset_command_with(
@@ -738,28 +750,31 @@ impl PluginConfig {
         Some(line)
     }
 
-    /// Environment used when launching preset ACP agents: when `npx` is missing from PATH,
-    /// Node's directory from fnm is prepended (so npm `.cmd` shims work), and pi-acp gets the
-    /// resolved pi executable.
+    /// Environment used when launching preset ACP agents: Node's directory from fnm is
+    /// prepended so npm `.cmd` shims and nested `node` calls use the same default Node, and
+    /// pi-acp gets the resolved pi executable.
     pub fn acp_environment(&self) -> Vec<(String, String)> {
         if self.acp_agent == "custom" {
             return Vec::new();
         }
         let mut env = Vec::new();
-        if !program_on_path("npx") {
-            if let Some(node_dir) = fnm_node_installation() {
-                if let Some(path) = std::env::var_os("PATH") {
-                    let joined: Result<std::ffi::OsString, _> = std::env::join_paths(
-                        std::iter::once(node_dir).chain(std::env::split_paths(&path)),
-                    );
-                    if let Ok(joined) = joined {
-                        env.push(("PATH".to_owned(), joined.to_string_lossy().into_owned()));
-                    }
+        let node_dir = fnm_node_installation();
+        if let Some(node_dir) = &node_dir {
+            if let Some(path) = std::env::var_os("PATH") {
+                let joined: Result<std::ffi::OsString, _> = std::env::join_paths(
+                    std::iter::once(node_dir.clone()).chain(std::env::split_paths(&path)),
+                );
+                if let Ok(joined) = joined {
+                    env.push(("PATH".to_owned(), joined.to_string_lossy().into_owned()));
                 }
             }
         }
         if self.acp_agent == "pi" {
-            if let Some(pi) = program_path_on_path("pi") {
+            let pi = node_dir
+                .as_deref()
+                .and_then(|dir| program_in_dir(dir, "pi"))
+                .or_else(|| program_path_on_path("pi"));
+            if let Some(pi) = pi {
                 env.push((
                     "PI_ACP_PI_COMMAND".to_owned(),
                     pi.to_string_lossy().into_owned(),

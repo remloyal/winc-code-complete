@@ -548,6 +548,19 @@ impl Engine {
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
             let method = method.to_owned();
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            if matches!(
+                method.as_str(),
+                "winc/initialize"
+                    | "winc/pageOpened"
+                    | "winc/pageClosed"
+                    | "winc/submit"
+                    | "winc/activate"
+                    | "winc/change"
+                    | "winc/settingsChanged"
+                    | "winc/exit"
+            ) {
+                log_debug!("winc <- {}", method);
+            }
             if method == "winc/completion" {
                 if let Some(id) = msg.get("id").cloned().filter(|id| !id.is_null()) {
                     let reply = completion_reply(

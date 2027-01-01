@@ -9,7 +9,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INTERNAL: i64 = -32603;
 /// The code of an agent error that asks the client to authenticate first.
 pub const AUTH_REQUIRED: i64 = -32001;
+/// The code of a request that did not finish within the client timeout.
+pub const TIMEOUT: i64 = -32098;
 /// The code of the error of a request cut short by the end of the agent process.
 pub const CLOSED: i64 = -32099;
 const STDERR_TAIL: usize = 64 * 1024;
@@ -167,6 +169,15 @@ fn read_line_capped(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) ->
     }
 }
 
+fn preview_log_line(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("… [truncated]");
+    out
+}
+
 impl Connection {
     /// Starts the agent in `cwd`. `sink` receives every message on the reader thread.
     pub fn spawn(
@@ -197,6 +208,12 @@ impl Connection {
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
+        crate::log_debug!(
+            "acp process started: pid={} program={} cwd={}",
+            child.id(),
+            launch.program,
+            cwd
+        );
         let stdin = child.stdin.take();
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
@@ -216,8 +233,18 @@ impl Connection {
             let mut input = BufReader::new(stdout);
             let mut line = Vec::new();
             while read_line_capped(&mut input, &mut line, MAX_STDOUT_LINE) {
-                if let Ok(message) = serde_json::from_slice::<Value>(&line) {
-                    reader.route(message, &sink);
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(message) => reader.route(message, &sink),
+                    Err(_) => {
+                        let text = String::from_utf8_lossy(&line);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            crate::log_debug!(
+                                "acp stdout (non-JSON): {}",
+                                preview_log_line(trimmed, 4000)
+                            );
+                        }
+                    }
                 }
                 if line.capacity() > 1 << 20 {
                     line.clear();
@@ -232,8 +259,10 @@ impl Connection {
             let mut input = BufReader::new(stderr);
             let mut line = Vec::new();
             while read_line_capped(&mut input, &mut line, MAX_STDERR_LINE) {
+                let text = String::from_utf8_lossy(&line);
+                crate::log_debug!("acp stderr: {}", text.trim_end());
                 let mut errors = tail.errors.lock().unwrap_or_else(PoisonError::into_inner);
-                errors.push_str(&String::from_utf8_lossy(&line));
+                errors.push_str(&text);
                 if errors.len() > STDERR_TAIL {
                     let mut cut = errors.len() - STDERR_TAIL;
                     while !errors.is_char_boundary(cut) {
@@ -255,11 +284,14 @@ impl Connection {
             message.get("method").and_then(Value::as_str),
             message.get("id"),
         ) {
-            (Some(method), Some(id)) => sink(Incoming::Request {
-                id: id.clone(),
-                method: method.to_owned(),
-                params,
-            }),
+            (Some(method), Some(id)) => {
+                crate::log_debug!("acp <- request `{}` id={}", method, id);
+                sink(Incoming::Request {
+                    id: id.clone(),
+                    method: method.to_owned(),
+                    params,
+                })
+            }
             (Some(method), None) => sink(Incoming::Notification {
                 method: method.to_owned(),
                 params,
@@ -312,22 +344,68 @@ impl Connection {
 
     /// Sends a request and waits for its reply (blocking; call from a worker thread).
     pub fn request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        self.request_with_timeout(method, params, None)
+    }
+
+    /// Sends a request and gives up after `timeout`.
+    pub fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, AcpError> {
+        self.request_with_timeout(method, params, Some(timeout))
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, AcpError> {
         if self.stopped.load(Acquire) {
             return Err(AcpError::new(CLOSED, "The agent process has ended."));
         }
         let id = self.next.fetch_add(1, Relaxed) + 1;
+        crate::log_debug!("acp -> {} id={}", method, id);
         let (tx, rx) = channel();
         self.lock_pending().insert(id, tx);
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.write(&message) {
             self.lock_pending().remove(&id);
+            crate::log_warn!(
+                "acp {} write failed ({}): {}",
+                method,
+                error.code,
+                error.message
+            );
             return Err(error);
         }
         if self.stopped.load(Acquire) {
             self.clear_pending();
         }
-        rx.recv()
-            .unwrap_or_else(|_| Err(AcpError::new(CLOSED, "The agent process has ended.")))
+        match timeout {
+            Some(timeout) => match rx.recv_timeout(timeout) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.lock_pending().remove(&id);
+                    let waited = if timeout.as_secs() == 0 && timeout.subsec_millis() > 0 {
+                        format!("{}ms", timeout.as_millis())
+                    } else {
+                        format!("{}s", timeout.as_secs())
+                    };
+                    let message = format!("Timed out waiting for `{method}` after {waited}.");
+                    crate::log_warn!("acp request timeout: {}", message);
+                    Err(AcpError::new(TIMEOUT, message))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    Err(AcpError::new(CLOSED, "The agent process has ended."))
+                }
+            },
+            None => rx
+                .recv()
+                .unwrap_or_else(|_| Err(AcpError::new(CLOSED, "The agent process has ended."))),
+        }
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -1465,6 +1543,9 @@ pub fn run_mock_agent() {
     let fail_control = std::env::var("WINC_ACP_MOCK_FAIL_CONTROL")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let hang_init = std::env::var("WINC_ACP_MOCK_HANG_INIT")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut next_id = 100u64;
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -1481,6 +1562,10 @@ pub fn run_mock_agent() {
         match method {
             "initialize" => {
                 log(&format!("initialize: {params}"));
+                if hang_init {
+                    log("initialize hang");
+                    continue;
+                }
                 reply(
                     &mut out,
                     &id,

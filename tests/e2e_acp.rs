@@ -2125,3 +2125,169 @@ async fn e2e_acp_init_command_sets_environment_and_supports_command_placeholder(
     assert!(status.success(), "plugin exited with {status}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn e2e_acp_initialize_timeout_reports_error_and_logs_tab_shows_log_file() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_acp_timeout_e2e_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let log_file = root.join("logs").join("winc-complete.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+
+    let mut host = HostClient::spawn_with_env(
+        &history_path,
+        &mock_log,
+        &[
+            ("WINC_ACP_MOCK_HANG_INIT", "1"),
+            ("WINC_COMPLETE_ACP_TIMEOUT_MS", "250"),
+        ],
+    )
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/initialize",
+        "params": {
+            "protocol": 1,
+            "version": "0.4.0",
+            "capabilities": {
+                "revision": 48,
+                "notifications": ["winc/setGhostText"],
+                "limits": { "ghostBytes": 16384, "ghostLines": 64 }
+            },
+            "plugin": "remloyal.winc-complete",
+            "locale": "en-US",
+            "settings": {
+                "provider": "custom",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "chatModel": "mock-chat",
+                "disabledLanguages": "markdown,plaintext",
+                "debounceMs": 50,
+                "agentBackend": "acp",
+                "acpAgent": "custom",
+                "acpCommand": command
+            },
+            "workspace": { "path": root.to_string_lossy() },
+            "folders": [],
+            "window": {},
+            "appearance": {}
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    let timed_out = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Timed out waiting for `initialize`")
+        })
+        .await;
+    let timed_out_text = timed_out.to_string();
+    assert!(
+        timed_out_text.contains("ACP agent error (-32098)"),
+        "timeout error missing: {timed_out_text}"
+    );
+    assert!(
+        timed_out_text.contains("acp-mock"),
+        "launch command missing from error: {timed_out_text}"
+    );
+
+    let log_text = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(&log_file) {
+                if text.contains("Timed out waiting for `initialize`") {
+                    return text;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("log file should capture the timeout");
+    for needle in [
+        "starting (log file:",
+        "acp launch:",
+        "acp initialize start",
+        "acp request timeout",
+        "Timed out waiting for `initialize`",
+    ] {
+        assert!(
+            log_text.contains(needle),
+            "missing {needle:?} in log:\n{log_text}"
+        );
+    }
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("settings_form")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "settings_tab:5" }
+    }))
+    .await;
+    let logs_tab = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("logs_view")
+                && text.contains("acp launch:")
+        })
+        .await;
+    let logs_text = logs_tab.to_string();
+    assert!(logs_text.contains("logs_refresh"), "{logs_text}");
+    assert!(logs_text.contains("logs_clear"), "{logs_text}");
+    assert!(logs_text.contains("winc-complete.log"), "{logs_text}");
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "logs_clear" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Log file cleared.")
+            && text.contains("No log entries yet.")
+    })
+    .await;
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    let _ = fs::remove_dir_all(&root);
+}
