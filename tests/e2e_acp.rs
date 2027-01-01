@@ -242,6 +242,23 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
     .await;
     host.send(json!({
         "jsonrpc": "2.0",
+        "method": "winc/selectionChanged",
+        "params": {
+            "document": 5,
+            "revision": 1,
+            "selections": [
+                {
+                    "start": { "line": 1, "column": 1 },
+                    "end": { "line": 1, "column": 3 },
+                    "reversed": false
+                }
+            ],
+            "visibleLines": { "start": 1, "end": 10 }
+        }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
         "method": "winc/pageOpened",
         "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
     }))
@@ -378,6 +395,10 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
     assert!(
         log.contains("prompt: Please permission write read"),
         "{log}"
+    );
+    assert!(
+        log.contains("prompt blocks: resource,text"),
+        "auto-attached context should be sent as an embedded resource block: {log}"
     );
     assert!(
         log.contains("allow_once"),
@@ -1290,10 +1311,17 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         &[
             "set_config_option:",
             "\"configId\":\"fast\"",
+            "\"type\":\"boolean\"",
             "\"value\":true",
         ],
     )
     .await;
+    let capability_log =
+        wait_log(&mock_log, &["\"configOptions\":{\"boolean\":{}}"]).await;
+    assert!(
+        capability_log.contains("\"configOptions\":{\"boolean\":{}}"),
+        "initialize should advertise boolean session config option support: {capability_log}"
+    );
 
     // Commands advertised by the ACP agent take precedence over colliding local built-ins and
     // are sent raw, without plugin slash expansion or auto-attached context blocks.

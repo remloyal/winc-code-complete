@@ -347,6 +347,8 @@ struct StoredTabState {
     conversation_id: u64,
     #[serde(default)]
     agent_mode: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    draft: String,
 }
 
 pub struct Engine {
@@ -531,7 +533,13 @@ impl Engine {
         let active_id = valid[active_index].id;
         let active_conversation = valid[active_index].conversation_id;
         let active_mode = valid[active_index].agent_mode;
-        self.chat.session.apply_ui_state(Default::default());
+        let active_draft = valid[active_index].draft.clone();
+        self.chat
+            .session
+            .apply_ui_state(crate::chat::session::SessionUiState {
+                draft: active_draft,
+                ..Default::default()
+            });
         if !self.chat.session.activate_conversation(active_conversation) {
             return;
         }
@@ -549,7 +557,10 @@ impl Engine {
                     agent_mode: tab.agent_mode,
                     ..Default::default()
                 },
-                ui: crate::chat::session::SessionUiState::default(),
+                ui: crate::chat::session::SessionUiState {
+                    draft: tab.draft,
+                    ..Default::default()
+                },
             })
             .collect();
         self.next_tab_id = self
@@ -576,12 +587,14 @@ impl Engine {
                     id: *id,
                     conversation_id: self.chat.session.active_conversation_id(),
                     agent_mode: self.chat.agent_mode,
+                    draft: self.chat.session.draft.clone(),
                 });
             } else if let Some(tab) = self.tabs.iter().find(|tab| tab.id == *id) {
                 tabs.push(StoredTabState {
                     id: tab.id,
                     conversation_id: tab.conversation_id,
                     agent_mode: tab.tab.agent_mode,
+                    draft: tab.ui.draft.clone(),
                 });
             }
         }
@@ -1756,6 +1769,7 @@ impl Engine {
             }
             "winc/exit" => {
                 self.exit = true;
+                self.save_tabs_state();
                 self.cancel_in_flight();
                 self.shutdown_all_tabs();
                 self.stop_mcp();

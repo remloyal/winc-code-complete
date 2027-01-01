@@ -467,20 +467,33 @@ fn filter_acp_prompt_blocks(
     blocks: Vec<Value>,
     capabilities: &crate::acp::Capabilities,
 ) -> Vec<Value> {
-    if capabilities.image {
+    let keep_images = capabilities.image;
+    let keep_resources = capabilities.embedded_context;
+    if keep_images && keep_resources {
         return blocks;
     }
     blocks
         .into_iter()
-        .map(|block| {
-            if block.get("type").and_then(Value::as_str) == Some("image") {
+        .map(|block| match block.get("type").and_then(Value::as_str) {
+            Some("image") if !keep_images => json!({
+                "type": "text",
+                "text": "[image omitted: ACP agent does not advertise image prompt support]"
+            }),
+            Some("resource") if !keep_resources => {
+                let uri = block
+                    .pointer("/resource/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("context");
+                let text = block
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 json!({
                     "type": "text",
-                    "text": "[image omitted: ACP agent does not advertise image prompt support]"
+                    "text": format!("<code uri=\"{uri}\">\n{text}\n</code>")
                 })
-            } else {
-                block
             }
+            _ => block,
         })
         .collect()
 }
@@ -1346,7 +1359,8 @@ impl Engine {
                         "clientCapabilities": {
                             "fs": { "readTextFile": true, "writeTextFile": true },
                             "terminal": true,
-                            "auth": { "terminal": true }
+                            "auth": { "terminal": true },
+                            "session": { "configOptions": { "boolean": {} } }
                         },
                         "clientInfo": {
                             "name": "winc-complete",
@@ -2811,5 +2825,48 @@ impl Engine {
             }
             self.render_chat_full();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_acp_prompt_blocks;
+    use serde_json::json;
+
+    #[test]
+    fn converts_resource_blocks_to_text_without_embedded_context() {
+        let blocks = vec![crate::acp::context_resource_block(
+            "codebase",
+            "fn x() {}",
+            None,
+        )];
+        let filtered = filter_acp_prompt_blocks(blocks.clone(), &crate::acp::Capabilities::default());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["type"], "text");
+        let text = filtered[0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("winc-complete://context/codebase"), "{text}");
+        assert!(text.contains("fn x() {}"), "{text}");
+
+        let supported = crate::acp::Capabilities {
+            image: true,
+            embedded_context: true,
+            ..Default::default()
+        };
+        let kept = filter_acp_prompt_blocks(blocks.clone(), &supported);
+        assert_eq!(kept[0]["type"], "resource");
+        assert_eq!(kept[0]["resource"]["text"], json!("fn x() {}"));
+
+        let with_image = vec![
+            json!({ "type": "image", "mimeType": "image/png", "data": "AA==" }),
+            blocks[0].clone(),
+        ];
+        let only_image_supported = crate::acp::Capabilities {
+            image: true,
+            embedded_context: false,
+            ..Default::default()
+        };
+        let mixed = filter_acp_prompt_blocks(with_image, &only_image_supported);
+        assert_eq!(mixed[0]["type"], "image");
+        assert_eq!(mixed[1]["type"], "text");
     }
 }

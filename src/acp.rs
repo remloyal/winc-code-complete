@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -1117,9 +1118,83 @@ pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
     json!({ "sessionId": session_id, "modeId": mode_id })
 }
 
-/// Params of `session/set_config_option`: `{ sessionId, configId, value }`.
+/// Params of `session/set_config_option`: `{ sessionId, configId, value }` (boolean values also
+/// carry `"type": "boolean"` as required when the client advertises boolean config support).
 pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &Value) -> Value {
-    json!({ "sessionId": session_id, "configId": config_id, "value": value })
+    let mut params = json!({ "sessionId": session_id, "configId": config_id, "value": value });
+    if value.is_boolean() {
+        params["type"] = json!("boolean");
+    }
+    params
+}
+
+/// Builds the URI used for a persisted chat context item embedded in an ACP prompt resource.
+/// Workspace files get `file://` URIs (with a line-range fragment when the label has one);
+/// other context kinds use a stable `winc-complete://context/...` URI.
+pub fn context_resource_uri(label: &str, workspace_root: Option<&Path>) -> String {
+    let raw = label.trim();
+    let raw = raw.strip_suffix(" (current file)").unwrap_or(raw);
+    let raw = raw.strip_suffix(" (file)").unwrap_or(raw);
+    let (path_part, range) = match raw.rsplit_once(':') {
+        Some((left, right))
+            if !left.is_empty()
+                && !right.is_empty()
+                && right.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
+                && right.chars().any(|ch| ch.is_ascii_digit()) =>
+        {
+            (left, right)
+        }
+        _ => (raw, ""),
+    };
+    if !path_part.is_empty()
+        && !path_part.starts_with("symbol:")
+        && !path_part.starts_with("prompt:")
+        && !path_part.starts_with("codebase")
+    {
+        let path = PathBuf::from(path_part);
+        let candidate = if path.is_absolute() {
+            Some(path)
+        } else {
+            workspace_root.map(|root| root.join(&path))
+        };
+        if let Some(candidate) = candidate.filter(|candidate| candidate.is_file()) {
+            let mut uri = crate::autocomplete::lsp_context::file_uri_from_path(&candidate);
+            if !range.is_empty() {
+                uri.push_str("#L");
+                match range.split_once('-') {
+                    Some((start, end)) => {
+                        uri.push_str(start);
+                        uri.push_str("-L");
+                        uri.push_str(end);
+                    }
+                    None => uri.push_str(range),
+                }
+            }
+            return uri;
+        }
+    }
+    let mut uri = String::from("winc-complete://context/");
+    for byte in label.trim().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            uri.push(*byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// Embedded-context prompt block for an attached chat context item. Agents that do not
+/// advertise `embeddedContext` receive the text fallback through prompt block filtering.
+pub fn context_resource_block(label: &str, code: &str, workspace_root: Option<&Path>) -> Value {
+    json!({
+        "type": "resource",
+        "resource": {
+            "uri": context_resource_uri(label, workspace_root),
+            "mimeType": "text/plain",
+            "text": code
+        }
+    })
 }
 
 /// Params of `session/close` / `session/delete`: `{ sessionId }`.
@@ -1908,7 +1983,19 @@ pub fn run_mock_agent() {
                             .join("\n")
                     })
                     .unwrap_or_default();
+                let block_types = params
+                    .get("prompt")
+                    .and_then(Value::as_array)
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter_map(|block| block.get("type").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
                 log(&format!("prompt: {prompt}"));
+                log(&format!("prompt blocks: {block_types}"));
                 if prompt.contains("ACP_DISCONNECT") {
                     log("disconnect trigger");
                     let _ = out.flush();
@@ -2625,8 +2712,37 @@ mod tests {
         );
         assert_eq!(
             session_set_config_option_params("s1", "fast", &json!(true)),
-            json!({ "sessionId": "s1", "configId": "fast", "value": true })
+            json!({
+                "sessionId": "s1",
+                "configId": "fast",
+                "type": "boolean",
+                "value": true
+            })
         );
+        assert_eq!(
+            context_resource_uri("codebase", Some(Path::new("C:/tmp/proj"))),
+            "winc-complete://context/codebase"
+        );
+        assert_eq!(
+            context_resource_block("symbol:foo", "fn foo() {}", None),
+            json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "winc-complete://context/symbol%3Afoo",
+                    "mimeType": "text/plain",
+                    "text": "fn foo() {}"
+                }
+            })
+        );
+        let file = std::env::temp_dir().join(format!(
+            "winc_complete_context_uri_{}.rs",
+            std::process::id()
+        ));
+        let _ = std::fs::write(&file, "fn main() {}\n");
+        let uri = context_resource_uri(&format!("{}:2-4", file.to_string_lossy()), None);
+        assert!(uri.starts_with("file://"), "{uri}");
+        assert!(uri.ends_with(".rs#L2-L4"), "{uri}");
+        let _ = std::fs::remove_file(&file);
         assert_eq!(session_id_params("s1"), json!({ "sessionId": "s1" }));
         assert_eq!(authenticate_params("login"), json!({ "methodId": "login" }));
     }

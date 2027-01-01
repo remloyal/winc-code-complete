@@ -347,6 +347,7 @@ impl Engine {
                 self.chat.flush_at = None;
                 self.chat.model_picker = None;
                 self.chat.pending_models_profile = None;
+                self.save_tabs_state();
                 page::set_chat_search(false, String::new());
                 true
             }
@@ -4818,10 +4819,11 @@ impl Engine {
             let mut blocks: Vec<Value> = context
                 .iter()
                 .map(|item| {
-                    json!({
-                        "type": "text",
-                        "text": format!("<code label=\"{}\">\n{}\n</code>", item.label, item.code)
-                    })
+                    crate::acp::context_resource_block(
+                        &item.label,
+                        &item.code,
+                        self.workspace_root.as_deref(),
+                    )
                 })
                 .collect();
             blocks.push(json!({ "type": "text", "text": expanded.clone() }));

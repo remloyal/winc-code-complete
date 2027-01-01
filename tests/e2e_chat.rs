@@ -5479,14 +5479,15 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
                 .is_some_and(|node| node["primary"] == true)
     })
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": {
+            "page": "chat", "tab": 42, "id": "input", "value": "draft on tab two"
+        }
+    }))
+    .await;
     let tabs_path = host.history_path.with_extension("tabs.json");
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&tabs_path).unwrap())
-        .expect("tab state should be saved");
-    assert_eq!(saved["tabs"].as_array().map(Vec::len), Some(2), "{saved}");
-    assert_eq!(saved["active_tab_id"], json!(2), "{saved}");
-    assert_eq!(saved["tabs"][1]["agent_mode"], json!(true), "{saved}");
-    assert_eq!(saved["tabs"][0]["agent_mode"], json!(false), "{saved}");
-
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
     let status = timeout(Duration::from_secs(5), host.child.wait())
@@ -5494,6 +5495,13 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
         .expect("plugin exit timed out")
         .unwrap();
     assert!(status.success(), "plugin exited with {status}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&tabs_path).unwrap())
+        .expect("tab state should be saved");
+    assert_eq!(saved["tabs"].as_array().map(Vec::len), Some(2), "{saved}");
+    assert_eq!(saved["active_tab_id"], json!(2), "{saved}");
+    assert_eq!(saved["tabs"][1]["agent_mode"], json!(true), "{saved}");
+    assert_eq!(saved["tabs"][0]["agent_mode"], json!(false), "{saved}");
+    assert_eq!(saved["tabs"][1]["draft"], json!("draft on tab two"), "{saved}");
     let history_path = host.history_path.clone();
     let settings_path = host.settings_path.clone();
 
@@ -5545,6 +5553,7 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
                 && text.contains("New chat #1")
                 && text.contains("New chat #2")
                 && text.contains("Mode: Agent")
+                && text.contains("\"value\":\"draft on tab two\"")
         })
         .await;
     assert!(
@@ -5558,14 +5567,19 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
         "params": { "page": "chat", "tab": 42, "id": "session_tab:1" }
     }))
     .await;
-    host.wait_for(|msg| {
-        let nodes = &msg["params"]["nodes"];
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && find_node(nodes, "session_tab:1")
-                .is_some_and(|node| node["primary"] == true)
-            && msg.to_string().contains("Mode: Chat")
-    })
-    .await;
+    let switched = host
+        .wait_for(|msg| {
+            let nodes = &msg["params"]["nodes"];
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(nodes, "session_tab:1")
+                    .is_some_and(|node| node["primary"] == true)
+                && msg.to_string().contains("Mode: Chat")
+        })
+        .await;
+    assert!(
+        !switched.to_string().contains("draft on tab two"),
+        "tab 1 should not inherit tab 2's restored draft: {switched}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
