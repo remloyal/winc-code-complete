@@ -589,6 +589,7 @@ impl Engine {
         self.chat.history_mode = false;
         self.chat.settings_mode = false;
         self.chat.model_picker = None;
+        self.chat.acp_option_picker = None;
         self.chat.pending_models_profile = None;
         self.chat.connection_test = None;
         self.chat.log_view = None;
@@ -937,6 +938,7 @@ impl Engine {
             return;
         };
         if tab_id == self.active_tab_id {
+            let agent_mode = self.chat.agent_mode;
             self.reset_active_tab_for_discard();
             self.pending.retain(|_, entry| entry.tab_id != tab_id);
             self.tab_order.remove(position);
@@ -950,6 +952,7 @@ impl Engine {
                 self.active_tab_id = new_id;
                 self.tab_order.push(new_id);
                 self.chat.tab = crate::chat::TabState::default();
+                self.chat.tab.agent_mode = agent_mode;
             } else {
                 let next_position = position.min(self.tab_order.len().saturating_sub(1));
                 let next_id = self.tab_order[next_position];

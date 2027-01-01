@@ -515,6 +515,7 @@ mod tests {
             summary: Some("Earlier user requests:\n- Check lexer".into()),
             pinned: false,
             title_locked: false,
+            acp_session_id: None,
         }
     }
 

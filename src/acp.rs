@@ -1572,6 +1572,25 @@ pub fn run_mock_agent() {
         })
     }
     fn config_payload(model: &str, verbosity: &str, fast: bool) -> Value {
+        let many_models = std::env::var("WINC_ACP_MOCK_MANY_MODELS")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let models: Vec<Value> = if many_models {
+            (1..=40)
+                .map(|number| {
+                    json!({
+                        "value": format!("mock-model-{number}"),
+                        "name": format!("Mock Model {number}"),
+                        "description": format!("Generated model {number}")
+                    })
+                })
+                .collect()
+        } else {
+            vec![
+                json!({ "value": "mock-model-1", "name": "Mock Model 1", "description": "Fast model" }),
+                json!({ "value": "mock-model-2", "name": "Mock Model 2", "description": "Smart model" }),
+            ]
+        };
         json!([
             {
                 "id": "model",
@@ -1580,10 +1599,7 @@ pub fn run_mock_agent() {
                 "category": "model",
                 "type": "select",
                 "currentValue": model,
-                "options": [
-                    { "value": "mock-model-1", "name": "Mock Model 1", "description": "Fast model" },
-                    { "value": "mock-model-2", "name": "Mock Model 2", "description": "Smart model" }
-                ]
+                "options": models
             },
             {
                 "id": "verbosity",

@@ -408,6 +408,11 @@ impl Engine {
                             picker.query = value;
                             self.refresh_model_picker_list();
                         }
+                    } else if id == Some(page::ACP_OPTION_SEARCH_ID) {
+                        if let Some(picker) = self.chat.acp_option_picker.as_mut() {
+                            picker.query = value;
+                        }
+                        self.refresh_acp_option_list();
                     } else if let Some(id) = id {
                         self.apply_settings_input(id, &value);
                     }
@@ -999,6 +1004,14 @@ impl Engine {
         if dedupe && self.chat_action_recent(id) {
             return;
         }
+        if matches!(
+            id,
+            "clear" | "history" | "settings" | "new" | "session_tab_new"
+        ) || id.starts_with("session_tab:")
+            || id.starts_with("conv:")
+        {
+            self.chat.acp_option_picker = None;
+        }
         let busy = self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some();
@@ -1382,6 +1395,13 @@ impl Engine {
                     self.render_chat_full();
                 } else if id == "model_picker_apply" {
                     self.apply_profile_model_picker();
+                } else if let Some(config_id) = id.strip_prefix("acp_config_pick:") {
+                    self.open_acp_option_picker(config_id);
+                } else if id == "acp_option_cancel" {
+                    self.chat.acp_option_picker = None;
+                    self.render_chat_full();
+                } else if let Some(index) = id.strip_prefix("acp_option_pick:") {
+                    self.pick_acp_option(index);
                 } else if let Some(tab_str) = id.strip_prefix("settings_tab:") {
                     if let Ok(tab) = tab_str.parse::<usize>() {
                         self.chat.settings_tab = tab.min(5);
@@ -2583,6 +2603,74 @@ impl Engine {
             self.chat.connection_test = None;
             self.render_chat_full();
         }
+    }
+
+    fn refresh_acp_option_list(&mut self) {
+        if !self.chat.open {
+            return;
+        }
+        let Some(picker) = self.chat.acp_option_picker.as_ref() else {
+            return;
+        };
+        let list = page::acp_option_list_node(picker, self.locale);
+        self.rpc.notify(
+            "winc/update",
+            json!({
+                "page": page::PAGE_ID,
+                "id": page::ACP_OPTION_LIST_ID,
+                "node": list
+            }),
+        );
+    }
+
+    /// Opens the searchable picker for a long ACP select config option.
+    fn open_acp_option_picker(&mut self, config_id: &str) {
+        if self.chat.session.streaming {
+            return;
+        }
+        let Some(option) = self
+            .chat
+            .acp
+            .as_ref()
+            .and_then(|rt| {
+                rt.config_options
+                    .iter()
+                    .find(|option| option.id == config_id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if option.options.len() <= 12 {
+            return;
+        }
+        self.chat.acp_option_picker = Some(crate::chat::AcpOptionPickerState {
+            option,
+            query: String::new(),
+        });
+        self.chat.session.show_help = false;
+        self.render_chat_full();
+    }
+
+    /// Applies a choice from the ACP option picker and closes the popup.
+    fn pick_acp_option(&mut self, index: &str) {
+        if self.chat.session.streaming {
+            return;
+        }
+        let Ok(index) = index.parse::<usize>() else {
+            return;
+        };
+        let Some(picker) = self.chat.acp_option_picker.clone() else {
+            return;
+        };
+        let Some(choice) = picker.option.options.get(index) else {
+            return;
+        };
+        let config_id = picker.option.id.clone();
+        let value = choice.value.clone();
+        self.chat.acp_option_picker = None;
+        self.acp_set_config_option(config_id, Value::String(value));
+        self.render_chat_full();
     }
 
     fn refresh_model_picker_list(&mut self) {
@@ -3833,6 +3921,7 @@ impl Engine {
             log_path: Some(&log_path),
             log_text,
             model_picker: self.chat.model_picker.as_ref(),
+            acp_option_picker: self.chat.acp_option_picker.as_ref(),
             has_overrides: self
                 .panel_settings
                 .as_ref()
@@ -4061,6 +4150,7 @@ impl Engine {
         {
             return;
         }
+        self.chat.acp_option_picker = None;
         let input = self.chat.session.draft.trim().to_owned();
         if input.is_empty() {
             return;

@@ -171,6 +171,9 @@ pub struct Conversation {
     /// True after a manual rename; agent-provided session titles must not override it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_locked: bool,
+    /// ACP agent session associated with this conversation, resumed when reopening it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +373,7 @@ impl ChatSession {
                 summary: None,
                 pinned: false,
                 title_locked: false,
+                acp_session_id: None,
             },
         );
         self.next_id += 1;
@@ -399,6 +403,7 @@ impl ChatSession {
         let conv = self.current_mut();
         conv.messages.clear();
         conv.summary = None;
+        conv.acp_session_id = None;
         self.attached.clear();
         self.attached_images.clear();
         self.draft.clear();
@@ -563,6 +568,17 @@ impl ChatSession {
         true
     }
 
+    /// Records the ACP session id associated with the current conversation so reopening it
+    /// can resume the agent session.
+    pub fn set_current_acp_session_id(&mut self, session_id: Option<String>) {
+        let conv = self.current_mut();
+        if conv.acp_session_id == session_id {
+            return;
+        }
+        conv.acp_session_id = session_id;
+        self.save();
+    }
+
     /// Toggles the pinned flag of a conversation; returns the new state.
     pub fn toggle_pin_conversation(&mut self, conversation_id: u64) -> Option<bool> {
         if self.streaming {
@@ -618,6 +634,7 @@ impl ChatSession {
                 summary,
                 pinned: false,
                 title_locked: false,
+                acp_session_id: None,
             },
         );
         self.active = 0;
@@ -663,6 +680,7 @@ impl ChatSession {
             conv.id = self.next_id;
             self.next_id += 1;
             conv.pinned = false;
+            conv.acp_session_id = None;
             imported.push(conv);
         }
         if imported.is_empty() {

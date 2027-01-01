@@ -637,6 +637,7 @@ impl Engine {
         self.chat.symbol_lookup = None;
         self.chat.mcp_prompt_lookup = None;
         self.chat.model_picker = None;
+        self.chat.acp_option_picker = None;
         self.chat.pending_models_profile = None;
         self.chat.agent_in_flight.clear();
         self.chat.acp_resume_candidate = None;
@@ -834,6 +835,27 @@ impl Engine {
                 modes.current_mode_id = mode_id;
             }
         }
+        let picker_id = self
+            .chat
+            .acp_option_picker
+            .as_ref()
+            .map(|picker| picker.option.id.clone());
+        if let Some(config_id) = picker_id {
+            let updated = self.chat.acp.as_ref().and_then(|rt| {
+                rt.config_options
+                    .iter()
+                    .find(|option| option.id == config_id)
+                    .cloned()
+            });
+            match updated {
+                Some(option) => {
+                    if let Some(picker) = self.chat.acp_option_picker.as_mut() {
+                        picker.option = option;
+                    }
+                }
+                None => self.chat.acp_option_picker = None,
+            }
+        }
     }
 
     /// Applies `winc/change` on the ACP mode / config option selects.
@@ -921,6 +943,7 @@ impl Engine {
         if self.chat.session.streaming {
             return false;
         }
+        self.chat.acp_option_picker = None;
         let Some((conn, session_id)) = self
             .chat
             .acp
@@ -1237,7 +1260,11 @@ impl Engine {
             .unwrap_or_else(|| ".".to_owned());
         if self.chat.acp.is_none() {
             let mcp_servers = self.acp_workspace_mcp_servers();
-            let resume_candidate = self.chat.acp_resume_candidate.take();
+            let resume_candidate = self
+                .chat
+                .acp_resume_candidate
+                .take()
+                .or_else(|| self.stored_resume_candidate());
             let launch_line = self.config.acp_launch_line(&command);
             let launch = if let Some(line) = &launch_line {
                 launch_for_shell_line(line)
@@ -1391,6 +1418,11 @@ impl Engine {
             );
             let worker_tx = self.worker_tx.clone();
             let tab_id = self.active_tab_id;
+            let resume = self
+                .chat
+                .acp_resume_candidate
+                .take()
+                .or_else(|| self.stored_resume_candidate());
             std::thread::spawn(move || {
                 acp_session_and_prompt(
                     conn,
@@ -1402,7 +1434,7 @@ impl Engine {
                     blocks,
                     capabilities,
                     auth_methods,
-                    None,
+                    resume,
                 );
             });
         }
@@ -1513,13 +1545,16 @@ impl Engine {
                         config_options.len()
                     );
                     if let Some(rt) = self.chat.acp.as_mut() {
-                        rt.session_id = Some(session_id);
+                        rt.session_id = Some(session_id.clone());
                         rt.capabilities = capabilities;
                         rt.auth_methods = auth_methods;
                         rt.modes = modes;
                         rt.config_options = config_options;
                         rt.usage = None;
                     }
+                    self.chat
+                        .session
+                        .set_current_acp_session_id(Some(session_id));
                     if is_prewarm {
                         self.chat.acp_prewarm_seq = None;
                     }
@@ -1893,6 +1928,9 @@ impl Engine {
                     rt.thought.clear();
                     rt.reopen_backup = None;
                 }
+                self.chat
+                    .session
+                    .set_current_acp_session_id(Some(resolved.clone()));
                 self.acp_sync_listed_title(&resolved);
                 if load {
                     self.acp_set_notice("ACP session loaded.", "已加载 ACP 会话。");
@@ -1928,6 +1966,7 @@ impl Engine {
 
     /// Clears the active session state after its `session/close`/`session/delete` succeeds.
     fn acp_clear_current_session(&mut self) {
+        self.chat.session.set_current_acp_session_id(None);
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.session_id = None;
             rt.modes = None;
@@ -1940,6 +1979,31 @@ impl Engine {
         self.chat.todo_items.clear();
         self.chat.acp_resume_candidate = None;
         self.acp_clear_turn_state();
+    }
+
+    /// Builds a resume candidate from the ACP session id persisted on the current conversation,
+    /// used when reopening a history conversation or after a plugin restart.
+    fn stored_resume_candidate(&self) -> Option<crate::chat::AcpResumeCandidate> {
+        let session_id = self
+            .chat
+            .session
+            .current()
+            .acp_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        Some(crate::chat::AcpResumeCandidate {
+            session_id,
+            modes: None,
+            config_options: Vec::new(),
+            auth_methods: self
+                .chat
+                .acp
+                .as_ref()
+                .map(|rt| rt.auth_methods.clone())
+                .unwrap_or_default(),
+        })
     }
 
     fn acp_capture_resume_candidate(&mut self) {

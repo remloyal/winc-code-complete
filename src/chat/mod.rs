@@ -232,6 +232,32 @@ pub enum ChatEditorPurpose {
     },
 }
 
+/// Searchable picker for an ACP select config option with many choices (for example an agent
+/// advertising dozens of models).
+#[derive(Debug, Clone, Default)]
+pub struct AcpOptionPickerState {
+    pub option: crate::acp::ConfigOption,
+    pub query: String,
+}
+
+impl AcpOptionPickerState {
+    /// Options matching the query by display name, raw value or description.
+    pub fn filtered(&self) -> Vec<(usize, &crate::acp::ConfigValue)> {
+        let query = self.query.trim().to_lowercase();
+        self.option
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| {
+                query.is_empty()
+                    || value.name.to_lowercase().contains(&query)
+                    || value.value.to_lowercase().contains(&query)
+                    || value.description.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+}
+
 /// Candidate model picker shown after fetching a provider's available models. The user
 /// checks the models to keep instead of having every fetched model appended to the profile.
 #[derive(Debug, Clone, Default)]
@@ -397,6 +423,8 @@ pub struct ChatRuntime {
     pub log_view: Option<String>,
     /// Fetched model candidate picker open over the settings view.
     pub model_picker: Option<ModelPickerState>,
+    /// Searchable picker for an ACP config option with many choices (composer popup).
+    pub acp_option_picker: Option<AcpOptionPickerState>,
     /// Profile id of an in-flight "fetch available models" request.
     pub pending_models_profile: Option<String>,
     pub connection_test: Option<ConnectionTest>,
@@ -429,6 +457,7 @@ impl Default for ChatRuntime {
             settings_tab: 0,
             log_view: None,
             model_picker: None,
+            acp_option_picker: None,
             pending_models_profile: None,
             connection_test: None,
             connection_test_seq: 0,

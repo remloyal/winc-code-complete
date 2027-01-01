@@ -16,7 +16,9 @@ use crate::chat::panel_settings::{
 };
 use crate::chat::session::{extract_first_code_block, ChatMessage, ChatSession, ToolCall};
 use crate::chat::tools;
-use crate::chat::{ConnectionTest, EditedFile, ModelPickerState, TodoItem, TodoStatus};
+use crate::chat::{
+    AcpOptionPickerState, ConnectionTest, EditedFile, ModelPickerState, TodoItem, TodoStatus,
+};
 use crate::i18n::UiLocale;
 
 pub const PAGE_ID: &str = "chat";
@@ -25,6 +27,8 @@ pub const HISTORY_SEARCH_ID: &str = "history_search";
 pub const HISTORY_LIST_ID: &str = "history_list";
 pub const MODEL_PICKER_SEARCH_ID: &str = "model_picker_search";
 pub const MODEL_PICKER_LIST_ID: &str = "model_picker_list";
+pub const ACP_OPTION_SEARCH_ID: &str = "acp_option_search";
+pub const ACP_OPTION_LIST_ID: &str = "acp_option_list";
 pub const STREAM_NODE_ID: &str = "stream_md";
 pub const CHAT_ROOT_ID: &str = "chat_root";
 const MAX_MARKDOWN_BYTES: usize = 200 * 1024;
@@ -375,6 +379,8 @@ pub struct ChatViewOptions<'a> {
     pub log_text: Option<&'a str>,
     /// Fetched candidate model picker shown instead of the settings tabs while open.
     pub model_picker: Option<&'a ModelPickerState>,
+    /// Searchable picker for an ACP config option shown above the composer.
+    pub acp_option_picker: Option<&'a AcpOptionPickerState>,
     pub has_overrides: bool,
     pub api_key_present: bool,
     /// Approval policy key (`ask`/`edits`/`auto`); `None` hides the bottom-bar selector.
@@ -3416,6 +3422,134 @@ pub fn acp_command_bar(session: &ChatSession, locale: UiLocale) -> Value {
     })
 }
 
+/// Filtered rows of the ACP option picker; refreshed through `winc/update` while typing.
+pub fn acp_option_list_node(picker: &AcpOptionPickerState, locale: UiLocale) -> Value {
+    let filtered = picker.filtered();
+    let total = picker.option.options.len();
+    let query = picker.query.trim();
+    let mut summary = match locale {
+        UiLocale::En => format!("{total} options · Showing {}", filtered.len()),
+        UiLocale::Zh => format!("共 {total} 个选项 · 显示 {} 个", filtered.len()),
+    };
+    if !query.is_empty() {
+        summary.push_str(&match locale {
+            UiLocale::En => format!(" for \"{query}\""),
+            UiLocale::Zh => format!("（搜索“{query}”）"),
+        });
+    }
+    let mut children = vec![muted_text(&summary)];
+    if filtered.is_empty() {
+        children.push(muted_text(&match locale {
+            UiLocale::En => format!("No options match \"{query}\"."),
+            UiLocale::Zh => format!("没有匹配“{query}”的选项。"),
+        }));
+    } else {
+        for (index, value) in filtered {
+            let label = acp_option_label(&picker.option, &value.name, locale);
+            let selected = value.value == picker.option.current_value;
+            let tooltip = if value.description.trim().is_empty() {
+                format!("{} ({})", value.name.trim(), value.value.trim())
+            } else {
+                format!(
+                    "{} ({}) — {}",
+                    value.name.trim(),
+                    value.value.trim(),
+                    value.description.trim()
+                )
+            };
+            let mut row = vec![button(
+                &format!("acp_option_pick:{index}"),
+                &label,
+                selected,
+                !selected,
+                true,
+                &tooltip,
+            )];
+            if value.value != value.name && !value.value.trim().is_empty() {
+                row.push(muted_text(&truncate_label(value.value.trim(), 60)));
+            }
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": row
+            }));
+        }
+    }
+    json!({
+        "type": "box",
+        "id": ACP_OPTION_LIST_ID,
+        "gap": 2,
+        "children": children
+    })
+}
+
+/// Searchable card shown above the composer for an ACP select option with many choices.
+fn acp_option_popup_node(picker: &AcpOptionPickerState, locale: UiLocale) -> Value {
+    let name = if picker.option.name.trim().is_empty() {
+        picker.option.id.trim()
+    } else {
+        picker.option.name.trim()
+    };
+    let title = match locale {
+        UiLocale::En => format!("Select {name}"),
+        UiLocale::Zh => format!("选择{name}"),
+    };
+    let intro = if !picker.option.description.trim().is_empty() {
+        picker.option.description.trim().to_owned()
+    } else {
+        match locale {
+            UiLocale::En => {
+                "Choose a value; it is sent to the ACP agent via session/set_config_option."
+                    .to_owned()
+            }
+            UiLocale::Zh => {
+                "选择一个值，会通过 session/set_config_option 发送给 ACP Agent。".to_owned()
+            }
+        }
+    };
+    let search_placeholder = match locale {
+        UiLocale::En => "Search options",
+        UiLocale::Zh => "搜索选项",
+    };
+    let cancel_label = match locale {
+        UiLocale::En => "Cancel",
+        UiLocale::Zh => "取消",
+    };
+    let children = vec![
+        bold_text(&title),
+        muted_text(&intro),
+        json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                {
+                    "type": "input",
+                    "id": ACP_OPTION_SEARCH_ID,
+                    "value": picker.query,
+                    "placeholder": search_placeholder
+                },
+                button("acp_option_cancel", cancel_label, false, true, false, cancel_label)
+            ]
+        }),
+        json!({
+            "type": "box",
+            "id": "acp_option_list_scroll",
+            "maxHeight": 280,
+            "gap": 2,
+            "children": [acp_option_list_node(picker, locale)]
+        }),
+    ];
+    json!({
+        "type": "box",
+        "id": "acp_option_popup",
+        "style": "card",
+        "gap": 4,
+        "children": children
+    })
+}
+
 /// Command palette / `/help` card shown above the composer. The node always exists (with id
 /// `slash_panel`) so `winc/update` can refresh it on each input event.
 pub fn slash_panel_node(session: &ChatSession, locale: UiLocale) -> Value {
@@ -3876,6 +4010,28 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
                 .iter()
                 .position(|item| item.value == option.current_value)
                 .unwrap_or(0);
+            if option.options.len() > 12 {
+                let current = option
+                    .options
+                    .get(selected)
+                    .map(|item| item.name.as_str())
+                    .unwrap_or(option.current_value.as_str());
+                let picker_tip = match locale {
+                    UiLocale::En => format!("{tooltip} ({} options)", option.options.len()),
+                    UiLocale::Zh => format!("{tooltip}（{} 个选项）", option.options.len()),
+                };
+                let mut trigger = button(
+                    &format!("acp_config_pick:{}", option.id),
+                    &acp_option_label(option, current, locale),
+                    false,
+                    true,
+                    true,
+                    &picker_tip,
+                );
+                trigger["disabled"] = json!(session.streaming);
+                controls.push((sort_key, trigger));
+                continue;
+            }
             let mut select = select_control(
                 &format!("acp_config:{}", option.id),
                 labels,
@@ -3937,6 +4093,12 @@ fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     children.push(slash_panel_node(session, locale));
     children.push(mention_panel_node(session, opts.workspace_root, locale));
     children.push(acp_command_bar(session, locale));
+    if let Some(picker) = opts
+        .acp_option_picker
+        .filter(|_| !session.streaming)
+    {
+        children.push(acp_option_popup_node(picker, locale));
+    }
 
     let acp_command_count = acp.as_ref().map(|view| view.commands.len()).unwrap_or(0);
     let placeholder = if acp_command_count > 0 {
@@ -4370,6 +4532,7 @@ mod tests {
             log_path: None,
             log_text: None,
             model_picker: None,
+            acp_option_picker: None,
             has_overrides: false,
             api_key_present: false,
             approval_policy: Some("ask"),
@@ -4780,6 +4943,63 @@ mod tests {
         assert!(text.contains("redohunk:0:0"), "{text}");
         assert!(text.contains("Redo hunk"), "{text}");
         assert!(text.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn builds_acp_option_picker_for_many_choices() {
+        let option = crate::acp::ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: "Model used by the agent".into(),
+            category: Some("model".into()),
+            kind: crate::acp::ConfigOptionKind::Select,
+            current_value: "mock-model-1".into(),
+            boolean_value: false,
+            options: (1..=20)
+                .map(|number| crate::acp::ConfigValue {
+                    value: format!("mock-model-{number}"),
+                    name: format!("Mock Model {number}"),
+                    description: format!("Model {number}"),
+                })
+                .collect(),
+        };
+        set_acp_view(Some(AcpView {
+            modes: None,
+            config_options: vec![option.clone()],
+            commands: Vec::new(),
+            thought: String::new(),
+        }));
+        let s = sample_session();
+        let mut opts = base_opts("ACP · Mock", UiLocale::En);
+        opts.agent_mode = true;
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"acp_config_pick:model\""), "{text}");
+        assert!(!text.contains("\"id\":\"acp_config:model\""), "{text}");
+        assert!(text.contains("Model: Mock Model 1"), "{text}");
+
+        let picker = AcpOptionPickerState {
+            option,
+            query: "19".into(),
+        };
+        let list = acp_option_list_node(&picker, UiLocale::En);
+        let list_text = list.to_string();
+        assert!(list_text.contains("acp_option_pick:18"), "{list_text}");
+        assert!(list_text.contains("Model: Mock Model 19"), "{list_text}");
+        assert!(
+            !list_text.contains("acp_option_pick:0"),
+            "query should filter other options: {list_text}"
+        );
+
+        opts.acp_option_picker = Some(&picker);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"acp_option_popup\""), "{text}");
+        assert!(text.contains("\"id\":\"acp_option_search\""), "{text}");
+        assert!(text.contains("\"id\":\"acp_option_cancel\""), "{text}");
+        assert!(text.contains("\"id\":\"acp_option_pick:18\""), "{text}");
+        assert!(
+            !text.contains("\"id\":\"acp_option_pick:0\""),
+            "popup should use the filtered options: {text}"
+        );
     }
 
     #[test]
