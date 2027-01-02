@@ -422,7 +422,7 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     let items = new_menu_items(Some(&menu), UiLocale::En);
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels[0], "New chat");
-    assert!(labels.contains(&"Built-in Agent"));
+    assert!(labels.contains(&"Default Agent (rig-agent)"));
     assert!(labels.contains(&"ACP Agent · Claude Code"));
     assert!(labels.contains(&"Choose ACP agent…"));
     assert!(!labels.contains(&"Codex"));
@@ -451,7 +451,7 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     assert_eq!(claude.note.as_deref(), Some("current"));
     assert!(items
         .iter()
-        .find(|item| item.label == "Built-in Agent")
+        .find(|item| item.label == "Default Agent (rig-agent)")
         .unwrap()
         .note
         .is_none());
@@ -491,7 +491,7 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     let plain = new_menu_items(None, UiLocale::Zh);
     assert_eq!(plain.len(), 3);
     assert_eq!(plain[0].label, "新建聊天");
-    assert!(plain.iter().any(|item| item.label == "内置 Agent"));
+    assert!(plain.iter().any(|item| item.label == "默认 Agent（rig-agent）"));
     let choose = plain
         .iter()
         .find(|item| item.label == "选择 ACP Agent…")

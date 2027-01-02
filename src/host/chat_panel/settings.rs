@@ -578,10 +578,10 @@ impl Engine {
                     true,
                     Some((backend_eff, agent_eff.clone())),
                 );
-                if backend_eff == crate::config::AgentBackend::Builtin {
+                if backend_eff == crate::config::AgentBackend::Rig {
                     self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => "Switched to Built-in Agent.".to_owned(),
-                        UiLocale::Zh => "已切换到内置 Agent。".to_owned(),
+                        UiLocale::En => "Switched to Default Agent (rig-agent).".to_owned(),
+                        UiLocale::Zh => "已切换到默认 Agent（rig-agent）。".to_owned(),
                     });
                     self.render_chat_full();
                     self.focus_chat_input();

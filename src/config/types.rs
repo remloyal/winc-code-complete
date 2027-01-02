@@ -95,11 +95,11 @@ impl ApprovalPolicy {
     }
 }
 
-/// Backend used by Agent mode: built-in tool-calling loop or an external ACP agent process.
+/// Backend used by Agent mode: the rig-agent loop or an external ACP agent process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentBackend {
     #[default]
-    Builtin,
+    Rig,
     Acp,
 }
 
@@ -107,7 +107,7 @@ impl AgentBackend {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "acp" => Self::Acp,
-            _ => Self::Builtin,
+            _ => Self::Rig,
         }
     }
 }
@@ -197,7 +197,7 @@ impl Default for PluginConfig {
             auto_title: true,
             concise_chat: false,
             approval_policy: ApprovalPolicy::Ask,
-            agent_backend: AgentBackend::Builtin,
+            agent_backend: AgentBackend::Rig,
             acp_agent: "claude".to_owned(),
             acp_command: String::new(),
             acp_init_command: String::new(),

@@ -4,7 +4,7 @@ use crate::config::{AgentBackend, ApprovalPolicy};
 
 pub const PROVIDER_VALUES: &[&str] = &["deepseek", "codestral", "ollama", "custom", "anthropic"];
 pub const APPROVAL_VALUES: &[&str] = &["ask", "edits", "auto"];
-pub const BACKEND_VALUES: &[&str] = &["builtin", "acp"];
+pub const BACKEND_VALUES: &[&str] = &["rig", "acp"];
 pub const ACP_AGENT_VALUES: &[&str] = &[
     "claude",
     "codex",
@@ -217,7 +217,7 @@ pub fn approval_policy_name(policy: ApprovalPolicy) -> &'static str {
 
 pub fn agent_backend_name(backend: AgentBackend) -> &'static str {
     match backend {
-        AgentBackend::Builtin => "builtin",
+        AgentBackend::Rig => "rig",
         AgentBackend::Acp => "acp",
     }
 }

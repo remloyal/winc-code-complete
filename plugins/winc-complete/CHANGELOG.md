@@ -5,6 +5,7 @@
 ### Removed legacy built-in loop and backend facade
 - Deleted the original Engine-side built-in Agent loop and `BuiltinDriver`: removed `src/host/agent_backend/builtin.rs`, `dispatch_chat_model`, `spawn_chat_task`, `PendingRpcRequest::ChatGetSecret`, the legacy tool-call branch in `chat_worker_event`, `agent_steps`, and the old manual retry dispatch in `history.rs` (retry now goes through the active rig/ACP turn path).
 - Removed the `AgentEngine`/`agentEngine` setting, `ENGINE_VALUES`, settings UI selector, panel-settings override field and `WINC_COMPLETE_AGENT_ENGINE` env override; legacy `agentEngine` keys in old settings are simply ignored. Chat and default Agent turns always use the rig-agent loop; `agentBackend=acp` remains the explicit external ACP backend.
+- Renamed `AgentBackend::Builtin` to `AgentBackend::Rig` and updated the default persisted value/UI label to `rig` / **Default Agent (rig-agent)** (legacy `builtin` values are still accepted and normalized to `rig`); the `+` menu, Agent settings dropdown and switch notice now show `Default Agent (rig-agent)` / `默认 Agent（rig-agent）` instead of the legacy built-in label.
 - Removed the redundant `BackendDriver`/`BackendCaps`/`AcpDriver`/`RigDriver` adapter trait; turn start/cancel and ACP queue/after-turn now call direct `start_active_turn`/`cancel_active_turn`/`acp_can_queue`/`enqueue_acp_followup`/`acp_queue_after_turn` functions.
 - Tests: 250 unit + 82 e2e (31 ACP, 21 Agent, 24 Chat, 6 protocol) = 332 passing; clippy/plugin check clean.
 - No version number change (version stays 0.0.20).

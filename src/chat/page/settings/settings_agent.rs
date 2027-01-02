@@ -191,8 +191,8 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                     "id": format!("mcp_toggle:{index}"),
                     "value": server.enabled,
                     "tooltip": match locale {
-                        UiLocale::En => "Enable this MCP server for the built-in agent and ACP sessions",
-                        UiLocale::Zh => "为内置 Agent 与 ACP 会话启用该 MCP 服务器",
+                        UiLocale::En => "Enable this MCP server for the default Agent and ACP sessions",
+                        UiLocale::Zh => "为默认 Agent 与 ACP 会话启用该 MCP 服务器",
                     }
                 }),
                 json!({

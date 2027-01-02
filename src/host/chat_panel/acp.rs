@@ -95,11 +95,11 @@ impl Engine {
                 }
                 self.open_new_chat_tab(true, false);
             }
-            page::NewMenuAction::UseBuiltinAgent => {
+            page::NewMenuAction::UseRigAgent => {
                 if busy {
                     return;
                 }
-                self.apply_agent_choice("builtin", None);
+                self.apply_agent_choice("rig", None);
             }
             page::NewMenuAction::UseAcpAgent { preset } => {
                 if busy {

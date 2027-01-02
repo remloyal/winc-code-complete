@@ -342,7 +342,7 @@ impl Engine {
         acp_agent: &str,
     ) {
         let backend_name = match backend {
-            crate::config::AgentBackend::Builtin => "builtin",
+            crate::config::AgentBackend::Rig => "rig",
             crate::config::AgentBackend::Acp => "acp",
         };
         self.chat.session.set_current_agent_choice(
@@ -355,7 +355,7 @@ impl Engine {
     /// default change only affects new/selected conversations instead of unifying every tab.
     pub(crate) fn freeze_conversation_agents(&mut self, skip_conversation_id: Option<u64>) {
         let backend_name = match self.config.agent_backend {
-            crate::config::AgentBackend::Builtin => "builtin",
+            crate::config::AgentBackend::Rig => "rig",
             crate::config::AgentBackend::Acp => "acp",
         };
         let acp_agent = crate::config::normalize_acp_agent_preset(&self.config.acp_agent);

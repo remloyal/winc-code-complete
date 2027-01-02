@@ -6,7 +6,7 @@ use super::commands::{acp_argument_choice_row, acp_command_detail};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewMenuAction {
     NewChat,
-    UseBuiltinAgent,
+    UseRigAgent,
     UseAcpAgent { preset: String },
     ChooseAcpAgent,
     NewAcpChat,
@@ -50,13 +50,13 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         UiLocale::En => "current",
         UiLocale::Zh => "当前",
     };
-    let builtin_label = match locale {
-        UiLocale::En => "Built-in Agent",
-        UiLocale::Zh => "内置 Agent",
+    let default_agent_label = match locale {
+        UiLocale::En => "Default Agent (rig-agent)",
+        UiLocale::Zh => "默认 Agent（rig-agent）",
     };
     items.push(NewMenuItem {
-        action: NewMenuAction::UseBuiltinAgent,
-        label: builtin_label.to_owned(),
+        action: NewMenuAction::UseRigAgent,
+        label: default_agent_label.to_owned(),
         group: Some(agent_group.to_owned()),
         note: (acp.is_some() && !acp.is_some_and(|view| view.enabled))
             .then(|| current_note.to_owned()),

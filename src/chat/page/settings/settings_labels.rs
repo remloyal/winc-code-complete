@@ -45,8 +45,8 @@ pub(in crate::chat::page) fn approval_labels(locale: UiLocale) -> Vec<String> {
 
 pub(super) fn backend_labels(locale: UiLocale) -> Vec<String> {
     let labels: &[&str] = match locale {
-        UiLocale::En => &["Built-in Agent", "External ACP agent"],
-        UiLocale::Zh => &["内置 Agent", "外部 ACP agent"],
+        UiLocale::En => &["Default Agent (rig-agent)", "External ACP agent"],
+        UiLocale::Zh => &["默认 Agent（rig-agent）", "外部 ACP agent"],
     };
     labels.iter().map(|s| (*s).to_owned()).collect()
 }

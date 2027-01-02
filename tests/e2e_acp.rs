@@ -674,7 +674,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
                 && msg["params"]["page"] == "chat"
         })
         .await;
-    assert!(menu_index(&first, "Built-in Agent").is_some(), "{first}");
+    assert!(menu_index(&first, "Default Agent (rig-agent)").is_some(), "{first}");
     assert!(
         menu_index(&first, "ACP Agent · Custom ACP").is_some(),
         "{first}"
@@ -692,7 +692,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .clone();
     let builtin_option = options
         .iter()
-        .find(|option| option["label"] == "Built-in Agent")
+        .find(|option| option["label"] == "Default Agent (rig-agent)")
         .unwrap();
     assert_eq!(builtin_option["note"], "current", "{first}");
 
@@ -727,7 +727,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
     assert_eq!(codex_option["note"], "current", "{codex}");
     let builtin_option = codex_options
         .iter()
-        .find(|option| option["label"] == "Built-in Agent")
+        .find(|option| option["label"] == "Default Agent (rig-agent)")
         .unwrap();
     assert!(builtin_option.get("note").is_none(), "{codex}");
 
@@ -798,7 +798,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
     wait_log(&mock_log, &["prompt: hello from menu"]).await;
 
     // Switch back to the built-in agent: clears the ACP override and starts a fresh chat.
-    let builtin_index = menu_index(&replied, "Built-in Agent").expect("Built-in menu item");
+    let builtin_index = menu_index(&replied, "Default Agent (rig-agent)").expect("Built-in menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
@@ -809,7 +809,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .wait_for(|msg| {
             let text = msg.to_string();
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && text.contains("Switched to Built-in Agent.")
+                && text.contains("Switched to Default Agent (rig-agent).")
                 && text.contains("Mode: Agent")
                 && !text.contains("ACP · ")
         })
@@ -828,7 +828,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .clone();
     let builtin_option = builtin_options
         .iter()
-        .find(|option| option["label"] == "Built-in Agent")
+        .find(|option| option["label"] == "Default Agent (rig-agent)")
         .unwrap();
     assert_eq!(builtin_option["note"], "current", "{builtin}");
 
@@ -3543,7 +3543,7 @@ async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
     assert_eq!(log_count(&mock_log, "session/new:"), 3);
 
     // Switching to the built-in agent opens a built-in tab without touching existing ACP tabs.
-    let builtin_index = menu_index(&pi_replied, "Built-in Agent").expect("Built-in menu item");
+    let builtin_index = menu_index(&pi_replied, "Default Agent (rig-agent)").expect("Built-in menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
@@ -3553,7 +3553,7 @@ async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("Switched to Built-in Agent.")
+            && text.contains("Switched to Default Agent (rig-agent).")
             && text.contains("Mode: Agent")
             && !text.contains("ACP · ")
     })
