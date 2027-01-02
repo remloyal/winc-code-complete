@@ -13,9 +13,9 @@ use super::super::format_duration_ms;
 const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
 const DETAIL_CHUNK_MAX_BYTES: usize = 1800;
 const DETAIL_MAX_CHUNKS: usize = 10;
-/// Enough chunks to display a full 1 MiB safety-bounded reasoning text (~600 Chinese chars or
-/// ~1500 ASCII chars per chunk), without limiting normal thinking output.
-const THOUGHT_MAX_CHUNKS: usize = 800;
+/// Upper bound for reasoning display chunks (still comfortably below Winc's node limit of
+/// 4096); real model output fits well within this range.
+const THOUGHT_MAX_CHUNKS: usize = 2000;
 
 fn chunked_nodes(text: &str, max_chunks: usize) -> Vec<Value> {
     let mut nodes = Vec::new();

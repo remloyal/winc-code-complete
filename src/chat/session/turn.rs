@@ -73,7 +73,7 @@ impl ChatSession {
             .filter(|msg| msg.role == "assistant")
         {
             if !thought.is_empty() {
-                msg.thought = bound_thought(thought);
+                msg.thought = thought.to_owned();
             }
             if duration_ms.is_some() {
                 msg.duration_ms = duration_ms;

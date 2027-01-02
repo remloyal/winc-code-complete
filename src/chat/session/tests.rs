@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::types::MAX_THOUGHT_BYTES;
 use super::*;
 
 fn temp_session(name: &str) -> (PathBuf, ChatSession) {
@@ -160,7 +159,7 @@ fn persists_thought_and_duration_without_sending_them_to_wire() {
 }
 
 #[test]
-fn preserves_long_reasoning_and_bounds_only_at_safety_limit() {
+fn preserves_long_reasoning_in_full_without_fixed_cap() {
     let (path, mut session) = temp_session("long_thought");
     session.prepare_user_turn("why").unwrap();
     session.begin_stream();
@@ -170,21 +169,12 @@ fn preserves_long_reasoning_and_bounds_only_at_safety_limit() {
     session.set_last_assistant_meta(&long, None);
     assert_eq!(session.current().messages.last().unwrap().thought, long);
 
-    let mut streamed = String::new();
-    assert!(append_thought_chunk(&mut streamed, &"a".repeat(70_000)));
-    assert_eq!(streamed.len(), 70_000);
-
-    let huge = format!("{}é{}", "a".repeat(MAX_THOUGHT_BYTES), "尾巴");
-    let bounded = bound_thought(&huge);
-    assert!(bounded.len() <= MAX_THOUGHT_BYTES);
-    assert!(bounded.ends_with("reasoning truncated)"), "{bounded}");
-    assert!(bounded.starts_with('a'));
-
-    let mut capped = String::new();
-    assert!(append_thought_chunk(&mut capped, &"x".repeat(MAX_THOUGHT_BYTES + 100)));
-    assert!(capped.len() <= MAX_THOUGHT_BYTES);
-    assert!(capped.contains("reasoning truncated)"));
-    assert!(!append_thought_chunk(&mut capped, "more"));
+    // DSH/ZCode alignment: no fixed char/byte cap on persisted reasoning.
+    let very_long = format!("{}END", "x".repeat(1_100_000));
+    session.set_last_assistant_meta(&very_long, None);
+    assert_eq!(session.current().messages.last().unwrap().thought, very_long);
+    let reloaded = ChatSession::load(path.clone());
+    assert_eq!(reloaded.current().messages.last().unwrap().thought, very_long);
     let _ = fs::remove_file(path);
 }
 

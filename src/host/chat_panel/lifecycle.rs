@@ -6,9 +6,7 @@ impl Engine {
         if seq != self.chat.stream_seq || !self.chat.session.streaming || text.is_empty() {
             return;
         }
-        if !crate::chat::session::append_thought_chunk(&mut self.chat.stream_thought, &text) {
-            return;
-        }
+        self.chat.stream_thought.push_str(&text);
         if self.chat.open {
             self.chat.dirty_full = true;
             if self.chat.flush_at.is_none() {
