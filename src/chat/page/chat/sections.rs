@@ -135,9 +135,14 @@ pub(super) fn acp_thought_node(locale: UiLocale, open: bool) -> Option<Value> {
         ]
     });
     let body = if open {
-        clip_chars(thought, 2000)
+        json!({
+            "type": "box",
+            "gap": 2,
+            "maxHeight": 260,
+            "children": [muted_text(&clip_chars(thought, 2000))]
+        })
     } else {
-        clip_chars(&thought.replace(['\r', '\n'], " "), 120)
+        muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))
     };
     Some(json!({
         "type": "box",
@@ -145,7 +150,7 @@ pub(super) fn acp_thought_node(locale: UiLocale, open: bool) -> Option<Value> {
         "gap": 2,
         "children": [
             header,
-            muted_text(&body)
+            body
         ]
     }))
 }

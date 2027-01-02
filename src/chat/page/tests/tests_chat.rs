@@ -401,6 +401,10 @@ fn tool_call_details_expand_on_demand_with_args_and_result() {
     assert!(expanded.contains("file content body 12345"), "{expanded}");
     assert!(expanded.contains("Result"), "{expanded}");
     assert!(expanded.contains("Hide"), "{expanded}");
+    assert!(
+        expanded.contains("\"maxHeight\":360"),
+        "expanded details scroll inside a bounded box: {expanded}"
+    );
     // Second call stays collapsed until its own Details button is expanded.
     assert_eq!(expanded.matches("\"Arguments\"").count(), 1, "{expanded}");
     assert!(!expanded.contains("small result"), "{expanded}");
@@ -524,6 +528,10 @@ fn acp_thought_is_collapsed_with_single_line_preview_and_expands() {
     let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(expanded.contains("first line\\ndetailed reasoning"), "{expanded}");
     assert!(expanded.contains("Hide"), "{expanded}");
+    assert!(
+        expanded.contains("\"maxHeight\":260"),
+        "expanded thought scrolls under its header: {expanded}"
+    );
     set_acp_view(None);
 }
 

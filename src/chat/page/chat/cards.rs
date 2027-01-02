@@ -153,6 +153,7 @@ pub(super) fn tool_call_card(
             "type": "box",
             "style": "surface",
             "gap": 4,
+            "maxHeight": 360,
             "children": detail_children
         }));
     }
@@ -347,10 +348,18 @@ pub(super) fn tool_result_card(
     })];
     if open {
         let preview = clip_chars(content.trim_end(), 1200);
-        children.push(json!({ "type": "text", "mono": true, "muted": true, "text": preview }));
+        let mut detail_children =
+            vec![json!({ "type": "text", "mono": true, "muted": true, "text": preview })];
         if let Some(links) = path_links_row(content) {
-            children.push(links);
+            detail_children.push(links);
         }
+        children.push(json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 4,
+            "maxHeight": 320,
+            "children": detail_children
+        }));
     }
     json!({
         "type": "box",
