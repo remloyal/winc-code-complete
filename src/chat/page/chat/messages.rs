@@ -9,7 +9,7 @@ use crate::i18n::UiLocale;
 
 use super::super::helpers::{button, markdown, muted_text};
 use super::super::images::message_images_node;
-use super::cards::{tool_call_card, tool_result_card};
+use super::cards::{tool_call_card, tool_group_card, tool_result_card};
 use super::usage::{has_usage, usage_label};
 
 fn tool_name_for(messages: &[ChatMessage], tool_call_id: &str) -> String {
@@ -81,6 +81,11 @@ pub(super) fn push_messages(
                 .map(|id| (id, message.content.as_str()))
         })
         .collect();
+    let tool_call_ids: HashSet<&str> = current
+        .messages
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().map(|call| call.id.as_str()))
+        .collect();
     for (idx, msg) in current.messages.iter().enumerate() {
         if !search_lower.is_empty() && !message_matches_search(msg, search_lower) {
             continue;
@@ -129,7 +134,15 @@ pub(super) fn push_messages(
                 }));
             }
             "tool" => {
-                if concise_chat {
+                let paired = msg
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| tool_call_ids.contains(id));
+                if paired && search_lower.is_empty() {
+                    // Paired results are folded into their tool-call details; keep only images.
+                    if let Some(images) = message_images_node(&msg.images, None, locale) {
+                        children.push(json!({ "type": "box", "gap": 4, "children": [images] }));
+                    }
                     continue;
                 }
                 let name = msg
@@ -137,7 +150,16 @@ pub(super) fn push_messages(
                     .as_deref()
                     .map(|id| tool_name_for(&current.messages, id))
                     .unwrap_or_else(|| "tool".to_owned());
-                let mut tool_nodes = vec![tool_result_card(&name, &msg.content)];
+                let result_key = format!("{}:{}:result", current.id, idx);
+                // Search hits show the matching body directly; orphan results stay collapsed.
+                let show_body = !search_lower.is_empty();
+                let mut tool_nodes = vec![tool_result_card(
+                    &name,
+                    &msg.content,
+                    show_body || tool_details_open.contains(&result_key),
+                    &result_key,
+                    locale,
+                )];
                 if let Some(images) = message_images_node(&msg.images, None, locale) {
                     tool_nodes.push(images);
                 }
@@ -231,14 +253,21 @@ pub(super) fn push_messages(
                         inner.push(muted_text(&line));
                     }
                 }
-                for (call_idx, call) in msg.tool_calls.iter().enumerate() {
-                    let key = format!("{}:{}:{}", current.id, idx, call_idx);
-                    let result = tool_results.get(call.id.as_str()).copied();
-                    inner.push(tool_call_card(
-                        call,
-                        result,
-                        tool_details_open.contains(&key),
-                        &key,
+                if !msg.tool_calls.is_empty() {
+                    let group_key = format!("{}:{}:group", current.id, idx);
+                    let detail_prefix = format!("{}:{}", current.id, idx);
+                    // Keep active (unfinished) tool batches expanded; collapse once all resolve.
+                    let pending = msg
+                        .tool_calls
+                        .iter()
+                        .any(|call| !tool_results.contains_key(call.id.as_str()));
+                    inner.push(tool_group_card(
+                        &msg.tool_calls,
+                        &tool_results,
+                        tool_details_open.contains(&group_key) || pending,
+                        &group_key,
+                        tool_details_open,
+                        &detail_prefix,
                         locale,
                     ));
                 }

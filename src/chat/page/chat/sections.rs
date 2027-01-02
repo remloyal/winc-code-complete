@@ -103,23 +103,49 @@ pub(super) fn empty_state_nodes(
     children
 }
 
-pub(super) fn acp_thought_node(locale: UiLocale) -> Option<Value> {
+pub(super) fn acp_thought_node(locale: UiLocale, open: bool) -> Option<Value> {
     let view = acp_view()?;
     let thought = view.thought.trim();
     if thought.is_empty() {
         return None;
     }
-    let label = match locale {
-        UiLocale::En => "Thinking…",
-        UiLocale::Zh => "思考中…",
+    let (label, show_label, hide_label, toggle_tip) = match locale {
+        UiLocale::En => (
+            "Thinking…",
+            "Show",
+            "Hide",
+            "Show or hide the agent's thinking",
+        ),
+        UiLocale::Zh => ("思考中…", "展开", "收起", "展开或收起思考过程"),
+    };
+    let header = json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            muted_text(label),
+            button(
+                "acp_thought_toggle",
+                if open { hide_label } else { show_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    });
+    let body = if open {
+        clip_chars(thought, 2000)
+    } else {
+        clip_chars(&thought.replace(['\r', '\n'], " "), 120)
     };
     Some(json!({
         "type": "box",
         "id": "acp_thought",
         "gap": 2,
         "children": [
-            muted_text(label),
-            muted_text(&clip_chars(thought, 2000))
+            header,
+            muted_text(&body)
         ]
     }))
 }

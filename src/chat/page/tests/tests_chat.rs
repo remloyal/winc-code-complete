@@ -145,8 +145,10 @@ fn builds_agent_tool_cards_approval_and_review() {
     let nodes = build_nodes(&s, &opts);
     let text = serde_json::to_string(&nodes).unwrap();
     assert!(text.contains("Mode: Agent"), "text: {text}");
-    assert!(text.contains("edit_file"));
-    assert!(text.contains("result"));
+    assert!(text.contains("edited 1 file"), "{text}");
+    assert!(text.contains("tool_group:"), "{text}");
+    assert!(!text.contains("edit_file"), "collapsed group hides calls: {text}");
+    assert!(!text.contains("Edited src/a.rs"), "paired result is folded: {text}");
     assert!(text.contains("tool_allow"));
     assert!(text.contains("tool_allow_all"));
     assert!(text.contains("tool_deny"));
@@ -155,6 +157,30 @@ fn builds_agent_tool_cards_approval_and_review() {
     assert!(text.contains("diff:0"));
     assert!(text.contains("undohunk:0:0"));
     assert!(text.contains("Undo hunk"));
+
+    // Expanding the group and then the tool card reveals args and the folded result.
+    let conv_id = s.current().id;
+    let msg_idx = s
+        .current()
+        .messages
+        .iter()
+        .position(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    let group_key = format!("{conv_id}:{msg_idx}:group");
+    let detail_key = format!("{conv_id}:{msg_idx}:0");
+    let group_open = std::collections::HashSet::from([group_key]);
+    opts.tool_details_open = &group_open;
+    let expanded_group = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+    assert!(expanded_group.contains("edit_file"), "{expanded_group}");
+    assert!(expanded_group.contains(&format!("tool_detail:{detail_key}")), "{expanded_group}");
+    assert!(expanded_group.contains("Show"), "{expanded_group}");
+    assert!(!expanded_group.contains("Edited src/a.rs"), "{expanded_group}");
+    let both_open = std::collections::HashSet::from([detail_key, format!("{conv_id}:{msg_idx}:group")]);
+    opts.tool_details_open = &both_open;
+    let expanded_detail = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+    assert!(expanded_detail.contains("Edited src/a.rs"), "{expanded_detail}");
+    assert!(expanded_detail.contains("result"), "{expanded_detail}");
+
     let mut reverted = edited.clone();
     reverted[0].hunks[0].active = false;
     let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
@@ -315,6 +341,10 @@ fn tool_call_details_expand_on_demand_with_args_and_result() {
         .current_mut()
         .messages
         .push(ChatMessage::tool_result("call_a", "file content body 12345"));
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("call_b", "small result"));
     let conv_id = session.current().id;
     // Messages: [0] user, [1] assistant, so assistant index is 1.
     let msg_idx = session
@@ -327,27 +357,40 @@ fn tool_call_details_expand_on_demand_with_args_and_result() {
     let key1 = format!("{conv_id}:{msg_idx}:1");
 
     let mut opts = base_opts("m", UiLocale::En);
+    let group_key = format!("{conv_id}:{msg_idx}:group");
     let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
-    assert!(collapsed.contains(&format!("tool_detail:{key0}")), "{collapsed}");
-    assert!(collapsed.contains(&format!("tool_detail:{key1}")), "{collapsed}");
+    assert!(collapsed.contains("read 1 · edited 1 file"), "{collapsed}");
+    assert!(collapsed.contains(&format!("tool_group:{group_key}")), "{collapsed}");
+    assert!(!collapsed.contains(&format!("tool_detail:{key0}")), "{collapsed}");
     assert!(!collapsed.contains("Arguments"), "{collapsed}");
     assert!(
         !collapsed.contains("\\\"path\\\": \\\"src/main.rs\\\""),
         "{collapsed}"
     );
     assert!(!collapsed.contains("Running…"), "{collapsed}");
-    // Non-concise mode still shows the standalone tool result card once.
-    assert_eq!(collapsed.matches("file content body 12345").count(), 1, "{collapsed}");
+    assert!(!collapsed.contains("file content body 12345"), "{collapsed}");
+
+    // Expanding the group shows compact tool rows; result bodies stay folded in Details.
+    let group_open = std::collections::HashSet::from([group_key.clone()]);
+    opts.tool_details_open = &group_open;
+    let opened_group = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(opened_group.contains(&format!("tool_detail:{key0}")), "{opened_group}");
+    assert!(opened_group.contains(&format!("tool_detail:{key1}")), "{opened_group}");
+    assert!(!opened_group.contains("Arguments"), "{opened_group}");
+    assert!(!opened_group.contains("file content body 12345"), "{opened_group}");
 
     // In concise mode the result body is hidden until the detail box is expanded.
     opts.concise_chat = true;
+    let empty_open = std::collections::HashSet::new();
+    opts.tool_details_open = &empty_open;
     let concise_collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(concise_collapsed.contains(&format!("tool_detail:{key0}")), "{concise_collapsed}");
     assert!(!concise_collapsed.contains("Arguments"), "{concise_collapsed}");
     assert!(!concise_collapsed.contains("file content body 12345"), "{concise_collapsed}");
     assert!(!concise_collapsed.contains("Running…"), "{concise_collapsed}");
 
-    let open = std::collections::HashSet::from([key0.clone()]);
+    opts.concise_chat = false;
+    let open = std::collections::HashSet::from([group_key.clone(), key0.clone()]);
     opts.tool_details_open = &open;
     let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(expanded.contains("Arguments"), "{expanded}");
@@ -358,14 +401,16 @@ fn tool_call_details_expand_on_demand_with_args_and_result() {
     assert!(expanded.contains("file content body 12345"), "{expanded}");
     assert!(expanded.contains("Result"), "{expanded}");
     assert!(expanded.contains("Hide"), "{expanded}");
-    // Second call is still collapsed and running (no result recorded).
+    // Second call stays collapsed until its own Details button is expanded.
     assert_eq!(expanded.matches("\"Arguments\"").count(), 1, "{expanded}");
+    assert!(!expanded.contains("small result"), "{expanded}");
     assert!(!expanded.contains("Running…"), "{expanded}");
 
-    let both_open = std::collections::HashSet::from([key0, key1]);
+    let both_open = std::collections::HashSet::from([group_key, key0, key1]);
     opts.tool_details_open = &both_open;
     let both = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
-    assert!(both.contains("Running…"), "{both}");
+    assert_eq!(both.matches("\"Arguments\"").count(), 2, "{both}");
+    assert!(both.contains("small result"), "{both}");
 
     // Large payloads are chunked under the 2000-char text node limit and truncated cleanly.
     let big = "x".repeat(40_000);
@@ -386,6 +431,100 @@ fn tool_call_details_expand_on_demand_with_args_and_result() {
         }
     }
     assert_text_limits(&node);
+}
+
+#[test]
+fn pending_tool_batch_auto_expands_until_results_arrive() {
+    let mut session = sample_session();
+    session.current_mut().messages.push(ChatMessage::assistant_tool_calls(
+        "",
+        vec![ToolCall {
+            id: "pending_call".into(),
+            name: "run_command".into(),
+            arguments: r#"{"command":"echo hi"}"#.into(),
+        }],
+    ));
+    let conv_id = session.current().id;
+    let msg_idx = session.current().messages.len() - 1;
+    let key = format!("{conv_id}:{msg_idx}:0");
+    let mut opts = base_opts("m", UiLocale::En);
+    let pending = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(pending.contains("ran 1 command"), "{pending}");
+    assert!(pending.contains(&format!("tool_detail:{key}")), "{pending}");
+
+    let open = std::collections::HashSet::from([key.clone()]);
+    opts.tool_details_open = &open;
+    let detail = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(detail.contains("Running…"), "{detail}");
+
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("pending_call", "done result"));
+    let empty_open = std::collections::HashSet::new();
+    opts.tool_details_open = &empty_open;
+    let done = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(!done.contains(&format!("tool_detail:{key}")), "{done}");
+    assert!(!done.contains("done result"), "{done}");
+    assert!(done.contains("tool_group:"), "{done}");
+}
+
+#[test]
+fn orphan_tool_results_collapse_and_search_reveals_them() {
+    let mut session = sample_session();
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("missing_call", "orphan result body"));
+    let conv_id = session.current().id;
+    let msg_idx = session.current().messages.len() - 1;
+    let result_key = format!("{conv_id}:{msg_idx}:result");
+    let mut opts = base_opts("m", UiLocale::En);
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(collapsed.contains(&format!("tool_result:{result_key}")), "{collapsed}");
+    assert!(collapsed.contains("result"), "{collapsed}");
+    assert!(!collapsed.contains("orphan result body"), "{collapsed}");
+
+    let open = std::collections::HashSet::from([result_key]);
+    opts.tool_details_open = &open;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(expanded.contains("orphan result body"), "{expanded}");
+
+    let none_open = std::collections::HashSet::new();
+    opts.tool_details_open = &none_open;
+    set_chat_search(true, "orphan");
+    let searched = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(searched.contains("orphan result body"), "{searched}");
+    set_chat_search(false, "");
+}
+
+#[test]
+fn acp_thought_is_collapsed_with_single_line_preview_and_expands() {
+    let thought = format!("first line\n{}", "detailed reasoning ".repeat(30));
+    set_acp_view(Some(AcpView {
+        thought: thought.clone(),
+        ..Default::default()
+    }));
+    let mut session = sample_session();
+    session.streaming = true;
+    let mut opts = base_opts("model", UiLocale::En);
+
+    opts.agent_mode = true;
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(collapsed.contains("\"id\":\"acp_thought\""), "{collapsed}");
+    assert!(collapsed.contains("acp_thought_toggle"), "{collapsed}");
+    assert!(collapsed.contains("first line detailed reasoning"), "{collapsed}");
+    assert!(
+        !collapsed.contains(&"detailed reasoning ".repeat(6)),
+        "preview should be clipped to one short line: {collapsed}"
+    );
+
+    let open = std::collections::HashSet::from(["acp_thought".to_owned()]);
+    opts.tool_details_open = &open;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(expanded.contains("first line\\ndetailed reasoning"), "{expanded}");
+    assert!(expanded.contains("Hide"), "{expanded}");
+    set_acp_view(None);
 }
 
 #[test]

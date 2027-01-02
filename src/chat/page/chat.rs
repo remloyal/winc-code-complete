@@ -103,7 +103,7 @@ pub(super) fn build_chat(
         tool_details_open,
     );
     if agent_mode && !concise_chat {
-        if let Some(node) = acp_thought_node(locale) {
+        if let Some(node) = acp_thought_node(locale, tool_details_open.contains("acp_thought")) {
             children.push(node);
         }
     }

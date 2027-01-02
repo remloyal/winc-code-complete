@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -139,6 +139,9 @@ pub(super) fn tool_call_card(
         match result {
             Some(content) if !content.trim().is_empty() => {
                 detail_children.extend(chunked_detail_nodes(content));
+                if let Some(links) = path_links_row(content) {
+                    detail_children.push(links);
+                }
             }
             Some(_) => detail_children.push(muted_text(match locale {
                 UiLocale::En => "(empty result)",
@@ -162,38 +165,192 @@ pub(super) fn tool_call_card(
     })
 }
 
-pub(super) fn tool_result_card(name: &str, content: &str) -> Value {
-    let preview = clip_chars(content.trim_end(), 1200);
-    let mut children = vec![
-        json!({
-            "type": "text",
-            "spans": [
-                { "text": "result ", "dim": true },
-                { "text": name, "bold": true }
-            ]
-        }),
-        json!({ "type": "text", "mono": true, "muted": true, "text": preview }),
-    ];
+fn path_links_row(content: &str) -> Option<Value> {
     let links = crate::host::path_links::extract_path_links(content, 4);
-    if !links.is_empty() {
-        let mut row = vec![muted_text("Open:")];
-        for link in links {
-            let id = format!("openpath:{}:{}:{}", link.line, link.column, link.path);
-            row.push(button(
-                &id,
-                &clip_chars(&link.label, 80),
+    if links.is_empty() {
+        return None;
+    }
+    let mut row = vec![muted_text("Open:")];
+    for link in links {
+        let id = format!("openpath:{}:{}:{}", link.line, link.column, link.path);
+        row.push(button(
+            &id,
+            &clip_chars(&link.label, 80),
+            false,
+            true,
+            true,
+            &link.label,
+        ));
+    }
+    Some(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": row
+    }))
+}
+
+fn tool_category(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "read_file" | "list_dir" | "grep_search" | "file_glob" | "get_diagnostics"
+        | "get_symbols" | "find_references" | "search_codebase" | "read_terminal_output" => "read",
+        "run_command" | "run_background_command" => "shell",
+        "edit_file" | "create_file" | "apply_patch" | "delete_file" | "move_file"
+        | "run_editor_command" | "send_editor_keys" => "edit",
+        _ => "other",
+    }
+}
+
+/// Builds a compact activity summary for a batch of tool calls (e.g. "read 2 · ran 1 command").
+pub(super) fn tool_activity_summary(calls: &[ToolCall], locale: UiLocale) -> String {
+    let (mut read, mut shell, mut edit, mut other) = (0usize, 0usize, 0usize, 0usize);
+    for call in calls {
+        match tool_category(&call.name) {
+            "read" => read += 1,
+            "shell" => shell += 1,
+            "edit" => edit += 1,
+            _ => other += 1,
+        }
+    }
+    if read + shell + edit + other == 0 {
+        return match locale {
+            UiLocale::En => "no tool calls".to_owned(),
+            UiLocale::Zh => "无工具调用".to_owned(),
+        };
+    }
+    let mut parts = Vec::new();
+    match locale {
+        UiLocale::En => {
+            if read > 0 {
+                parts.push(format!("read {read}"));
+            }
+            if shell > 0 {
+                parts.push(format!(
+                    "ran {shell} command{}",
+                    if shell == 1 { "" } else { "s" }
+                ));
+            }
+            if edit > 0 {
+                parts.push(format!("edited {edit} file{}", if edit == 1 { "" } else { "s" }));
+            }
+            if other > 0 || parts.is_empty() {
+                parts.push(format!(
+                    "called {other} tool{}",
+                    if other == 1 { "" } else { "s" }
+                ));
+            }
+            parts.join(" · ")
+        }
+        UiLocale::Zh => {
+            if read > 0 {
+                parts.push(format!("已查阅 {read} 项"));
+            }
+            if shell > 0 {
+                parts.push(format!("已执行 {shell} 条命令"));
+            }
+            if edit > 0 {
+                parts.push(format!("已修改 {edit} 个文件"));
+            }
+            if other > 0 || parts.is_empty() {
+                parts.push(format!("调用 {other} 个工具"));
+            }
+            parts.join("，")
+        }
+    }
+}
+
+/// Renders a collapsible group of tool calls with a one-line activity summary.
+pub(super) fn tool_group_card(
+    calls: &[ToolCall],
+    tool_results: &HashMap<&str, &str>,
+    open: bool,
+    group_key: &str,
+    tool_details_open: &HashSet<String>,
+    detail_prefix: &str,
+    locale: UiLocale,
+) -> Value {
+    let (show_label, hide_label, toggle_tip) = match locale {
+        UiLocale::En => ("Show", "Hide", "Show or hide these tool operations"),
+        UiLocale::Zh => ("展开", "收起", "展开或收起这些工具操作"),
+    };
+    let action_id = format!("tool_group:{group_key}");
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            muted_text(&tool_activity_summary(calls, locale)),
+            button(
+                &action_id,
+                if open { hide_label } else { show_label },
                 false,
                 true,
                 true,
-                &link.label,
+                toggle_tip
+            )
+        ]
+    })];
+    if open {
+        for (call_idx, call) in calls.iter().enumerate() {
+            let key = format!("{detail_prefix}:{call_idx}");
+            let result = tool_results.get(call.id.as_str()).copied();
+            children.push(tool_call_card(
+                call,
+                result,
+                tool_details_open.contains(&key),
+                &key,
+                locale,
             ));
         }
-        children.push(json!({
-            "type": "box",
-            "direction": "row",
-            "gap": 4,
-            "children": row
-        }));
+    }
+    json!({
+        "type": "box",
+        "gap": 2,
+        "children": children
+    })
+}
+
+/// Renders an unpaired or search-matched tool result as a collapsed card.
+pub(super) fn tool_result_card(
+    name: &str,
+    content: &str,
+    open: bool,
+    detail_key: &str,
+    locale: UiLocale,
+) -> Value {
+    let (details_label, hide_label, toggle_tip) = match locale {
+        UiLocale::En => ("Details", "Hide", "Toggle tool result preview"),
+        UiLocale::Zh => ("详情", "收起", "展开或收起工具结果预览"),
+    };
+    let action_id = format!("tool_result:{detail_key}");
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            {
+                "type": "text",
+                "spans": [
+                    { "text": "result ", "dim": true },
+                    { "text": name, "bold": true }
+                ]
+            },
+            button(
+                &action_id,
+                if open { hide_label } else { details_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    })];
+    if open {
+        let preview = clip_chars(content.trim_end(), 1200);
+        children.push(json!({ "type": "text", "mono": true, "muted": true, "text": preview }));
+        if let Some(links) = path_links_row(content) {
+            children.push(links);
+        }
     }
     json!({
         "type": "box",

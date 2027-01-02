@@ -592,6 +592,12 @@ impl Engine {
             }
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
+            "acp_thought_toggle" => {
+                if !self.chat.tool_details_open.remove("acp_thought") {
+                    self.chat.tool_details_open.insert("acp_thought".to_owned());
+                }
+                self.render_chat_full();
+            }
             _ => {
                 if self.handle_review_action(id)
                     || self.handle_local_slash_action(id)

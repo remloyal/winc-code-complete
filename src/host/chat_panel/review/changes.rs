@@ -196,10 +196,14 @@ impl Engine {
         self.render_chat_full();
     }
 
-    /// Handles review-card per-file Undo (`edit_undo_file:<i>`) and tool-detail toggles
-    /// (`tool_detail:<conv>:<msg>:<call>`). Returns `true` when `id` was consumed.
+    /// Handles review-card per-file Undo (`edit_undo_file:<i>`) and tool/thought detail toggles
+    /// (`tool_detail:...`, `tool_group:...`, `tool_result:...`). Returns `true` when consumed.
     pub(in crate::host) fn handle_review_action(&mut self, id: &str) -> bool {
-        if let Some(key) = id.strip_prefix("tool_detail:") {
+        if let Some(key) = id
+            .strip_prefix("tool_detail:")
+            .or_else(|| id.strip_prefix("tool_group:"))
+            .or_else(|| id.strip_prefix("tool_result:"))
+        {
             if !key.is_empty() {
                 if !self.chat.tool_details_open.remove(key) {
                     self.chat.tool_details_open.insert(key.to_owned());

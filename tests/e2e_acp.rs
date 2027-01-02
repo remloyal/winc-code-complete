@@ -192,6 +192,24 @@ fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
     }
 }
 
+fn find_node_id_with_prefix(value: &Value, prefix: &str) -> Option<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_node_id_with_prefix(item, prefix)),
+        Value::Object(map) => {
+            if let Some(id) = map.get("id").and_then(Value::as_str) {
+                if id.starts_with(prefix) {
+                    return Some(id.to_owned());
+                }
+            }
+            map.get("children")
+                .and_then(|children| find_node_id_with_prefix(children, prefix))
+        }
+        _ => None,
+    }
+}
+
 fn menu_index(msg: &Value, label: &str) -> Option<usize> {
     find_node(&msg["params"]["nodes"], "new_menu")?["options"]
         .as_array()?
@@ -562,9 +580,40 @@ async fn e2e_acp_terminal_flow() {
         .await;
     let done_text = done.to_string();
     assert!(
-        done_text.contains("[terminal term-"),
-        "terminal tool content missing: {done_text}"
+        !done_text.contains("[terminal term-"),
+        "completed tool result should stay folded: {done_text}"
     );
+    let group_id = find_node_id_with_prefix(&done["params"]["nodes"], "tool_group:")
+        .expect("collapsed tool group");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": group_id }
+    }))
+    .await;
+    let opened = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node_id_with_prefix(&msg["params"]["nodes"], "tool_detail:").is_some()
+        })
+        .await;
+    assert!(
+        !opened.to_string().contains("[terminal term-"),
+        "tool result stays folded inside Details: {opened}"
+    );
+    let detail_id = find_node_id_with_prefix(&opened["params"]["nodes"], "tool_detail:")
+        .expect("folded tool detail toggle");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": detail_id }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("[terminal term-")
+    })
+    .await;
 
     let log = fs::read_to_string(&mock_log).unwrap_or_default();
     assert!(
@@ -5374,11 +5423,9 @@ async fn e2e_acp_images_paste_drop_menu_and_agent_images() {
     let final_render = host
         .wait_for(|msg| {
             let keys = image_keys(&msg["params"]["nodes"]);
-            let text = msg.to_string();
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
                 && keys.len() >= 5
-                && text.contains("screenshot ready")
-                && text.contains("Hello from ACP.")
+                && msg.to_string().contains("Hello from ACP.")
                 && find_node(&msg["params"]["nodes"], "send").is_some()
                 && find_node(&msg["params"]["nodes"], "stop").is_none()
         })
