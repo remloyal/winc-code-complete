@@ -168,11 +168,11 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             str_arg(args, "url")
         ),
         "delete_file" => format!(
-            "Delete {}\nThis removes the file from disk immediately; it cannot be undone from the review card and always requires approval.",
+            "Delete {}\nThis deletes the file on disk immediately and records it in the review card, where Undo can restore its saved content; it always requires approval.",
             str_arg(args, "path")
         ),
         "move_file" => format!(
-            "Move {} -> {}\n{}\nThis changes files on disk immediately; it cannot be undone from the review card and always requires approval.",
+            "Move {} -> {}\n{}\nThis changes files on disk immediately and is recorded in the review card, where Undo can revert the move; it always requires approval.",
             str_arg(args, "path"),
             str_arg(args, "to"),
             if args

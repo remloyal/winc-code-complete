@@ -293,6 +293,8 @@ pub struct ChatViewOptions<'a> {
     pub workspace_root: Option<&'a std::path::Path>,
     /// Explicit context window override in tokens (0 = model-name heuristic).
     pub context_window_override: u64,
+    pub tool_details_open: &'a std::collections::HashSet<String>,
+    pub mcp_browser: &'a crate::chat::mcp_browse::McpBrowserState,
 }
 
 
@@ -371,6 +373,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.acp_subagent_open,
             opts.model_label,
             opts.pricing_overrides,
+            opts.tool_details_open,
         )
     };
     let mut children = vec![head];

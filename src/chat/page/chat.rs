@@ -5,12 +5,58 @@ use crate::chat::cost;
 use crate::chat::hunks::hunk_label;
 use crate::chat::session::{extract_first_code_block, ChatMessage, ToolCall};
 use crate::chat::tools;
-use crate::chat::TodoStatus;
+use crate::chat::{EditedFileKind, TodoStatus};
 
 use super::images::message_images_node;
 use super::subagents::acp_subagents_card;
 
-fn tool_call_card(call: &ToolCall) -> Value {
+const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
+const DETAIL_CHUNK_MAX_BYTES: usize = 1800;
+const DETAIL_MAX_CHUNKS: usize = 10;
+
+/// Renders long text as bounded `mono` `text` nodes (respecting Winc's per-node `text` limit
+/// and keeping node count small). Appends a truncation marker when clipped.
+fn chunked_detail_nodes(text: &str) -> Vec<Value> {
+    let mut nodes = Vec::new();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+    let mut total_chars = 0usize;
+    for ch in text.chars() {
+        if nodes.len() >= DETAIL_MAX_CHUNKS {
+            break;
+        }
+        if (buf_chars >= DETAIL_CHUNK_MAX_CHARS || buf.len() >= DETAIL_CHUNK_MAX_BYTES)
+            && !buf.is_empty()
+        {
+            if nodes.len() >= DETAIL_MAX_CHUNKS {
+                break;
+            }
+            nodes.push(json!({ "type": "text", "mono": true, "text": std::mem::take(&mut buf) }));
+            buf_chars = 0;
+            if nodes.len() >= DETAIL_MAX_CHUNKS {
+                break;
+            }
+        }
+        buf.push(ch);
+        buf_chars += 1;
+        total_chars += 1;
+    }
+    if !buf.is_empty() && nodes.len() < DETAIL_MAX_CHUNKS {
+        nodes.push(json!({ "type": "text", "mono": true, "text": buf }));
+    }
+    if text.chars().count() > total_chars {
+        nodes.push(muted_text("… (truncated)"));
+    }
+    nodes
+}
+
+fn tool_call_card(
+    call: &ToolCall,
+    result: Option<&str>,
+    open: bool,
+    detail_key: &str,
+    locale: UiLocale,
+) -> Value {
     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
     let summary = if args.is_object() {
         if tools::is_known_tool(&call.name) {
@@ -32,18 +78,88 @@ fn tool_call_card(call: &ToolCall) -> Value {
         json!({ "text": clip_chars(&call.name, 120), "bold": true }),
     ];
     if !summary.is_empty() {
-        spans.push(json!({ "text": format!("  {summary}"), "dim": true }));
+        spans.push(json!({ "text": format!("  {}", clip_chars(&summary, 140)), "dim": true }));
     }
+    let (details_label, hide_label, toggle_tip, args_label, result_label, running_label) =
+        match locale {
+            UiLocale::En => (
+                "Details",
+                "Hide",
+                "Toggle tool arguments and result preview",
+                "Arguments",
+                "Result",
+                "Running…",
+            ),
+            UiLocale::Zh => (
+                "详情",
+                "收起",
+                "展开或收起工具参数与结果预览",
+                "参数",
+                "结果",
+                "执行中…",
+            ),
+        };
+    let action_id = format!("tool_detail:{detail_key}");
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            { "type": "text", "spans": spans },
+            button(
+                &action_id,
+                if open { hide_label } else { details_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    })];
+
+    if open {
+        let pretty_args = if call.arguments.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                .unwrap_or_else(|| call.arguments.clone())
+        };
+        let mut detail_children = vec![
+            json!({
+                "type": "text",
+                "mono": true,
+                "muted": true,
+                "text": clip_chars(&format!("{} · {}", call.name, call.id), 180)
+            }),
+            muted_text(args_label),
+        ];
+        detail_children.extend(chunked_detail_nodes(&pretty_args));
+        detail_children.push(muted_text(result_label));
+        match result {
+            Some(content) if !content.trim().is_empty() => {
+                detail_children.extend(chunked_detail_nodes(content));
+            }
+            Some(_) => detail_children.push(muted_text(match locale {
+                UiLocale::En => "(empty result)",
+                UiLocale::Zh => "（空结果）",
+            })),
+            None => detail_children.push(muted_text(running_label)),
+        }
+        children.push(json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 4,
+            "children": detail_children
+        }));
+    }
+
     json!({
         "type": "box",
         "style": "rail",
         "gap": 2,
-        "children": [
-            {
-                "type": "text",
-                "spans": spans
-            }
-        ]
+        "children": children
     })
 }
 
@@ -329,6 +445,7 @@ pub(super) fn build_chat(
     acp_subagent_open: Option<usize>,
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
+    tool_details_open: &std::collections::HashSet<String>,
 ) -> Value {
     let current_model = model_label
         .split_once('/')
@@ -501,6 +618,17 @@ pub(super) fn build_chat(
         UiLocale::Zh => "从这条消息创建新对话分支",
     };
 
+    let tool_results: HashMap<&str, &str> = current
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| {
+            message
+                .tool_call_id
+                .as_deref()
+                .map(|id| (id, message.content.as_str()))
+        })
+        .collect();
     for (idx, msg) in current.messages.iter().enumerate() {
         if !search_lower.is_empty() && !message_matches_search(msg, &search_lower) {
             continue;
@@ -565,6 +693,21 @@ pub(super) fn build_chat(
             }
             _ => {
                 if concise_chat && msg.content.trim().is_empty() && !msg.tool_calls.is_empty() {
+                    // Concise mode still exposes compact tool rows + Details toggle so users can
+                    // inspect arguments/results on demand (collapsed by default).
+                    let mut tool_inner = Vec::new();
+                    for (call_idx, call) in msg.tool_calls.iter().enumerate() {
+                        let key = format!("{}:{}:{}", current.id, idx, call_idx);
+                        let result = tool_results.get(call.id.as_str()).copied();
+                        tool_inner.push(tool_call_card(
+                            call,
+                            result,
+                            tool_details_open.contains(&key),
+                            &key,
+                            locale,
+                        ));
+                    }
+                    children.push(json!({ "type": "box", "gap": 4, "children": tool_inner }));
                     continue;
                 }
                 let mut header = vec![muted_text("Winc Complete")];
@@ -636,10 +779,16 @@ pub(super) fn build_chat(
                         inner.push(muted_text(&line));
                     }
                 }
-                if !concise_chat {
-                    for call in &msg.tool_calls {
-                        inner.push(tool_call_card(call));
-                    }
+                for (call_idx, call) in msg.tool_calls.iter().enumerate() {
+                    let key = format!("{}:{}:{}", current.id, idx, call_idx);
+                    let result = tool_results.get(call.id.as_str()).copied();
+                    inner.push(tool_call_card(
+                        call,
+                        result,
+                        tool_details_open.contains(&key),
+                        &key,
+                        locale,
+                    ));
                 }
                 if msg.tool_calls.is_empty() && extract_first_code_block(&msg.content).is_some() {
                     let apply_label = match locale {
@@ -777,60 +926,93 @@ pub(super) fn build_chat(
             UiLocale::En => "Reapply this hunk in the staged file",
             UiLocale::Zh => "重新应用暂存文件中的这一块修改",
         };
+        let undo_file_label = match locale {
+            UiLocale::En => "Undo",
+            UiLocale::Zh => "撤销",
+        };
+        let undo_file_tip = match locale {
+            UiLocale::En => "Revert changes to this file only",
+            UiLocale::Zh => "只撤销此文件的修改",
+        };
         let mut inner = vec![muted_text(title)];
         for (i, file) in edited_paths.iter().enumerate() {
+            let label = match &file.kind {
+                EditedFileKind::Deleted => match locale {
+                    UiLocale::En => format!("Deleted · {}", file.display),
+                    UiLocale::Zh => format!("已删除 · {}", file.display),
+                },
+                EditedFileKind::Moved { from_display, .. } => match locale {
+                    UiLocale::En => format!("Moved {from_display} -> {}", file.display),
+                    UiLocale::Zh => format!("移动 {from_display} -> {}", file.display),
+                },
+                EditedFileKind::Added => match locale {
+                    UiLocale::En => format!("Added · {}", file.display),
+                    UiLocale::Zh => format!("新增 · {}", file.display),
+                },
+                EditedFileKind::Modified => file.display.clone(),
+            };
             inner.push(json!({
                 "type": "box",
                 "direction": "row",
                 "gap": 6,
                 "children": [
-                    { "type": "text", "mono": true, "muted": true, "text": clip_chars(&file.display, 120) },
-                    button(&format!("diff:{i}"), diff_label, false, true, true, diff_label)
+                    { "type": "text", "mono": true, "muted": true, "text": clip_chars(&label, 140) },
+                    button(&format!("diff:{i}"), diff_label, false, true, true, diff_label),
+                    button(
+                        &format!("edit_undo_file:{i}"),
+                        undo_file_label,
+                        false,
+                        true,
+                        true,
+                        undo_file_tip
+                    )
                 ]
             }));
-            for (hunk_idx, hunk) in file.hunks.iter().enumerate().take(12) {
-                let (label, action_id, action_label, action_tip) = if hunk.active {
-                    (
-                        hunk_label(hunk),
-                        format!("undohunk:{i}:{hunk_idx}"),
-                        undo_hunk_label,
-                        undo_hunk_tip,
-                    )
-                } else {
-                    (
-                        format!("↺ {}", hunk_label(hunk)),
-                        format!("redohunk:{i}:{hunk_idx}"),
-                        redo_hunk_label,
-                        redo_hunk_tip,
-                    )
-                };
-                inner.push(json!({
-                    "type": "box",
-                    "direction": "row",
-                    "gap": 4,
-                    "children": [
-                        {
-                            "type": "text",
-                            "mono": true,
-                            "muted": true,
-                            "text": clip_chars(&label, 72)
-                        },
-                        button(
-                            &action_id,
-                            action_label,
-                            false,
-                            true,
-                            true,
-                            action_tip
+            if matches!(file.kind, EditedFileKind::Modified | EditedFileKind::Added) {
+                for (hunk_idx, hunk) in file.hunks.iter().enumerate().take(12) {
+                    let (label, action_id, action_label, action_tip) = if hunk.active {
+                        (
+                            hunk_label(hunk),
+                            format!("undohunk:{i}:{hunk_idx}"),
+                            undo_hunk_label,
+                            undo_hunk_tip,
                         )
-                    ]
-                }));
-            }
-            if file.hunks.len() > 12 {
-                inner.push(muted_text(&format!(
-                    "+{} more hunks",
-                    file.hunks.len() - 12
-                )));
+                    } else {
+                        (
+                            format!("↺ {}", hunk_label(hunk)),
+                            format!("redohunk:{i}:{hunk_idx}"),
+                            redo_hunk_label,
+                            redo_hunk_tip,
+                        )
+                    };
+                    inner.push(json!({
+                        "type": "box",
+                        "direction": "row",
+                        "gap": 4,
+                        "children": [
+                            {
+                                "type": "text",
+                                "mono": true,
+                                "muted": true,
+                                "text": clip_chars(&label, 72)
+                            },
+                            button(
+                                &action_id,
+                                action_label,
+                                false,
+                                true,
+                                true,
+                                action_tip
+                            )
+                        ]
+                    }));
+                }
+                if file.hunks.len() > 12 {
+                    inner.push(muted_text(&format!(
+                        "+{} more hunks",
+                        file.hunks.len() - 12
+                    )));
+                }
             }
         }
         inner.push(json!({
@@ -892,6 +1074,7 @@ pub fn chat_root_node(
     acp_subagent_open: Option<usize>,
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
+    tool_details_open: &std::collections::HashSet<String>,
 ) -> Value {
     build_chat(
         session,
@@ -908,6 +1091,7 @@ pub fn chat_root_node(
         acp_subagent_open,
         model_label,
         pricing_overrides,
+        tool_details_open,
     )
 }
 

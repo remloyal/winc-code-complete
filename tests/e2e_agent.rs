@@ -1585,7 +1585,7 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
                 && text.contains("mcp_refresh")
                 && text.contains("mock")
-                && text.contains("Connected · 4 tool(s) · 1 prompt(s)")
+                && text.contains("Connected · 6 tool(s) · 1 prompt(s)")
                 && text.contains("mcp_toggle:1")
         })
         .await;
@@ -1621,7 +1621,7 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && text.contains("MCP server mock enabled.")
-            && text.contains("Connected · 4 tool(s) · 1 prompt(s)")
+            && text.contains("Connected · 6 tool(s) · 1 prompt(s)")
     })
     .await;
 
@@ -1634,7 +1634,7 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && text.contains("MCP refreshed: 1 server(s), 4 tool(s)")
+            && text.contains("MCP refreshed: 1 server(s), 6 tool(s)")
     })
     .await;
 

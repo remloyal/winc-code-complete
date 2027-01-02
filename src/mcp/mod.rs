@@ -19,6 +19,8 @@ mod tests_config;
 #[cfg(test)]
 mod tests_http;
 #[cfg(test)]
+mod tests_resources;
+#[cfg(test)]
 mod tests_sse;
 #[cfg(test)]
 mod tests_support;
@@ -30,7 +32,7 @@ pub use crate::mcp_oauth::McpOAuthConfig;
 #[allow(unused_imports)]
 pub use client::{
     check_server, connect_servers_report, reconnect, refresh_server_tools, McpConnection,
-    McpConnections, McpPrompt, McpPromptArg, McpTool,
+    McpConnections, McpPrompt, McpPromptArg, McpResource, McpTool,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

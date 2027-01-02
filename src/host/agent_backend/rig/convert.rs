@@ -47,21 +47,33 @@ fn image_attachment_from_rig(image: &Image) -> Option<ImageAttachment> {
 /// Converts Winc model messages into rig messages, preserving tool call ids/names and image
 /// paths so requests round-trip through `prepare_request` unchanged.
 pub(super) fn messages_to_rig(messages: &[ChatMessage]) -> Vec<Arc<Message>> {
-    let mut tool_names: HashMap<&str, &str> = HashMap::new();
+    // Resolve tool names in conversation order so a later turn reusing a call id does not
+    // rewrite the name of an earlier tool result.
+    let mut current_tool_names: HashMap<&str, &str> = HashMap::new();
+    let mut out = Vec::with_capacity(messages.len());
     for message in messages {
         if message.role == "assistant" {
             for call in &message.tool_calls {
-                tool_names.insert(call.id.as_str(), call.name.as_str());
+                current_tool_names.insert(call.id.as_str(), call.name.as_str());
             }
         }
+        let resolved_name = if message.role == "tool" {
+            message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| current_tool_names.get(id).copied())
+        } else {
+            None
+        };
+        out.push(Arc::new(chat_message_to_rig(
+            message,
+            resolved_name,
+        )));
     }
-    messages
-        .iter()
-        .map(|message| Arc::new(chat_message_to_rig(message, &tool_names)))
-        .collect()
+    out
 }
 
-fn chat_message_to_rig(message: &ChatMessage, tool_names: &HashMap<&str, &str>) -> Message {
+fn chat_message_to_rig(message: &ChatMessage, resolved_tool_name: Option<&str>) -> Message {
     match message.role.as_str() {
         "system" => Message::system(message.content.clone()),
         "user" => {
@@ -98,7 +110,7 @@ fn chat_message_to_rig(message: &ChatMessage, tool_names: &HashMap<&str, &str>) 
         }
         "tool" => {
             let id = message.tool_call_id.clone().unwrap_or_default();
-            let name = tool_names.get(id.as_str()).copied().unwrap_or("tool");
+            let name = resolved_tool_name.unwrap_or("tool");
             let result = UserContent::tool_result(
                 CallId::from_wire(id),
                 tool_name(name),
@@ -300,7 +312,45 @@ mod tests {
             fallback_models: Vec::new(),
             max_output_tokens: 0,
             supported_parameters: Vec::new(),
+            prompt_caching: false,
         }
+    }
+
+    #[test]
+    fn repeated_call_ids_resolve_tool_names_by_conversation_order() {
+        let messages = vec![
+            ChatMessage::new("user", "first"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            ChatMessage::tool_result("call_1", "A"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "write_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            ),
+            ChatMessage::tool_result("call_1", "B"),
+        ];
+        let rig_messages = messages_to_rig(&messages);
+        let tool_names: Vec<&str> = rig_messages
+            .iter()
+            .filter_map(|m| match m.as_ref() {
+                Message::User { content } => content.iter().find_map(|c| match c {
+                    UserContent::ToolResult(result) => Some(result.name.as_str()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_names, vec!["read_file", "write_file"]);
     }
 
     #[test]

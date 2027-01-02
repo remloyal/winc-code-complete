@@ -170,12 +170,35 @@ pub struct Conversation {
     /// ACP agent session associated with this conversation, resumed when reopening it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
-    /// Per-conversation agent backend override (`builtin` / `acp`); None uses global config.
+    /// Per-conversation agent backend override (`rig` / `acp`); None uses global config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
     /// Per-conversation ACP agent preset override; None uses global config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// Delegated ACP task cards persisted with the conversation (completed state only on restore).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_tasks: Vec<crate::chat::DelegatedAcpTask>,
+}
+
+impl Conversation {
+    /// Normalizes legacy backend values and restores ACP backend overrides on older saved chats.
+    pub fn normalize_backend_fields(&mut self) {
+        if self.agent_backend.as_deref() == Some("builtin") {
+            self.agent_backend = Some("rig".to_owned());
+        }
+        if self.agent_backend.is_none()
+            && (self.acp_session_id.is_some() || self.acp_agent.is_some())
+        {
+            self.agent_backend = Some("acp".to_owned());
+        }
+        if let Some(preset) = self.acp_agent.as_deref() {
+            let normalized = crate::config::normalize_acp_agent_preset(preset);
+            if normalized != preset {
+                self.acp_agent = Some(normalized.to_owned());
+            }
+        }
+    }
 }
 
 /// Per-tab UI/stream state held in `ChatSession` so switching open tabs restores each

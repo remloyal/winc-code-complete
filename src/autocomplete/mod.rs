@@ -69,16 +69,19 @@ pub enum WorkerEvent {
     },
     AgentFetch {
         tab_id: u64,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     },
     AgentRead {
         tab_id: u64,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     },
     AgentSubagent {
         tab_id: u64,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     },
@@ -92,6 +95,7 @@ pub enum WorkerEvent {
     },
     McpCall {
         tab_id: u64,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     },
@@ -130,8 +134,17 @@ pub enum WorkerEvent {
     /// Agent `search_codebase` tool finished.
     AgentCodebase {
         tab_id: u64,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
+    },
+    /// Background MCP resources/prompts browser request finished.
+    McpBrowserLoaded {
+        tab_id: u64,
+        request_id: u64,
+        server: String,
+        kind: String,
+        result: Result<serde_json::Value, String>,
     },
     Acp {
         tab_id: u64,

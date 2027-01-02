@@ -32,6 +32,34 @@ fn acp_session_known(
             .any(|sub| !sub.session_id.is_empty() && sub.session_id == session)
 }
 
+/// True when a pending permission belongs to `conn` and matches the JSON-RPC request `id`.
+fn acp_permission_matches(pending: &AcpPermission, conn: &Arc<Connection>, id: &Value) -> bool {
+    Arc::ptr_eq(&pending.conn, conn) && &pending.request_id == id
+}
+
+/// Removes and answers as cancelled only the permissions belonging to `conn`.
+pub(super) fn cancel_permissions_for_conn(
+    permissions: &mut Vec<AcpPermission>,
+    conn: &Arc<Connection>,
+) {
+    let mut kept = Vec::with_capacity(permissions.len());
+    let mut cancelled = Vec::new();
+    for pending in permissions.drain(..) {
+        if Arc::ptr_eq(&pending.conn, conn) {
+            cancelled.push(pending);
+        } else {
+            kept.push(pending);
+        }
+    }
+    *permissions = kept;
+    for pending in cancelled {
+        pending.conn.respond(
+            &pending.request_id,
+            Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+        );
+    }
+}
+
 fn acp_validate_session(
     current_session: Option<&str>,
     subagents: &[AcpSubagent],
@@ -211,7 +239,7 @@ impl Engine {
                     .chat
                     .acp_permissions
                     .iter()
-                    .any(|pending| pending.request_id == id)
+                    .any(|pending| acp_permission_matches(pending, &conn, &id))
                 {
                     self.chat.acp_permissions.push(AcpPermission {
                         request_id: id,
@@ -426,7 +454,8 @@ impl Engine {
         self.render_chat_full();
     }
 
-    /// Answers the oldest pending ACP permission request; later requests stay queued.
+    /// Answers the pending ACP permission shown on the approval card (the oldest queued entry);
+    /// later requests stay queued. Each entry responds on its own connection.
     pub(in crate::host) fn answer_acp_permission(&mut self, decision: PermissionDecision) {
         if self.chat.acp_permissions.is_empty() {
             return;
@@ -442,7 +471,11 @@ impl Engine {
         self.render_chat_full();
     }
 
-    pub(in crate::host) fn acp_cancel_request(&mut self, params: &Value) {
+    pub(in crate::host) fn acp_cancel_request(
+        &mut self,
+        conn: &std::sync::Arc<crate::acp::Connection>,
+        params: &Value,
+    ) {
         let Some(request_id) = params.get("requestId") else {
             return;
         };
@@ -450,7 +483,7 @@ impl Engine {
             .chat
             .acp_permissions
             .iter()
-            .position(|pending| &pending.request_id == request_id)
+            .position(|pending| acp_permission_matches(pending, conn, request_id))
         else {
             return;
         };
@@ -462,14 +495,11 @@ impl Engine {
         self.render_chat_full();
     }
 
-    /// Cancels a running ACP turn: answers all pending permissions as cancelled and sends
-    /// `session/cancel`; the agent process stays alive for the next prompt.
+    /// Cancels a running main ACP turn: answers its connection's pending permissions as cancelled
+    /// and sends `session/cancel`; delegated connections' permissions stay intact.
     pub(in crate::host) fn stop_acp_turn(&mut self) {
-        for pending in self.chat.acp_permissions.drain(..) {
-            pending.conn.respond(
-                &pending.request_id,
-                Ok(json!({ "outcome": { "outcome": "cancelled" } })),
-            );
+        if let Some(main_conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) {
+            cancel_permissions_for_conn(&mut self.chat.acp_permissions, &main_conn);
         }
         if let Some(owner) = self.chat.acp.as_ref().map(|rt| rt.conn_id) {
             kill_terminals(owner);
@@ -492,6 +522,55 @@ mod tests {
             session_id: session_id.to_owned(),
             ..Default::default()
         }
+    }
+
+    fn test_connection() -> Arc<Connection> {
+        let launch = crate::acp::Launch {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.to_owned(),
+            args: if cfg!(windows) {
+                vec!["/C".to_owned(), "exit 0".to_owned()]
+            } else {
+                vec!["-c".to_owned(), "exit 0".to_owned()]
+            },
+            env: Vec::new(),
+            raw_args: Vec::new(),
+        };
+        Connection::spawn(&launch, ".", |_| {}).expect("spawn test connection")
+    }
+
+    fn permission(conn: Arc<Connection>, request_id: Value) -> AcpPermission {
+        AcpPermission {
+            request_id,
+            conn,
+            session_id: Some("session".to_owned()),
+            summary: "tool".to_owned(),
+            detail: String::new(),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn permissions_with_same_id_on_different_connections_do_not_collide() {
+        let conn_a = test_connection();
+        let conn_b = test_connection();
+        let id = json!(7);
+        let mut permissions = vec![permission(conn_a.clone(), id.clone())];
+        assert!(!acp_permission_matches(&permissions[0], &conn_b, &id));
+        assert!(acp_permission_matches(&permissions[0], &conn_a, &id));
+        assert!(!acp_permission_matches(&permissions[0], &conn_a, &json!(8)));
+
+        // Same JSON-RPC id from another connection is a distinct pending request.
+        permissions.push(permission(conn_b.clone(), id.clone()));
+        assert_eq!(permissions.len(), 2);
+
+        // Cancelling for one connection leaves the other connection's request queued.
+        cancel_permissions_for_conn(&mut permissions, &conn_a);
+        assert_eq!(permissions.len(), 1);
+        assert!(Arc::ptr_eq(&permissions[0].conn, &conn_b));
+        assert_eq!(permissions[0].request_id, id);
+
+        cancel_permissions_for_conn(&mut permissions, &conn_b);
+        assert!(permissions.is_empty());
     }
 
     #[test]

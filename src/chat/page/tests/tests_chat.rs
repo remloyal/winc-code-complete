@@ -263,9 +263,152 @@ fn concise_chat_hides_thoughts_tool_calls_and_results() {
     opts.concise_chat = true;
     let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(text.contains("Visible assistant answer."), "{text}");
-    assert!(!text.contains("hidden tool name"), "{text}");
+    // Concise mode keeps a compact tool row + Details toggle, with result body collapsed.
+    assert!(text.contains("hidden tool name"), "{text}");
+    assert!(text.contains("tool_detail:"), "{text}");
     assert!(!text.contains("hidden tool result"), "{text}");
     assert!(!text.contains("secret thought text"), "{text}");
     assert!(!text.contains("acp_thought"), "{text}");
     set_acp_view(None);
+}
+
+#[test]
+fn tool_call_details_expand_on_demand_with_args_and_result() {
+    let mut session = sample_session();
+    session.current_mut().messages.push(ChatMessage::assistant_tool_calls(
+        "",
+        vec![
+            ToolCall {
+                id: "call_a".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"src/main.rs"}"#.into(),
+            },
+            ToolCall {
+                id: "call_b".into(),
+                name: "delete_file".into(),
+                arguments: r#"{"path":"old.txt"}"#.into(),
+            },
+        ],
+    ));
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("call_a", "file content body 12345"));
+    let conv_id = session.current().id;
+    // Messages: [0] user, [1] assistant, so assistant index is 1.
+    let msg_idx = session
+        .current()
+        .messages
+        .iter()
+        .position(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    let key0 = format!("{conv_id}:{msg_idx}:0");
+    let key1 = format!("{conv_id}:{msg_idx}:1");
+
+    let mut opts = base_opts("m", UiLocale::En);
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(collapsed.contains(&format!("tool_detail:{key0}")), "{collapsed}");
+    assert!(collapsed.contains(&format!("tool_detail:{key1}")), "{collapsed}");
+    assert!(!collapsed.contains("Arguments"), "{collapsed}");
+    assert!(
+        !collapsed.contains("\\\"path\\\": \\\"src/main.rs\\\""),
+        "{collapsed}"
+    );
+    assert!(!collapsed.contains("Running…"), "{collapsed}");
+    // Non-concise mode still shows the standalone tool result card once.
+    assert_eq!(collapsed.matches("file content body 12345").count(), 1, "{collapsed}");
+
+    // In concise mode the result body is hidden until the detail box is expanded.
+    opts.concise_chat = true;
+    let concise_collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(concise_collapsed.contains(&format!("tool_detail:{key0}")), "{concise_collapsed}");
+    assert!(!concise_collapsed.contains("Arguments"), "{concise_collapsed}");
+    assert!(!concise_collapsed.contains("file content body 12345"), "{concise_collapsed}");
+    assert!(!concise_collapsed.contains("Running…"), "{concise_collapsed}");
+
+    let open = std::collections::HashSet::from([key0.clone()]);
+    opts.tool_details_open = &open;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(expanded.contains("Arguments"), "{expanded}");
+    assert!(
+        expanded.contains("\\\"path\\\": \\\"src/main.rs\\\""),
+        "{expanded}"
+    );
+    assert!(expanded.contains("file content body 12345"), "{expanded}");
+    assert!(expanded.contains("Result"), "{expanded}");
+    assert!(expanded.contains("Hide"), "{expanded}");
+    // Second call is still collapsed and running (no result recorded).
+    assert_eq!(expanded.matches("\"Arguments\"").count(), 1, "{expanded}");
+    assert!(!expanded.contains("Running…"), "{expanded}");
+
+    let both_open = std::collections::HashSet::from([key0, key1]);
+    opts.tool_details_open = &both_open;
+    let both = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(both.contains("Running…"), "{both}");
+
+    // Large payloads are chunked under the 2000-char text node limit and truncated cleanly.
+    let big = "x".repeat(40_000);
+    session.current_mut().messages.push(ChatMessage::tool_result("call_b", &big));
+    let text_with_big = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(text_with_big.contains("truncated"), "{text_with_big}");
+    let node: serde_json::Value = serde_json::from_str(&text_with_big).unwrap();
+    fn assert_text_limits(v: &serde_json::Value) {
+        if v.get("type").and_then(|t| t.as_str()) == Some("text") {
+            if let Some(s) = v.get("text").and_then(|t| t.as_str()) {
+                assert!(s.chars().count() <= 2000, "text node too long: {}", s.len());
+            }
+        }
+        if let Some(arr) = v.get("children").and_then(|c| c.as_array()) {
+            for child in arr {
+                assert_text_limits(child);
+            }
+        }
+    }
+    assert_text_limits(&node);
+}
+
+#[test]
+fn review_card_renders_deleted_and_moved_with_file_undo_only() {
+    let deleted = crate::chat::EditedFile::deleted(
+        "C:/repo/a.txt".into(),
+        "a.txt".into(),
+        "old a\n".into(),
+    );
+    let moved = crate::chat::EditedFile::moved(
+        "C:/repo/old_b.txt".into(),
+        "old_b.txt".into(),
+        "old b\n".into(),
+        "C:/repo/new_b.txt".into(),
+        "new_b.txt".into(),
+        None,
+        "old b\n".into(),
+    );
+    let modified = crate::chat::EditedFile::new(
+        "C:/repo/m.rs".into(),
+        "m.rs".into(),
+        Some("fn a() {}\n".into()),
+        "fn a() {}\nfn b() {}\n".into(),
+    );
+    let edited = vec![deleted, moved, modified];
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.agent_mode = true;
+    opts.edited_paths = &edited;
+    let text = serde_json::to_string(&build_nodes(&sample_session(), &opts)).unwrap();
+    assert!(text.contains("Deleted · a.txt"), "{text}");
+    assert!(text.contains("Moved old_b.txt -&gt; new_b.txt") || text.contains("Moved old_b.txt -> new_b.txt"), "{text}");
+    for i in 0..3 {
+        assert!(text.contains(&format!("edit_undo_file:{i}")), "{text}");
+        assert!(text.contains(&format!("diff:{i}")), "{text}");
+    }
+    // Only the Modified entry (index 2) gets hunk undo/redo buttons.
+    assert!(!text.contains("undohunk:0:"), "{text}");
+    assert!(!text.contains("undohunk:1:"), "{text}");
+    assert!(text.contains("undohunk:2:0"), "{text}");
+    assert!(text.contains("agent_keep"), "{text}");
+    assert!(text.contains("agent_reject"), "{text}");
+
+    opts.locale = UiLocale::Zh;
+    let zh = serde_json::to_string(&build_nodes(&sample_session(), &opts)).unwrap();
+    assert!(zh.contains("已删除"), "{zh}");
+    assert!(zh.contains("edit_undo_file:0"), "{zh}");
 }

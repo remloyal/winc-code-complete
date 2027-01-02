@@ -8,6 +8,8 @@ use crate::{log_debug, log_warn};
 
 use super::{cleanup_terminals, Engine};
 
+use super::permissions::cancel_permissions_for_conn;
+
 fn turn_has_tool_messages(messages: &[crate::chat::session::ChatMessage]) -> bool {
     messages
         .iter()
@@ -32,6 +34,8 @@ impl Engine {
         if !capabilities.load {
             log_warn!("deferred session/load requested but agent does not advertise loadSession");
             self.chat.session.set_current_acp_session_id(None);
+            self.chat.acp_resume_candidate = None;
+            self.chat.acp_deferred_load_seq = None;
             self.chat.acp_prewarm_seq = Some(seq);
             if !self.spawn_acp_session_setup(seq, None) {
                 self.chat.acp_prewarm_seq = None;
@@ -44,8 +48,41 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let previous_messages = self.chat.session.current().messages.clone();
-        let previous_summary = self.chat.session.current().summary.clone();
+        let backup = crate::chat::AcpSessionBackup {
+            session_id: self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone()),
+            conv_acp_session_id: self.chat.session.current().acp_session_id.clone(),
+            modes: self
+                .chat
+                .acp
+                .as_ref()
+                .and_then(|rt| rt.modes.clone()),
+            config_options: self
+                .chat
+                .acp
+                .as_ref()
+                .map(|rt| rt.config_options.clone())
+                .unwrap_or_default(),
+            commands: self
+                .chat
+                .acp
+                .as_ref()
+                .map(|rt| rt.commands.clone())
+                .unwrap_or_default(),
+            usage: self.chat.acp.as_ref().and_then(|rt| rt.usage.clone()),
+            thought: self
+                .chat
+                .acp
+                .as_ref()
+                .map(|rt| rt.thought.clone())
+                .unwrap_or_default(),
+            messages: self.chat.session.current().messages.clone(),
+            summary: self.chat.session.current().summary.clone(),
+            acp_subagents: self.chat.acp_subagents.clone(),
+            acp_subagent_open: self.chat.acp_subagent_open,
+            todo_items: self.chat.todo_items.clone(),
+            acp_plans: self.chat.acp_plans.clone(),
+            acp_compaction: self.chat.acp_compaction.clone(),
+        };
         {
             let conversation = self.chat.session.current_mut();
             conversation.messages.clear();
@@ -56,20 +93,13 @@ impl Engine {
             "Restoring ACP session from saved conversation…",
             "正在从已保存对话恢复 ACP 会话…",
         ));
+        self.chat.acp_subagents.clear();
+        self.chat.acp_subagent_open = None;
         self.chat.todo_items.clear();
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
         if let Some(rt) = self.chat.acp.as_mut() {
-            rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
-                session_id: rt.session_id.clone(),
-                modes: rt.modes.clone(),
-                config_options: rt.config_options.clone(),
-                commands: rt.commands.clone(),
-                usage: rt.usage.clone(),
-                thought: rt.thought.clone(),
-                messages: previous_messages,
-                summary: previous_summary,
-            });
+            rt.reopen_backup = Some(backup);
             rt.session_id = Some(session_id.clone());
             rt.modes = None;
             rt.config_options.clear();
@@ -130,17 +160,23 @@ impl Engine {
                 cwd,
             } => {
                 if self.chat.acp_prewarm_seq != Some(seq) {
-                    return;
-                }
-                if self.chat.acp_pending_prompt.is_some() {
-                    log_debug!("acp deferred session/load skipped: prompt already queued");
-                    self.chat.session.set_current_acp_session_id(None);
-                    if !self.spawn_acp_session_setup(seq, None) {
-                        self.chat.acp_prewarm_seq = None;
+                    let direct_prompt = self.chat.stream_seq == seq
+                        && self.chat.session.streaming
+                        && self.chat.acp_prompt_blocks.is_some();
+                    if !direct_prompt {
+                        return;
                     }
-                } else {
-                    self.acp_start_deferred_load(seq, session_id, cwd);
+                    self.chat.acp_prewarm_seq = Some(seq);
                 }
+                if self.chat.acp_pending_prompt.is_none()
+                    && self.chat.stream_seq == seq
+                    && self.chat.session.streaming
+                {
+                    if let Some(blocks) = self.chat.acp_prompt_blocks.clone() {
+                        self.chat.acp_pending_prompt = Some((seq, blocks));
+                    }
+                }
+                self.acp_start_deferred_load(seq, session_id, cwd);
             }
             AcpEvent::SessionReady {
                 seq,
@@ -192,6 +228,13 @@ impl Engine {
                                 self.finish_chat_error(message);
                                 return;
                             }
+                        }
+                        if self.chat.acp_send_after_stop.is_some()
+                            && !self.chat.session.streaming
+                        {
+                            self.chat.session.notice = None;
+                            self.acp_queue_after_turn(true);
+                            return;
                         }
                         self.chat.session.notice = None;
                     } else if self.chat.session.streaming {
@@ -265,16 +308,36 @@ impl Engine {
     pub(in crate::host) fn acp_stop_watchdog(&mut self) {
         if !self.chat.agent_mode
             || !self.active_acp_backend()
-            || !self.chat.acp_prompt_in_flight
             || self.chat.acp.is_none()
         {
             return;
         }
-        log_warn!("acp stop timed out; force restarting the agent");
-        self.acp_force_restart_after_stop(
-            "ACP agent did not stop — restarted.",
-            "ACP agent 未响应停止——已重启。",
-        );
+        if self.chat.acp_prompt_in_flight {
+            log_warn!("acp stop timed out; force restarting the agent");
+            self.acp_force_restart_after_stop(
+                "ACP agent did not stop — restarted.",
+                "ACP agent 未响应停止——已重启。",
+            );
+            return;
+        }
+        // Stop was requested while no prompt was in flight (for example during session setup):
+        // flush the queued "stop and send" message or keep it as an unsent queue item.
+        if self.chat.acp_send_after_stop.is_some()
+            && self.chat.acp_prewarm_seq.is_none()
+            && !self.chat.session.streaming
+        {
+            let has_session = self
+                .chat
+                .acp
+                .as_ref()
+                .is_some_and(|rt| rt.session_id.is_some());
+            if has_session {
+                self.acp_queue_after_turn(true);
+            } else {
+                self.acp_pause_queue();
+                self.render_chat_full();
+            }
+        }
     }
 
     /// Force-starts a fresh ACP connection/session after Stop failed, resuming the session id
@@ -283,13 +346,18 @@ impl Engine {
         self.chat.acp_prompt_in_flight = false;
         self.chat.acp_stop_sent_at = None;
         self.chat.acp_stop_deadline = None;
+        let send_after_stop = self.chat.acp_send_after_stop.take();
         self.acp_pause_queue();
         self.acp_capture_resume_candidate();
         let resume = self.chat.acp_resume_candidate.take();
         self.chat.session.stop_stream();
         self.chat_reset_acp();
         self.chat.acp_resume_candidate = resume;
+        self.chat.acp_send_after_stop = send_after_stop;
         self.prewarm_acp();
+        if self.chat.acp_prewarm_seq.is_none() && self.chat.acp_send_after_stop.is_some() {
+            self.acp_pause_queue();
+        }
         self.chat.session.notice = Some(self.acp_text(en, zh));
         if self.chat.open {
             self.render_chat_full();
@@ -297,10 +365,35 @@ impl Engine {
     }
 
     fn acp_prompt_done(&mut self, seq: u64, result: Result<Value, AcpError>) {
+        let stopping_for_queue = self.chat.acp_send_after_stop.is_some()
+            && self.chat.acp_stop_sent_at.is_some()
+            && self.chat.acp_prompt_seq == seq;
         if self.chat.acp_prompt_in_flight && self.chat.acp_prompt_seq == seq {
             self.chat.acp_prompt_in_flight = false;
             self.chat.acp_stop_sent_at = None;
             self.chat.acp_stop_deadline = None;
+        }
+        if stopping_for_queue {
+            self.chat.acp_stop_sent_at = None;
+            self.chat.acp_stop_deadline = None;
+            self.chat.acp_prompt_in_flight = false;
+            if result.is_ok() {
+                if let Some(main_conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) {
+                    cancel_permissions_for_conn(&mut self.chat.acp_permissions, &main_conn);
+                }
+                self.chat.session.notice = None;
+                self.acp_queue_after_turn(true);
+            } else {
+                self.acp_pause_queue();
+                self.chat.session.notice = Some(self.acp_text(
+                    "Could not stop the current reply — queued message left unsent.",
+                    "未能停止当前回复——排队消息已保留为未发送。",
+                ));
+                if self.chat.open {
+                    self.render_chat_full();
+                }
+            }
+            return;
         }
         if self.chat.acp_prewarm_seq == Some(seq) {
             self.chat.acp_prewarm_seq = None;
@@ -357,7 +450,9 @@ impl Engine {
         if seq != self.chat.stream_seq || !self.chat.session.streaming {
             return;
         }
-        self.chat.acp_permissions.clear();
+        if let Some(main_conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) {
+            cancel_permissions_for_conn(&mut self.chat.acp_permissions, &main_conn);
+        }
         self.chat.acp_pref_queue.clear();
         if let Some(rt) = self.chat.acp.as_mut() {
             rt.thought.clear();
@@ -565,6 +660,46 @@ impl Engine {
                 } else {
                     None
                 };
+                let pending_user_message = if deferred_seq.is_some() && pending.is_some() {
+                    let prompt_text = pending.as_ref().and_then(|(_, blocks)| {
+                        blocks.iter().rev().find_map(|block| {
+                            matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("text")
+                            )
+                            .then(|| block.get("text").and_then(Value::as_str))
+                            .flatten()
+                            .map(str::to_owned)
+                        })
+                    });
+                    let matches_prompt = |message: &crate::chat::session::ChatMessage| {
+                        prompt_text
+                            .as_deref()
+                            .is_none_or(|text| message.content == text)
+                    };
+                    let current_user = self
+                        .chat
+                        .session
+                        .current()
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == "user" && matches_prompt(message))
+                        .cloned();
+                    let backup_last_user = self
+                        .chat
+                        .acp
+                        .as_ref()
+                        .and_then(|rt| rt.reopen_backup.as_ref())
+                        .and_then(|backup| backup.messages.last())
+                        .filter(|message| message.role == "user")
+                        .cloned();
+                    current_user
+                        .or_else(|| backup_last_user.clone().filter(matches_prompt))
+                        .or(backup_last_user)
+                } else {
+                    None
+                };
                 let ok = result.is_ok();
                 self.acp_reopen_done(session_id, result, true);
                 if let Some(seq) = deferred_seq {
@@ -578,6 +713,26 @@ impl Engine {
                             }
                         }
                         if let Some((pseq, pblocks)) = pending {
+                            if let Some(user_message) = pending_user_message {
+                                let already_present = self
+                                    .chat
+                                    .session
+                                    .current()
+                                    .messages
+                                    .iter()
+                                    .any(|message| {
+                                        message.role == "user"
+                                            && message.content == user_message.content
+                                    });
+                                if !already_present {
+                                    self.chat
+                                        .session
+                                        .current_mut()
+                                        .messages
+                                        .push(user_message);
+                                    self.chat.session.save();
+                                }
+                            }
                             self.chat.stream_seq = pseq;
                             self.chat.session.begin_stream();
                             self.chat.acp_prompt_blocks = Some(pblocks.clone());
@@ -601,6 +756,26 @@ impl Engine {
                         self.chat.acp_prewarm_seq = Some(seq);
                         self.chat.acp_resume_candidate = None;
                         if let Some((pseq, pblocks)) = pending {
+                            if let Some(user_message) = pending_user_message {
+                                let already_present = self
+                                    .chat
+                                    .session
+                                    .current()
+                                    .messages
+                                    .iter()
+                                    .any(|message| {
+                                        message.role == "user"
+                                            && message.content == user_message.content
+                                    });
+                                if !already_present {
+                                    self.chat
+                                        .session
+                                        .current_mut()
+                                        .messages
+                                        .push(user_message);
+                                    self.chat.session.save();
+                                }
+                            }
                             self.chat.stream_seq = pseq;
                             self.chat.session.begin_stream();
                             self.chat.acp_prompt_blocks = Some(pblocks.clone());
@@ -608,6 +783,20 @@ impl Engine {
                         }
                         if !self.spawn_acp_session_setup(seq, None) {
                             self.chat.acp_prewarm_seq = None;
+                            if self
+                                .chat
+                                .acp_pending_prompt
+                                .take()
+                                .is_some_and(|(pseq, _)| {
+                                    pseq == self.chat.stream_seq && self.chat.session.streaming
+                                })
+                            {
+                                let message = self.acp_text(
+                                    "No ACP session is available.",
+                                    "当前没有可用的 ACP 会话。",
+                                );
+                                self.finish_chat_error(message);
+                            }
                         }
                     }
                 }
@@ -672,9 +861,19 @@ impl Engine {
                             rt.thought.clear();
                             rt.reopen_backup = None;
                         }
+                        self.chat.acp_subagents.clear();
+                        self.chat.acp_subagent_open = None;
+                        self.chat.acp_plans.clear();
+                        self.chat.acp_compaction = None;
+                        self.chat.todo_items.clear();
+                        self.chat.acp_pending_prompt = None;
+                        self.chat.acp_deferred_load_seq = None;
+                        self.chat.acp_pref_queue.clear();
                         self.chat
                             .session
                             .set_current_acp_session_id(Some(resolved.clone()));
+                        self.chat.session.save();
+                        self.acp_sync_listed_title(&resolved);
                         let options = self
                             .chat
                             .acp
@@ -703,6 +902,33 @@ impl Engine {
         if start_prewarm {
             self.prewarm_acp();
         }
+    }
+
+    /// Clears the current ACP session binding and prompt/queue state so a retry starts a fresh
+    /// `session/new` on the existing connection without duplicating context in the agent.
+    pub(in crate::host) fn prepare_acp_fresh_session_for_retry(&mut self) {
+        if let Some(rt) = self.chat.acp.as_mut() {
+            rt.session_id = None;
+            rt.modes = None;
+            rt.usage = None;
+            rt.thought.clear();
+            rt.reopen_backup = None;
+        }
+        self.acp_clear_turn_state();
+        self.chat.acp_deferred_load_seq = None;
+        self.chat.acp_resume_candidate = None;
+        self.chat.acp_prompt_blocks = None;
+        self.chat.acp_auth_retry = None;
+        self.chat.acp_subagents.clear();
+        self.chat.acp_subagent_open = None;
+        self.chat.acp_plans.clear();
+        self.chat.acp_compaction = None;
+        self.chat.todo_items.clear();
+        self.chat.acp_queue.clear();
+        self.chat.acp_send_after_stop = None;
+        self.chat.session.set_current_acp_session_id(None);
+        self.chat.session.save();
+        self.sync_acp_view();
     }
 
     /// Applies a `session/load`/`session/resume` result, rolling back on failure.
@@ -752,25 +978,30 @@ impl Engine {
                 }
             }
             Err(err) => {
-                let mut restored_messages = None;
-                let mut restored_summary = None;
+                let backup = self
+                    .chat
+                    .acp
+                    .as_mut()
+                    .and_then(|rt| rt.reopen_backup.take());
                 self.acp_clear_turn_state();
-                if let Some(rt) = self.chat.acp.as_mut() {
-                    if let Some(backup) = rt.reopen_backup.take() {
+                if let Some(backup) = backup {
+                    if let Some(rt) = self.chat.acp.as_mut() {
                         rt.session_id = backup.session_id;
                         rt.modes = backup.modes;
                         rt.config_options = backup.config_options;
                         rt.commands = backup.commands;
                         rt.usage = backup.usage;
                         rt.thought = backup.thought;
-                        restored_messages = Some(backup.messages);
-                        restored_summary = Some(backup.summary);
                     }
-                }
-                if let Some(messages) = restored_messages {
+                    self.chat.acp_subagents = backup.acp_subagents;
+                    self.chat.acp_subagent_open = backup.acp_subagent_open;
+                    self.chat.todo_items = backup.todo_items;
+                    self.chat.acp_plans = backup.acp_plans;
+                    self.chat.acp_compaction = backup.acp_compaction;
                     let conv = self.chat.session.current_mut();
-                    conv.messages = messages;
-                    conv.summary = restored_summary.flatten();
+                    conv.messages = backup.messages;
+                    conv.summary = backup.summary;
+                    conv.acp_session_id = backup.conv_acp_session_id;
                     self.chat.session.save();
                 }
                 self.acp_control_failed(if load { "load" } else { "resume" }, &err);
@@ -1003,7 +1234,7 @@ impl Engine {
             return;
         };
         let stderr = rt.conn.error_output();
-        self.chat.acp_permissions.clear();
+        cancel_permissions_for_conn(&mut self.chat.acp_permissions, &rt.conn);
         self.chat.acp_pref_queue.clear();
         self.chat.acp_prompt_blocks = None;
         self.chat.acp_auth_retry = None;

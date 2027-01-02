@@ -128,7 +128,6 @@ impl Engine {
     }
 
     /// Calls `session/list` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_list_sessions(&mut self, cwd: String, cursor: Option<String>) -> bool {
         let Some((supported, conn)) = self
             .chat
@@ -158,18 +157,15 @@ impl Engine {
     }
 
     /// Calls `session/load` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_load_session(&mut self, session_id: String, cwd: String) -> bool {
         self.acp_reopen_session(session_id, cwd, true)
     }
 
     /// Calls `session/resume` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_resume_session(&mut self, session_id: String, cwd: String) -> bool {
         self.acp_reopen_session(session_id, cwd, false)
     }
 
-    #[allow(dead_code)]
     fn acp_reopen_session(&mut self, session_id: String, cwd: String, load: bool) -> bool {
         let Some((supported, conn, capabilities, old_session)) = self.chat.acp.as_ref().map(|rt| {
             (
@@ -207,8 +203,22 @@ impl Engine {
         } else {
             Vec::new()
         };
-        let previous_messages = self.chat.session.current().messages.clone();
-        let previous_summary = self.chat.session.current().summary.clone();
+        let backup = self.chat.acp.as_ref().map(|rt| crate::chat::AcpSessionBackup {
+            session_id: rt.session_id.clone(),
+            conv_acp_session_id: self.chat.session.current().acp_session_id.clone(),
+            modes: rt.modes.clone(),
+            config_options: rt.config_options.clone(),
+            commands: rt.commands.clone(),
+            usage: rt.usage.clone(),
+            thought: rt.thought.clone(),
+            messages: self.chat.session.current().messages.clone(),
+            summary: self.chat.session.current().summary.clone(),
+            acp_subagents: self.chat.acp_subagents.clone(),
+            acp_subagent_open: self.chat.acp_subagent_open,
+            todo_items: self.chat.todo_items.clone(),
+            acp_plans: self.chat.acp_plans.clone(),
+            acp_compaction: self.chat.acp_compaction.clone(),
+        });
         self.acp_clear_turn_state();
         self.chat.acp_subagents.clear();
         self.chat.acp_subagent_open = None;
@@ -216,17 +226,8 @@ impl Engine {
         self.chat.acp_plans.clear();
         self.chat.acp_compaction = None;
         self.chat.session.clear_current();
-        if let Some(rt) = self.chat.acp.as_mut() {
-            rt.reopen_backup = Some(crate::chat::AcpSessionBackup {
-                session_id: rt.session_id.clone(),
-                modes: rt.modes.clone(),
-                config_options: rt.config_options.clone(),
-                commands: rt.commands.clone(),
-                usage: rt.usage.clone(),
-                thought: rt.thought.clone(),
-                messages: previous_messages,
-                summary: previous_summary,
-            });
+        if let (Some(rt), Some(backup)) = (self.chat.acp.as_mut(), backup) {
+            rt.reopen_backup = Some(backup);
             rt.session_id = Some(session_id.clone());
             rt.modes = None;
             rt.config_options.clear();
@@ -282,7 +283,6 @@ impl Engine {
     }
 
     /// Calls `session/close` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_close_session(&mut self, session_id: String) -> bool {
         let Some((supported, conn)) = self
             .chat
@@ -312,7 +312,6 @@ impl Engine {
     }
 
     /// Calls `session/delete` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_delete_session(&mut self, session_id: String) -> bool {
         let Some((supported, conn)) = self
             .chat
@@ -342,7 +341,6 @@ impl Engine {
     }
 
     /// Calls experimental `session/fork` when the agent advertises the capability.
-    #[allow(dead_code)]
     pub fn acp_fork_session(&mut self, session_id: String, cwd: String) -> bool {
         let Some((supported, conn, capabilities)) = self
             .chat
@@ -388,7 +386,6 @@ impl Engine {
     }
 
     /// Calls `authenticate` for one of the sign-in methods of `initialize`.
-    #[allow(dead_code)]
     pub fn acp_authenticate(&mut self, method_id: String) -> bool {
         let Some(conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) else {
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");

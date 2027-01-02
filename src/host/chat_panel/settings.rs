@@ -30,6 +30,15 @@ impl Engine {
                 "roles" => agent.roles = parse_roles(value),
                 "command" => agent.command = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                 "init" => agent.init_command = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                "model" => agent.model = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                "mode" => agent.mode = (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                "options" => {
+                    if trimmed.is_empty() {
+                        agent.config_options.clear();
+                    } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(value) {
+                        agent.config_options = map.into_iter().collect();
+                    }
+                }
                 _ => {}
             }
             return;

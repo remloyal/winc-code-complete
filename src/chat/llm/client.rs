@@ -308,7 +308,7 @@ impl ChatClient {
             } else {
                 None
             };
-            let mut turn = crate::chat::anthropic::stream_messages(
+            let mut turn = crate::chat::anthropic::stream_messages_with_caching(
                 &self.http,
                 &cfg.base_url,
                 model,
@@ -317,6 +317,7 @@ impl ChatClient {
                 tools,
                 max_tokens,
                 reasoning_effort,
+                cfg.prompt_caching,
                 on_delta,
             )
             .await?;

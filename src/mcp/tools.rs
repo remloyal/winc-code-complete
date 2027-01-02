@@ -228,7 +228,7 @@ pub fn format_tool_result(value: &Value) -> Result<String, String> {
     }
 }
 
-fn capability_present(capabilities: &Value, key: &str) -> bool {
+pub(super) fn capability_present(capabilities: &Value, key: &str) -> bool {
     match capabilities.get(key) {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(_) => true,

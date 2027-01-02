@@ -44,6 +44,7 @@ impl ChatSession {
                 acp_session_id: None,
                 agent_backend: None,
                 acp_agent: None,
+                delegated_tasks: Vec::new(),
             },
         );
         self.next_id += 1;
@@ -262,6 +263,7 @@ impl ChatSession {
                 acp_session_id: None,
                 agent_backend,
                 acp_agent,
+                delegated_tasks: Vec::new(),
             },
         );
         self.active = 0;
@@ -300,16 +302,13 @@ impl ChatSession {
             if conv.updated_at == 0 {
                 conv.updated_at = unix_millis();
             }
-            if conv.messages.len() > MAX_STORED_MESSAGES {
-                let drop = conv.messages.len() - MAX_STORED_MESSAGES;
-                conv.messages.drain(0..drop);
-            }
+            conv.normalize_backend_fields();
+            super::turn::trim_stored_messages(&mut conv.messages, MAX_STORED_MESSAGES);
             conv.id = self.next_id;
             self.next_id += 1;
             conv.pinned = false;
             conv.acp_session_id = None;
-            conv.agent_backend = None;
-            conv.acp_agent = None;
+            conv.delegated_tasks.clear();
             imported.push(conv);
         }
         if imported.is_empty() {

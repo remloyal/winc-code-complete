@@ -19,15 +19,18 @@ impl Engine {
         }
         let tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
+        let seq = self.chat.stream_seq;
         let call_id = call.id.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let result = crate::chat::fetch::fetch_url(&url).await;
             let _ = tx.send(WorkerEvent::AgentFetch {
                 tab_id,
+                seq,
                 call_id,
                 result,
             });
         });
+        self.chat.tool_abort_handles.push(handle.abort_handle());
     }
 
     pub(super) fn execute_subagent_tool(&mut self, call: ToolCall, args: Value) {
@@ -57,6 +60,7 @@ impl Engine {
                         sent_at: Instant::now(),
                         tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentSubagentGetSecret {
+                            seq: self.chat.stream_seq,
                             call_id: call.id.clone(),
                             cfg,
                             task,
@@ -66,12 +70,16 @@ impl Engine {
                 );
                 self.rpc.get_secret(id, &key_name);
             }
-            None => self.spawn_subagent_task(call.id.clone(), cfg, String::new(), task, max_steps),
+            None => {
+                let seq = self.chat.stream_seq;
+                self.spawn_subagent_task(seq, call.id.clone(), cfg, String::new(), task, max_steps);
+            }
         }
     }
 
     pub(super) fn spawn_subagent_task(
         &mut self,
+        seq: u64,
         call_id: String,
         cfg: ChatModelConfig,
         key: String,
@@ -87,7 +95,7 @@ impl Engine {
         let workspace_root = self.workspace_root.clone();
         let tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let result = run_subagent_loop(
                 client,
                 cfg,
@@ -100,10 +108,12 @@ impl Engine {
             .await;
             let _ = tx.send(WorkerEvent::AgentSubagent {
                 tab_id,
+                seq,
                 call_id,
                 result,
             });
         });
+        self.chat.tool_abort_handles.push(handle.abort_handle());
     }
 
     pub(super) fn execute_todo_tool(&mut self, call: ToolCall, args: Value) {
@@ -226,8 +236,9 @@ impl Engine {
         if let (Some(cfg), Some(index)) = (self.embedding_config(), self.embeddings_index.clone()) {
             let tx = self.worker_tx.clone();
             let tab_id = self.active_tab_id;
+            let seq = self.chat.stream_seq;
             let call_id = call.id.clone();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let result = async {
                     let client = reqwest::Client::builder()
                         .connect_timeout(Duration::from_secs(10))
@@ -252,10 +263,12 @@ impl Engine {
                 .await;
                 let _ = tx.send(WorkerEvent::AgentCodebase {
                     tab_id,
+                    seq,
                     call_id,
                     result,
                 });
             });
+            self.chat.tool_abort_handles.push(handle.abort_handle());
             return;
         }
         // Lexical fallback when no embedding index is configured.
@@ -305,6 +318,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 tab_id: self.active_tab_id,
                 request: PendingRpcRequest::EditorCommand {
+                        seq: self.chat.stream_seq,
                     call_id: call.id.clone(),
                     command: command.clone(),
                 },
@@ -338,6 +352,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 tab_id: self.active_tab_id,
                 request: PendingRpcRequest::EditorKeys {
+                        seq: self.chat.stream_seq,
                     call_id: call.id.clone(),
                     keys: keys.clone(),
                 },
@@ -380,6 +395,7 @@ impl Engine {
                         sent_at: Instant::now(),
                         tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentSymbols {
+                            seq: self.chat.stream_seq,
                             call_id: call.id.clone(),
                         },
                     },
@@ -452,6 +468,7 @@ impl Engine {
                         sent_at: Instant::now(),
                         tab_id: self.active_tab_id,
                         request: PendingRpcRequest::AgentLsp {
+                            seq: self.chat.stream_seq,
                             call_id: call.id.clone(),
                             kind,
                         },

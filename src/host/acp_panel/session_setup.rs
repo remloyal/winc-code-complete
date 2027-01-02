@@ -24,6 +24,84 @@ pub(in crate::host) fn acp_setup_timeout() -> Duration {
         .unwrap_or(ACP_SETUP_TIMEOUT)
 }
 
+/// Checks whether `program` (a bare name looked up on `path_var`, or an explicit path) exists.
+fn program_exists_in_path(program: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return std::path::Path::new(trimmed).is_file();
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    let mut names = vec![trimmed.to_owned()];
+    if cfg!(windows) {
+        let exts = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        for ext in exts.split(';').map(str::trim).filter(|ext| !ext.is_empty()) {
+            names.push(format!("{trimmed}{ext}"));
+        }
+    }
+    std::env::split_paths(path_var).any(|dir| {
+        names
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    })
+}
+
+/// Returns the first program token when it is an external binary that is not on `PATH`.
+fn missing_command_program(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let first = crate::acp::parse_command_line(command).into_iter().next()?;
+    // Shell builtins run inside `cmd`/`sh` without an executable on PATH.
+    const BUILTINS: [&str; 12] = [
+        "echo", "cd", "dir", "set", "call", "type", "cls", "ver", "exit", "true", ":", "export",
+    ];
+    let base = first.rsplit(['/', '\\']).next().unwrap_or(first.as_str());
+    if BUILTINS.iter().any(|name| name.eq_ignore_ascii_case(base)) {
+        return None;
+    }
+    (!program_exists_in_path(&first, path_var)).then_some(first)
+}
+
+fn acp_missing_executable_message(
+    locale: UiLocale,
+    program: &str,
+    display_line: &str,
+    preset: &str,
+) -> String {
+    match locale {
+        UiLocale::En => {
+            let hint = if preset != "custom" && !preset.trim().is_empty() {
+                format!(
+                    "Executable '{program}' not found on PATH — install it or choose another ACP agent (preset `{preset}`) / set acpCommand to a custom command."
+                )
+            } else {
+                format!(
+                    "Executable '{program}' not found on PATH — install it or choose another ACP agent / set acpCommand to a valid command."
+                )
+            };
+            format!("{hint}\nCommand: {display_line}")
+        }
+        UiLocale::Zh => {
+            let hint = if preset != "custom" && !preset.trim().is_empty() {
+                format!(
+                    "未在 PATH 中找到可执行文件 '{program}'——请先安装它、改用其他 ACP agent（当前预设 `{preset}`），或在插件设置中配置 acpCommand。"
+                )
+            } else {
+                format!(
+                    "未在 PATH 中找到可执行文件 '{program}'——请先安装它、改用其他 ACP agent，或在插件设置中配置正确的 acpCommand。"
+                )
+            };
+            format!("{hint}\n命令：{display_line}")
+        }
+    }
+}
+
 fn filter_acp_prompt_blocks(
     blocks: Vec<Value>,
     capabilities: &crate::acp::Capabilities,
@@ -389,10 +467,18 @@ impl Engine {
     fn acp_setup_failed(&mut self, is_prompt: bool, message: String) {
         if is_prompt {
             self.chat.acp_prompt_blocks = None;
+            self.chat.acp_pending_prompt = None;
             self.finish_chat_error(message);
         } else {
             self.chat.acp_prewarm_seq = None;
-            self.chat.acp_pending_prompt = None;
+            let pending = self.chat.acp_pending_prompt.take();
+            self.acp_pause_queue();
+            if pending.is_some_and(|(pseq, _)| {
+                pseq == self.chat.stream_seq && self.chat.session.streaming
+            }) {
+                self.finish_chat_error(message);
+                return;
+            }
             self.chat.session.notice = Some(message);
             if self.chat.open {
                 self.render_chat_full();
@@ -475,6 +561,25 @@ impl Engine {
             };
             let mut launch = launch;
             launch.env.extend(acp_config.acp_environment());
+            if launch_line.is_none() {
+                if let Some(missing) = missing_command_program(
+                    &command,
+                    std::env::var_os("PATH").as_deref(),
+                ) {
+                    log_warn!(
+                        "acp executable not found on PATH: {missing} ({})",
+                        acp_config.acp_agent
+                    );
+                    let message = acp_missing_executable_message(
+                        self.locale,
+                        &missing,
+                        &command,
+                        &acp_config.acp_agent,
+                    );
+                    self.acp_setup_failed(is_prompt, message);
+                    return false;
+                }
+            }
             let display_line = launch_line.unwrap_or_else(|| command.clone());
             let (command, launch, display_line) = (command, launch, display_line);
             let mcp_servers = self.acp_workspace_mcp_servers();
@@ -504,11 +609,23 @@ impl Engine {
                 Ok(conn) => conn,
                 Err(err) => {
                     log_warn!("acp spawn failed: {}", err);
-                    let message = match self.locale {
-                        UiLocale::En => {
-                            format!("Could not start ACP agent `{display_line}`: {err}")
+                    let message = if err.kind() == std::io::ErrorKind::NotFound {
+                        format!(
+                            "{}\n({err})",
+                            acp_missing_executable_message(
+                                self.locale,
+                                &launch.program,
+                                &display_line,
+                                &acp_config.acp_agent,
+                            )
+                        )
+                    } else {
+                        match self.locale {
+                            UiLocale::En => {
+                                format!("Could not start ACP agent `{display_line}`: {err}")
+                            }
+                            UiLocale::Zh => format!("无法启动 ACP agent `{display_line}`：{err}"),
                         }
-                        UiLocale::Zh => format!("无法启动 ACP agent `{display_line}`：{err}"),
                     };
                     self.acp_setup_failed(is_prompt, message);
                     return false;
@@ -597,7 +714,7 @@ impl Engine {
                         auth_methods: auth_methods.clone(),
                     },
                 });
-                if blocks.is_none() && !capabilities.resume && capabilities.load {
+                if !capabilities.resume && capabilities.load {
                     if let Some(candidate) = resume_candidate
                         .as_ref()
                         .filter(|candidate| !candidate.session_id.trim().is_empty())
@@ -664,7 +781,7 @@ impl Engine {
                 .acp_resume_candidate
                 .take()
                 .or_else(|| self.stored_resume_candidate());
-            if blocks.is_none() && !capabilities.resume && capabilities.load {
+            if !capabilities.resume && capabilities.load {
                 if let Some(candidate) = resume
                     .as_ref()
                     .filter(|candidate| !candidate.session_id.trim().is_empty())
@@ -804,8 +921,50 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::filter_acp_prompt_blocks;
+    use super::{
+        acp_missing_executable_message, filter_acp_prompt_blocks, missing_command_program,
+    };
+    use crate::i18n::UiLocale;
     use serde_json::json;
+
+    #[test]
+    fn missing_command_program_detects_uninstalled_binary() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "winc_acp_missing_bin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&empty_dir);
+        let path = std::env::join_paths([&empty_dir]).unwrap();
+
+        let missing = missing_command_program("mi acp", Some(path.as_os_str()));
+        assert_eq!(missing.as_deref(), Some("mi"));
+
+        // Shell builtins and explicit existing executables are not reported as missing.
+        assert!(missing_command_program("echo hi", Some(path.as_os_str())).is_none());
+        let exe = std::env::current_exe().unwrap();
+        let existing_cmd = format!("\"{}\" --version", exe.display());
+        assert!(
+            missing_command_program(&existing_cmd, Some(path.as_os_str())).is_none(),
+            "explicit existing executable path should pass"
+        );
+
+        let en = acp_missing_executable_message(UiLocale::En, "mi", "mi acp", "mi");
+        assert!(en.contains("Executable 'mi' not found on PATH"), "{en}");
+        assert!(en.contains("acpCommand"), "{en}");
+        assert!(en.contains("preset `mi`"), "{en}");
+        assert!(en.contains("Command: mi acp"), "{en}");
+
+        let en_custom = acp_missing_executable_message(UiLocale::En, "mi", "mi acp", "custom");
+        assert!(en_custom.contains("Executable 'mi' not found on PATH"));
+        assert!(!en_custom.contains("preset"));
+
+        let zh = acp_missing_executable_message(UiLocale::Zh, "mi", "mi acp", "mi");
+        assert!(zh.contains("未在 PATH 中找到可执行文件 'mi'"), "{zh}");
+        assert!(zh.contains("acpCommand"), "{zh}");
+        assert!(zh.contains("命令：mi acp"), "{zh}");
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
 
     #[test]
     fn converts_resource_blocks_to_text_without_embedded_context() {

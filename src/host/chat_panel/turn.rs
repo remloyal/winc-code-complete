@@ -347,45 +347,13 @@ impl Engine {
             notice
         };
         let acp_backend = acp_backend_active(self);
-        if !acp_backend {
-            if let Some(model) = self.active_saved_model_profile() {
-                let has_images = !self.chat.session.attached_images.is_empty();
-                if has_images && !model.input_image {
-                    self.chat.session.last_error = Some(match self.locale {
-                        UiLocale::En => {
-                            "The active model does not support image input. Enable \"Image\" for this model in panel settings or remove the attached image.".to_owned()
-                        }
-                        UiLocale::Zh => {
-                            "当前模型不支持图片输入。请在面板设置中为该模型勾选“图片”，或移除附加的图片。".to_owned()
-                        }
-                    });
-                    self.render_chat_full();
-                    return;
-                }
-                if !model.input_text && !has_images {
-                    self.chat.session.last_error = Some(match self.locale {
-                        UiLocale::En => {
-                            "The active model does not support text input; attach an image instead."
-                                .to_owned()
-                        }
-                        UiLocale::Zh => "当前模型不支持文本输入，请附加图片后再发送。".to_owned(),
-                    });
-                    self.render_chat_full();
-                    return;
-                }
-            }
-            if self.chat.agent_mode && !self.config.supports_tools() {
-                self.chat.session.last_error = Some(match self.locale {
-                    UiLocale::En => {
-                        "The active model does not advertise tool support (supported_parameters lacks \"tools\"). Switch to Chat mode or choose another model.".to_owned()
-                    }
-                    UiLocale::Zh => {
-                        "当前模型的 supported_parameters 未声明 \"tools\"，不支持 Agent 工具调用。请切换到 Chat 模式或更换模型。".to_owned()
-                    }
-                });
-                self.render_chat_full();
-                return;
-            }
+        if !acp_backend
+            && !self.validate_turn_model_support(
+                !self.chat.session.attached_images.is_empty(),
+                self.chat.agent_mode,
+            )
+        {
+            return;
         }
         let custom_commands = commands::load_commands(self.workspace_root.as_deref());
         self.chat.session.custom_commands =
@@ -420,6 +388,7 @@ impl Engine {
             });
         }
         if !acp_backend
+            && !acp_command
             && self.chat.agent_mode
             && self.intercept_route_suggestion(&expanded, &context, turn_target)
         {
@@ -443,5 +412,52 @@ impl Engine {
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
         start_active_turn(self, seq);
+    }
+
+    /// Shared model capability check used by both new turns and retries (checked before
+    /// mutating stored history). Sets localized error and renders when unsupported.
+    pub(in crate::host) fn validate_turn_model_support(
+        &mut self,
+        has_images: bool,
+        require_tools: bool,
+    ) -> bool {
+        if let Some(model) = self.active_saved_model_profile() {
+            if has_images && !model.input_image {
+                self.chat.session.last_error = Some(match self.locale {
+                    UiLocale::En => {
+                        "The active model does not support image input. Enable \"Image\" for this model in panel settings or remove the attached image.".to_owned()
+                    }
+                    UiLocale::Zh => {
+                        "当前模型不支持图片输入。请在面板设置中为该模型勾选“图片”，或移除附加的图片。".to_owned()
+                    }
+                });
+                self.render_chat_full();
+                return false;
+            }
+            if !model.input_text && !has_images {
+                self.chat.session.last_error = Some(match self.locale {
+                    UiLocale::En => {
+                        "The active model does not support text input; attach an image instead."
+                            .to_owned()
+                    }
+                    UiLocale::Zh => "当前模型不支持文本输入，请附加图片后再发送。".to_owned(),
+                });
+                self.render_chat_full();
+                return false;
+            }
+        }
+        if require_tools && !self.config.supports_tools() {
+            self.chat.session.last_error = Some(match self.locale {
+                UiLocale::En => {
+                    "The active model does not advertise tool support (supported_parameters lacks \"tools\"). Switch to Chat mode or choose another model.".to_owned()
+                }
+                UiLocale::Zh => {
+                    "当前模型的 supported_parameters 未声明 \"tools\"，不支持 Agent 工具调用。请切换到 Chat 模式或更换模型。".to_owned()
+                }
+            });
+            self.render_chat_full();
+            return false;
+        }
+        true
     }
 }

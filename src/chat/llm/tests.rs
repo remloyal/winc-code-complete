@@ -426,6 +426,71 @@ fn resolves_chat_model_config_from_settings_and_roles() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[tokio::test]
+async fn anthropic_chat_stream_respects_prompt_caching_flag() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let body = json!({
+            "content": [{ "type": "text", "text": "Hi" }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 2
+            }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(response.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+        request
+    });
+    let base = PluginConfig::from_settings(&json!({
+        "provider": "anthropic",
+        "baseUrl": format!("http://{addr}"),
+        "chatModel": "claude-sonnet-4",
+        "promptCaching": true
+    }));
+    let cfg = ChatModelConfig::resolve(&base);
+    assert!(cfg.prompt_caching);
+    let client = ChatClient::new().unwrap();
+    let messages = vec![
+        crate::chat::session::ChatMessage::new("system", "sys"),
+        crate::chat::session::ChatMessage::new("user", "hi"),
+    ];
+    let mut deltas = String::new();
+    let turn = client
+        .chat_stream(&cfg, "test-key", &messages, None, None, |delta| {
+            deltas.push_str(delta)
+        })
+        .await
+        .unwrap();
+    let request = handle.await.unwrap();
+    assert!(
+        request.contains("\"cache_control\":{\"type\":\"ephemeral\"}"),
+        "{request}"
+    );
+    assert!(request.contains("\"system\":[{"), "{request}");
+    assert!(
+        request.matches("\"cache_control\":{\"type\":\"ephemeral\"}").count() >= 2,
+        "expected system + last-message cache breakpoints: {request}"
+    );
+    assert_eq!(turn.content, "Hi");
+    assert_eq!(deltas, "");
+    let usage = turn.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 18);
+    assert_eq!(usage.completion_tokens, 4);
+    assert_eq!(usage.cache_hit_tokens, 6);
+    assert_eq!(usage.cache_miss_tokens, 12);
+}
+
 #[test]
 fn accumulates_streamed_tool_call_deltas() {
     let mut state = StreamState::default();

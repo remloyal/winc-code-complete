@@ -54,7 +54,7 @@ pub fn run_mock_server() {
                         .get("protocolVersion")
                         .and_then(Value::as_str)
                         .unwrap_or("2024-11-05"),
-                    "capabilities": { "tools": {}, "prompts": {} },
+                    "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
                     "serverInfo": { "name": "winc-mcp-mock", "version": "1.0.0" }
                 }
             }),
@@ -158,6 +158,58 @@ pub fn run_mock_server() {
                                     "type": "text",
                                     "text": format!("Hello, {who}!")
                                 }
+                            }]
+                        }
+                    })
+                }
+            }
+            "resources/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": "mock://readme",
+                            "name": "Mock README",
+                            "description": "README resource served by the mock MCP server",
+                            "mimeType": "text/markdown"
+                        },
+                        {
+                            "uri": "mock://notes",
+                            "name": "Mock notes",
+                            "description": "Plain-text notes resource",
+                            "mimeType": "text/plain"
+                        }
+                    ]
+                }
+            }),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let (mime, text) = match uri {
+                    "mock://readme" => (
+                        "text/markdown",
+                        "# Mock README\n\nThis resource comes from the mock MCP server.".to_owned(),
+                    ),
+                    "mock://notes" => {
+                        ("text/plain", "Mock notes resource body.".to_owned())
+                    }
+                    _ => ("", String::new()),
+                };
+                if mime.is_empty() {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown resource: {uri}") }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": mime,
+                                "text": text
                             }]
                         }
                     })

@@ -2068,47 +2068,31 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let loaded = host
         .wait_for(|msg| {
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && msg.to_string().contains("ACP session loaded.")
+                && msg.to_string().contains("ACP session resumed.")
                 && menu_index(msg, "Close current ACP session").is_some()
-                && msg.to_string().contains("Previous question")
-                && msg.to_string().contains("Replayed session.")
         })
         .await;
     let loaded_text = loaded.to_string();
     assert!(
         !loaded_text.contains("ACP usage:"),
-        "usage should reset after session/load: {loaded}"
+        "usage should reset after session/resume: {loaded}"
     );
-    assert!(
-        loaded_text.contains("Replayed session."),
-        "session/load replay updates should be kept: {loaded}"
-    );
-    let user_at = loaded_text
-        .find("Previous question")
-        .expect("session/load replayed user message");
-    let reply_at = loaded_text
-        .find("Replayed session.")
-        .expect("session/load replayed agent reply");
-    assert!(
-        user_at < reply_at,
-        "replayed user message should precede the reply: {loaded}"
-    );
-    let log = wait_log(&mock_log, &["session/load:"]).await;
-    let load_line = log
+    let log = wait_log(&mock_log, &["session/resume:"]).await;
+    let resume_line = log
         .lines()
-        .find(|line| line.starts_with("session/load: "))
-        .expect("session/load log");
-    let load_params: Value =
-        serde_json::from_str(load_line.trim_start_matches("session/load: ")).unwrap();
+        .find(|line| line.starts_with("session/resume: "))
+        .expect("session/resume log");
+    let resume_params: Value =
+        serde_json::from_str(resume_line.trim_start_matches("session/resume: ")).unwrap();
     assert_eq!(
-        load_params["mcpServers"].as_array().map(Vec::len),
+        resume_params["mcpServers"].as_array().map(Vec::len),
         Some(3),
-        "session/load should filter MCP servers by agent capabilities: {load_params}"
+        "session/resume should filter MCP servers by agent capabilities: {resume_params}"
     );
     assert_eq!(
-        load_params["additionalDirectories"],
+        resume_params["additionalDirectories"],
         json!([root.join("extra").to_string_lossy()]),
-        "session/load should include extra workspace folders: {load_params}"
+        "session/resume should include extra workspace folders: {resume_params}"
     );
 
     let index = menu_index(&loaded, "Close current ACP session").unwrap();
@@ -2136,7 +2120,7 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let loaded = host
         .wait_for(|msg| {
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && msg.to_string().contains("ACP session loaded.")
+                && msg.to_string().contains("ACP session resumed.")
                 && menu_index(msg, "Delete current ACP session").is_some()
         })
         .await;
@@ -2174,7 +2158,7 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
     let log = fs::read_to_string(&mock_log).unwrap_or_default();
     for needle in [
         "session/list:",
-        "session/load:",
+        "session/resume:",
         "session/close:",
         "session/delete:",
         "authenticate:",
@@ -4825,23 +4809,21 @@ async fn e2e_acp_searchable_session_picker_loads_selected() {
             let nodes = &msg["params"]["nodes"];
             let text = msg.to_string();
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
-                && text.contains("ACP session loaded.")
-                && text.contains("Previous question")
-                && text.contains("Replayed session.")
+                && text.contains("ACP session resumed.")
                 && text.contains("Beta Session")
                 && find_node(nodes, "acp_session_popup").is_none()
         })
         .await;
     assert!(
         loaded.to_string().contains("Beta Session"),
-        "loaded session title should be applied: {loaded}"
+        "resumed session title should be applied: {loaded}"
     );
-    let log = wait_log(&mock_log, &["session/load:", "mock-session-2"]).await;
+    let log = wait_log(&mock_log, &["session/resume:", "mock-session-2"]).await;
     assert!(
         log.lines()
-            .filter(|line| line.starts_with("session/load:"))
+            .filter(|line| line.starts_with("session/resume:"))
             .any(|line| line.contains("mock-session-2")),
-        "session/load should receive the picked session id: {log}"
+        "session/resume should receive the picked session id: {log}"
     );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))

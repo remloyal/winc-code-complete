@@ -29,19 +29,83 @@ pub struct McpTool {
 }
 
 /// Argument accepted by an MCP prompt template (`prompts/list`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpPromptArg {
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub required: bool,
 }
 
 /// Prompt template advertised by an MCP server (`prompts/list`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpPrompt {
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub arguments: Vec<McpPromptArg>,
+}
+
+/// One MCP resource entry advertised by `resources/list`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+/// Maximum bytes of text returned by [`McpConnection::read_resource`].
+const MAX_RESOURCE_TEXT_BYTES: usize = 128 * 1024;
+
+fn format_resource_read_for_display(result: &Value) -> String {
+    let contents = result.get("contents").and_then(Value::as_array);
+    let count = contents.map(Vec::len).unwrap_or(0);
+    let mut parts = Vec::new();
+    if let Some(items) = contents {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+                if count > 1 && !uri.is_empty() {
+                    parts.push(format!("--- {uri} ---\n{text}"));
+                } else {
+                    parts.push(text.to_owned());
+                }
+            } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
+                let mime = item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
+                parts.push(format!(
+                    "[binary blob mimeType={mime}, {} base64 chars]",
+                    blob.len()
+                ));
+            }
+        }
+    }
+    let mut text = if parts.is_empty() {
+        if contents.is_some_and(Vec::is_empty) {
+            "(empty resource)".to_owned()
+        } else {
+            pretty_json(result)
+        }
+    } else {
+        parts.join("\n\n")
+    };
+    if text.len() > MAX_RESOURCE_TEXT_BYTES {
+        let notice = "\n\n[truncated: resource exceeded 128 KiB]";
+        let mut end = MAX_RESOURCE_TEXT_BYTES.saturating_sub(notice.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(notice);
+    }
+    text
 }
 
 pub type McpConnections = Vec<(String, Arc<McpConnection>)>;
@@ -243,6 +307,83 @@ impl McpConnection {
         }
         let result = self.request("prompts/get", params, CALL_TIMEOUT)?;
         Ok(format_prompt_output(&result))
+    }
+
+    /// True when the server advertised the given capability (e.g. `"resources"` or `"prompts"`).
+    /// Returns true when capabilities are unknown so callers can still probe the method.
+    pub fn has_capability(&self, name: &str) -> bool {
+        let caps = self.capabilities();
+        if caps.is_null() {
+            return true;
+        }
+        super::tools::capability_present(&caps, name)
+    }
+
+    /// Fetches the resources advertised by this server (`resources/list`), following
+    /// `nextCursor` pagination for at most 5 pages.
+    pub fn list_resources(&self) -> Result<Vec<McpResource>, String> {
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| json!({ "cursor": cursor }))
+                .unwrap_or_else(|| json!({}));
+            let result = self.request("resources/list", params, CALL_TIMEOUT)?;
+            if let Some(items) = result.get("resources").and_then(Value::as_array) {
+                for item in items {
+                    let Some(uri) = item
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|uri| !uri.is_empty())
+                    else {
+                        continue;
+                    };
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(uri);
+                    resources.push(McpResource {
+                        uri: uri.to_owned(),
+                        name: name.to_owned(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        mime_type: item
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    });
+                }
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(resources)
+    }
+
+    /// Reads an MCP resource (`resources/read`) and formats its text contents for display.
+    /// Binary `blob` items are summarized by MIME type and base64 length; output is capped
+    /// at 128 KiB.
+    pub fn read_resource(&self, uri: &str) -> Result<String, String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("resource uri is required".to_owned());
+        }
+        let result = self.request("resources/read", json!({ "uri": uri }), CALL_TIMEOUT)?;
+        Ok(format_resource_read_for_display(&result))
     }
 
     pub fn stop(&self) {

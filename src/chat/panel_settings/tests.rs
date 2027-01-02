@@ -791,3 +791,57 @@ use std::fs;
         assert!(empty_draft.to_overrides(&base).acp_routing.is_none());
         assert!(empty_draft.to_overrides(&base).is_empty());
     }
+
+    #[test]
+    fn prompt_caching_default_override_and_roundtrip() {
+        let base = PluginConfig::default();
+        assert!(!base.prompt_caching);
+        let default_draft = SettingsDraft::from_config(&base);
+        assert!(!default_draft.prompt_caching);
+        assert!(default_draft.to_overrides(&base).is_empty());
+        assert!(default_draft.to_overrides(&base).prompt_caching.is_none());
+
+        let mut draft = default_draft.clone();
+        draft.prompt_caching = true;
+        let mut applied = base.clone();
+        draft.apply_to(&mut applied);
+        assert!(applied.prompt_caching);
+
+        let overrides = draft.to_overrides(&base);
+        assert_eq!(overrides.prompt_caching, Some(true));
+        assert!(!overrides.is_empty());
+
+        let mut from_saved = base.clone();
+        overrides.apply_to(&mut from_saved);
+        assert!(from_saved.prompt_caching);
+
+        let dir = std::env::temp_dir().join(format!(
+            "winc_panel_caching_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("panel-settings.json");
+        overrides.save_to(&path).unwrap();
+        let loaded = SavedPanelSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.prompt_caching, Some(true));
+        assert_eq!(loaded, overrides);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Plugin config default true also round-trips through from_config and to_overrides.
+        let enabled_base = PluginConfig {
+            prompt_caching: true,
+            ..Default::default()
+        };
+        let enabled_draft = SettingsDraft::from_config(&enabled_base);
+        assert!(enabled_draft.prompt_caching);
+        assert!(enabled_draft.to_overrides(&enabled_base).is_empty());
+        let mut override_draft = enabled_draft;
+        override_draft.prompt_caching = false;
+        assert_eq!(
+            override_draft.to_overrides(&enabled_base).prompt_caching,
+            Some(false)
+        );
+    }

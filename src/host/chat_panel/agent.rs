@@ -39,12 +39,12 @@ impl Engine {
                         array.push(crate::mcp::tool_schema(tool));
                     }
                 }
-                (60usize, Some(schemas))
+                (200usize, Some(schemas))
             } else {
                 (60usize, None)
             }
         } else {
-            (20usize, None)
+            (60usize, None)
         };
         let mut messages = self.chat.session.build_model_messages(
             &system,
@@ -82,6 +82,7 @@ impl Engine {
         };
         match action {
             ApprovalAction::AllowOnce => {
+                self.chat.agent_in_flight.insert(pending.call.id.clone());
                 self.render_chat_full();
                 self.execute_tool_call(pending.call, pending.args);
             }
@@ -103,6 +104,7 @@ impl Engine {
                         format!("本对话内将自动允许 {tool_name}（未保存设置：{err}）。")
                     }
                 });
+                self.chat.agent_in_flight.insert(pending.call.id.clone());
                 self.render_chat_full();
                 self.execute_tool_call(pending.call, pending.args);
             }
@@ -183,10 +185,19 @@ impl Engine {
                 self.execute_parallel_read_tool(call, args);
                 continue;
             }
+            // Multiple delegate_to_acp calls in one model batch run concurrently; other
+            // side-effecting tools wait until all in-flight work has completed.
+            if call.name == "delegate_to_acp" {
+                self.chat.pending_tool_calls.pop_front();
+                self.chat.agent_in_flight.insert(call.id.clone());
+                self.execute_tool_call(call, args);
+                continue;
+            }
             if !self.chat.agent_in_flight.is_empty() {
                 return;
             }
             self.chat.pending_tool_calls.pop_front();
+            self.chat.agent_in_flight.insert(call.id.clone());
             self.execute_tool_call(call, args);
             return;
         }
@@ -202,9 +213,10 @@ impl Engine {
         let workspace_root = self.workspace_root.clone();
         let tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
+        let seq = self.chat.stream_seq;
         let call_id = call.id.clone();
         let name = call.name.clone();
-        tokio::task::spawn_blocking(move || {
+        let handle = tokio::task::spawn_blocking(move || {
             let result = match workspace_root {
                 Some(root) => {
                     let mut sensitive = crate::privacy::SensitiveMatcher::new();
@@ -215,10 +227,12 @@ impl Engine {
             };
             let _ = tx.send(WorkerEvent::AgentRead {
                 tab_id,
+                seq,
                 call_id,
                 result,
             });
         });
+        self.chat.tool_abort_handles.push(handle.abort_handle());
     }
 
     pub(super) fn complete_agent_tool_call(&mut self, call_id: &str, content: &str) {
@@ -227,12 +241,19 @@ impl Engine {
         self.process_next_tool_call();
     }
 
+    pub(in crate::host) fn is_current_tool_call(&self, seq: u64, call_id: &str) -> bool {
+        seq == self.chat.stream_seq
+            && self.chat.agent_turn_active
+            && self.chat.agent_in_flight.contains(call_id)
+    }
+
     pub(in crate::host) fn chat_agent_read_event(
         &mut self,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     ) {
-        if !self.chat.agent_turn_active || !self.chat.agent_in_flight.contains(&call_id) {
+        if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
         let text = match result {
@@ -244,10 +265,11 @@ impl Engine {
 
     pub(in crate::host) fn chat_agent_subagent_event(
         &mut self,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     ) {
-        if !self.chat.agent_turn_active {
+        if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
         let text = match result {
@@ -258,6 +280,7 @@ impl Engine {
     }
 
     pub(in crate::host) fn append_agent_tool_result(&mut self, call_id: &str, content: &str) {
+        self.chat.agent_in_flight.remove(call_id);
         let clipped = tools::truncate_output(content, tools::MAX_TOOL_RESULT_CHARS);
         self.chat.session.push_tool_result(call_id, &clipped);
         self.rig_bridge_tool_result(call_id, &clipped);
@@ -317,10 +340,11 @@ impl Engine {
 
     pub(in crate::host) fn chat_agent_fetch_event(
         &mut self,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     ) {
-        if !self.chat.agent_turn_active {
+        if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
         let text = match result {
@@ -333,10 +357,11 @@ impl Engine {
 
     pub(in crate::host) fn chat_agent_codebase_event(
         &mut self,
+        seq: u64,
         call_id: String,
         result: Result<String, String>,
     ) {
-        if !self.chat.agent_turn_active {
+        if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
         let text = match result {
@@ -390,8 +415,10 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_agent_write_response(
         &mut self,
+        seq: u64,
         call_id: &str,
         abs_path: &str,
         display_path: &str,
@@ -417,6 +444,13 @@ impl Engine {
             {
                 existing.before = before;
                 existing.after = after;
+                if matches!(existing.kind, crate::chat::EditedFileKind::Deleted) {
+                    existing.kind = if existing.before.is_some() {
+                        crate::chat::EditedFileKind::Modified
+                    } else {
+                        crate::chat::EditedFileKind::Added
+                    };
+                }
                 existing.refresh_hunks();
             } else {
                 self.chat.edited_paths.push(EditedFile::new(
@@ -452,7 +486,7 @@ impl Engine {
                 UiLocale::Zh => "下一处编辑已暂存——请查看差异并选择保留或撤销。".to_owned(),
             });
         }
-        if !self.chat.agent_turn_active {
+        if !self.is_current_tool_call(seq, call_id) {
             self.render_chat_full();
             return;
         }
@@ -460,7 +494,7 @@ impl Engine {
         self.process_next_tool_call();
     }
 
-    pub(super) fn on_agent_run_response(&mut self, call_id: &str, command: &str, msg: &Value) {
+    pub(super) fn on_agent_run_response(&mut self, seq: u64, call_id: &str, command: &str, msg: &Value) {
         let text = if let Some(err) = msg.get("error") {
             format!(
                 "Error: {}",
@@ -472,7 +506,7 @@ impl Engine {
             tools::format_run_result(msg.get("result").unwrap_or(&Value::Null))
         };
         self.terminal_history.push(command, text.clone());
-        if !self.chat.agent_turn_active {
+        if !self.is_current_tool_call(seq, call_id) {
             return;
         }
         self.append_agent_tool_result(call_id, &text);

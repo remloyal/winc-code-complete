@@ -21,6 +21,7 @@ pub struct SettingsDraft {
     pub auto_context: bool,
     pub auto_title: bool,
     pub concise_chat: bool,
+    pub prompt_caching: bool,
     pub agent_backend: String,
     pub acp_agent: String,
     pub acp_command: String,
@@ -83,6 +84,7 @@ impl SettingsDraft {
             auto_context: config.auto_context,
             auto_title: config.auto_title,
             concise_chat: config.concise_chat,
+            prompt_caching: config.prompt_caching,
             agent_backend: agent_backend_name(config.agent_backend).to_owned(),
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
@@ -115,6 +117,7 @@ impl SettingsDraft {
         config.auto_context = self.auto_context;
         config.auto_title = self.auto_title;
         config.concise_chat = self.concise_chat;
+        config.prompt_caching = self.prompt_caching;
         config.agent_backend = AgentBackend::parse(&self.agent_backend);
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
@@ -178,6 +181,8 @@ impl SettingsDraft {
             auto_context: (self.auto_context != base.auto_context).then_some(self.auto_context),
             auto_title: (self.auto_title != base.auto_title).then_some(self.auto_title),
             concise_chat: (self.concise_chat != base.concise_chat).then_some(self.concise_chat),
+            prompt_caching: (self.prompt_caching != base.prompt_caching)
+                .then_some(self.prompt_caching),
             agent_backend: (self.agent_backend != agent_backend_name(base.agent_backend))
                 .then(|| self.agent_backend.clone()),
             acp_agent: {

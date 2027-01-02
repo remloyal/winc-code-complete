@@ -5,11 +5,13 @@ pub mod anthropic;
 pub mod commands;
 pub mod context_extras;
 pub mod cost;
+mod edited;
 pub mod export;
 pub mod fetch;
 pub mod hunks;
 pub mod image;
 pub mod llm;
+pub mod mcp_browse;
 pub mod mentions;
 pub mod page;
 pub mod panel_settings;
@@ -43,6 +45,7 @@ pub struct PendingApproval {
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionBackup {
     pub session_id: Option<String>,
+    pub conv_acp_session_id: Option<String>,
     pub modes: Option<crate::acp::SessionModes>,
     pub config_options: Vec<crate::acp::ConfigOption>,
     pub commands: Vec<crate::acp::AcpCommand>,
@@ -50,6 +53,11 @@ pub struct AcpSessionBackup {
     pub thought: String,
     pub messages: Vec<crate::chat::session::ChatMessage>,
     pub summary: Option<String>,
+    pub acp_subagents: Vec<AcpSubagent>,
+    pub acp_subagent_open: Option<usize>,
+    pub todo_items: Vec<TodoItem>,
+    pub acp_plans: Vec<(String, Vec<(String, String)>)>,
+    pub acp_compaction: Option<AcpCompactionState>,
 }
 
 /// A running external ACP agent process bound to the current conversation.
@@ -75,7 +83,6 @@ pub struct AcpRuntime {
     /// Sessions reported by `session/list`.
     pub sessions: Vec<crate::acp::ListedSession>,
     /// Cursor for the next `session/list` page, when the agent reports one.
-    #[allow(dead_code)]
     pub sessions_next: Option<String>,
     /// Previous session state while a load/resume request is in flight.
     pub reopen_backup: Option<AcpSessionBackup>,
@@ -309,38 +316,7 @@ impl AcpSubagent {
     }
 }
 
-/// A workspace file modified by the agent in the current session (awaiting keep/reject).
-#[derive(Debug, Clone)]
-pub struct EditedFile {
-    /// Local path passed to `winc/writeFile` (forward slashes).
-    pub abs: String,
-    /// Workspace-relative display path.
-    pub display: String,
-    /// Original file text (None for newly created files).
-    pub before: Option<String>,
-    /// Staged text sent to `winc/writeFile`.
-    pub after: String,
-    /// Line hunks between `before` and `after` for per-hunk undo.
-    pub hunks: Vec<hunks::EditHunk>,
-}
-
-impl EditedFile {
-    pub fn new(abs: String, display: String, before: Option<String>, after: String) -> Self {
-        let hunks = hunks::diff_hunks(before.as_deref().unwrap_or(""), &after);
-        Self {
-            abs,
-            display,
-            before,
-            after,
-            hunks,
-        }
-    }
-
-    /// Recomputes hunks after `before`/`after` changed.
-    pub fn refresh_hunks(&mut self) {
-        self.hunks = hunks::diff_hunks(self.before.as_deref().unwrap_or(""), &self.after);
-    }
-}
+pub use edited::{EditedFile, EditedFileKind};
 
 /// Pending `@symbol:` mention resolution through the active editor's language server.
 #[derive(Debug)]
@@ -537,17 +513,33 @@ pub struct AcpQueuedMessage {
 }
 
 /// Plugin-initiated delegated ACP task shown in the transcript card.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DelegatedAcpTask {
+    #[serde(default)]
     pub id: u64,
+    #[serde(default)]
     pub agent: String,
+    #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
     pub task: String,
     /// `running` / `done` / `error` / `cancelled`.
+    #[serde(default)]
     pub status: String,
     /// Accumulated assistant output (also used as the final result for tool calls).
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
     pub error: Option<String>,
+    /// Accumulated agent thought output from `agent_thought_chunk`.
+    #[serde(default)]
+    pub thought: String,
+    /// Tool call/result, plan and notice summary lines for the expanded detail view.
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// Whether the task detail section is expanded.
+    #[serde(default)]
+    pub expanded: bool,
 }
 
 /// Prepared default-agent turn waiting for a routing suggestion decision.
@@ -623,8 +615,12 @@ pub struct TabState {
     /// Call ids of parallel read-only tool workers currently in flight.
     pub agent_in_flight: HashSet<String>,
     pub pending_approval: Option<PendingApproval>,
-    /// Active rig-agent tool batch bridge (None for built-in/ACP turns).
+    /// Active rig-agent tool batch bridge (None for ACP turns).
     pub rig_turn: Option<RigTurnState>,
+    /// Keys of tool-call cards whose full arguments/results are expanded in the chat view.
+    pub tool_details_open: HashSet<String>,
+    /// Abort handles of detached tool tasks so Stop cancels them as well.
+    pub tool_abort_handles: Vec<tokio::task::AbortHandle>,
     /// Tools the user chose to always allow for this conversation/panel session.
     pub agent_always_allow: HashSet<String>,
     pub edited_paths: Vec<EditedFile>,
@@ -713,6 +709,8 @@ impl Default for TabState {
             agent_in_flight: HashSet::new(),
             pending_approval: None,
             rig_turn: None,
+            tool_details_open: HashSet::new(),
+            tool_abort_handles: Vec::new(),
             agent_always_allow: HashSet::new(),
             edited_paths: Vec::new(),
             turn_context: Vec::new(),
@@ -749,11 +747,19 @@ impl Default for TabState {
 }
 
 impl TabState {
-    /// Clears fields shared by built-in and ACP turns (streaming turn/tool/approval state).
+    /// Aborts detached tool tasks belonging to this tab.
+    pub fn abort_detached_tools(&mut self) {
+        for handle in self.tool_abort_handles.drain(..) {
+            handle.abort();
+        }
+    }
+
+    /// Clears fields shared by default and ACP turns (streaming turn/tool/approval state).
     pub fn clear_turn_state(&mut self) {
         self.agent_turn_active = false;
         self.pending_tool_calls.clear();
         self.agent_in_flight.clear();
+        self.abort_detached_tools();
         self.pending_approval = None;
         self.rig_turn = None;
         self.acp_permissions.clear();

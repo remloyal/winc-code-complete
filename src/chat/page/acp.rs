@@ -15,7 +15,7 @@ pub enum NewMenuAction {
     CloseAcpSession,
     DeleteAcpSession,
     ForkAcpSession,
-    Authenticate(String),
+    Authenticate,
     LoadMoreAcpSessions,
 }
 
@@ -136,7 +136,7 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
                 action: NewMenuAction::LoadAcpSession {
                     id: session.id.clone(),
                     cwd: session.cwd.clone(),
-                    load: view.can_load,
+                    load: view.can_load && !view.can_resume,
                 },
                 label: title,
                 group: Some(sessions_group.to_owned()),
@@ -202,7 +202,7 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
             UiLocale::Zh => "ACP 登录认证…",
         };
         items.push(NewMenuItem {
-            action: NewMenuAction::Authenticate(String::new()),
+            action: NewMenuAction::Authenticate,
             label: label.to_owned(),
             group: Some(acp_group.to_owned()),
             note: None,
@@ -854,4 +854,53 @@ pub fn acp_queue_card(queue: &[AcpQueuedMessage], streaming: bool, locale: UiLoc
         "gap": 4,
         "children": rows
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_menu_prefers_resume_over_load() {
+        let mut view = AcpMenuView {
+            enabled: true,
+            can_load: true,
+            can_resume: true,
+            sessions: vec![AcpSessionView {
+                id: "s1".into(),
+                title: Some("One".into()),
+                updated: None,
+                cwd: "/w".into(),
+            }],
+            auth_methods: vec![super::super::AcpAuthMethodView {
+                id: "oauth".into(),
+                name: "OAuth".into(),
+                description: String::new(),
+            }],
+            ..Default::default()
+        };
+        let items = new_menu_items(Some(&view), UiLocale::En);
+        assert!(items.iter().any(|item| item.action == NewMenuAction::Authenticate));
+        assert!(items.iter().any(|item| {
+            matches!(
+                &item.action,
+                NewMenuAction::LoadAcpSession { load, .. } if !*load
+            )
+        }));
+
+        view.can_resume = false;
+        let items = new_menu_items(Some(&view), UiLocale::En);
+        assert!(items.iter().any(|item| {
+            matches!(
+                &item.action,
+                NewMenuAction::LoadAcpSession { load, .. } if *load
+            )
+        }));
+
+        view.can_load = false;
+        let items = new_menu_items(Some(&view), UiLocale::En);
+        assert!(!items
+            .iter()
+            .any(|item| matches!(&item.action, NewMenuAction::LoadAcpSession { .. })));
+    }
 }

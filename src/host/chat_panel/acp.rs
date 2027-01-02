@@ -123,6 +123,9 @@ impl Engine {
                 self.apply_acp_session_load(id, cwd, load);
             }
             page::NewMenuAction::CloseAcpSession => {
+                if busy {
+                    return;
+                }
                 let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
                 else {
                     self.chat.session.notice = Some(match self.locale {
@@ -132,15 +135,13 @@ impl Engine {
                     self.render_chat_full();
                     return;
                 };
-                if !self.acp_close_session(session_id) {
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => "This ACP agent does not support session/close.".to_owned(),
-                        UiLocale::Zh => "当前 ACP agent 不支持 session/close。".to_owned(),
-                    });
-                }
+                self.acp_close_session(session_id);
                 self.render_chat_full();
             }
             page::NewMenuAction::DeleteAcpSession => {
+                if busy {
+                    return;
+                }
                 let Some(session_id) = self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone())
                 else {
                     self.chat.session.notice = Some(match self.locale {
@@ -150,14 +151,7 @@ impl Engine {
                     self.render_chat_full();
                     return;
                 };
-                if !self.acp_delete_session(session_id) {
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => {
-                            "This ACP agent does not support session/delete.".to_owned()
-                        }
-                        UiLocale::Zh => "当前 ACP agent 不支持 session/delete。".to_owned(),
-                    });
-                }
+                self.acp_delete_session(session_id);
                 self.render_chat_full();
             }
             page::NewMenuAction::ForkAcpSession => {
@@ -191,7 +185,7 @@ impl Engine {
                     self.render_chat_full();
                 }
             }
-            page::NewMenuAction::Authenticate(_) => {
+            page::NewMenuAction::Authenticate => {
                 self.start_acp_auth();
             }
             page::NewMenuAction::LoadMoreAcpSessions => {
@@ -658,7 +652,7 @@ impl Engine {
                 (
                     session.id.clone(),
                     session.cwd.clone(),
-                    rt.capabilities.load,
+                    rt.capabilities.load && !rt.capabilities.resume,
                 )
             })
         }) else {

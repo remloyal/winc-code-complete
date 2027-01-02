@@ -98,6 +98,19 @@ pub fn build_messages_body(
     tools: Option<&Value>,
     max_tokens: u32,
 ) -> Value {
+    build_messages_body_with_caching(model, messages, tools, max_tokens, false)
+}
+
+/// Builds an Anthropic Messages API request body. When `prompt_caching` is true, adds up to
+/// two `cache_control: {"type": "ephemeral"}` breakpoints: the system prompt block and the
+/// last content block of the final message (only when it is text, tool_result or tool_use).
+pub fn build_messages_body_with_caching(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: Option<&Value>,
+    max_tokens: u32,
+    prompt_caching: bool,
+) -> Value {
     let mut system_parts: Vec<&str> = Vec::new();
     let mut wire: Vec<(&'static str, MessageContent)> = Vec::new();
 
@@ -181,7 +194,7 @@ pub fn build_messages_body(
         }
     }
 
-    let wire_messages: Vec<Value> = wire
+    let mut wire_messages: Vec<Value> = wire
         .into_iter()
         .map(|(role, content)| {
             let content = match content {
@@ -192,6 +205,30 @@ pub fn build_messages_body(
         })
         .collect();
 
+    if prompt_caching {
+        if let Some(last) = wire_messages.last_mut() {
+            match last.get_mut("content") {
+                Some(Value::String(text)) if !text.is_empty() => {
+                    let text = std::mem::take(text);
+                    last["content"] = json!([{
+                        "type": "text",
+                        "text": text,
+                        "cache_control": { "type": "ephemeral" }
+                    }]);
+                }
+                Some(Value::Array(blocks)) => {
+                    if let Some(block) = blocks.last_mut() {
+                        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(kind, "text" | "tool_result" | "tool_use") {
+                            block["cache_control"] = json!({ "type": "ephemeral" });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut body = json!({
         "model": model,
         "max_tokens": max_tokens.max(1),
@@ -199,7 +236,15 @@ pub fn build_messages_body(
         "stream": true,
     });
     if !system_parts.is_empty() {
-        body["system"] = json!(system_parts.join("\n\n"));
+        if prompt_caching {
+            body["system"] = json!([{
+                "type": "text",
+                "text": system_parts.join("\n\n"),
+                "cache_control": { "type": "ephemeral" }
+            }]);
+        } else {
+            body["system"] = json!(system_parts.join("\n\n"));
+        }
     }
     let tools = convert_tools(tools);
     if !tools.is_empty() {
@@ -219,6 +264,10 @@ struct ToolUseAccum {
 struct StreamState {
     acc: String,
     usage: TokenUsage,
+    /// Anthropic input tokens that were neither cached-read nor cache-created.
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
     tool_acc: BTreeMap<usize, ToolUseAccum>,
 }
 
@@ -312,6 +361,21 @@ impl StreamState {
         Ok(false)
     }
 
+    /// Recomputes `TokenUsage` from Anthropic's separate input buckets: `input_tokens`
+    /// (uncached, non-cache-creation) + `cache_creation_input_tokens` are cache misses,
+    /// `cache_read_input_tokens` are cache hits, and `prompt_tokens` is their total so
+    /// cache hits are never double-counted.
+    fn sync_usage(&mut self) {
+        self.usage.cache_hit_tokens = self.cache_read_tokens;
+        self.usage.cache_miss_tokens = self
+            .input_tokens
+            .saturating_add(self.cache_creation_tokens);
+        self.usage.prompt_tokens = self
+            .usage
+            .cache_miss_tokens
+            .saturating_add(self.usage.cache_hit_tokens);
+    }
+
     fn apply_start_usage(&mut self, usage: &Value) {
         let input = usage.get("input_tokens").and_then(Value::as_u64);
         let output = usage.get("output_tokens").and_then(Value::as_u64);
@@ -322,14 +386,13 @@ impl StreamState {
         if input.is_none() && output.is_none() && cache_read.is_none() && cache_creation.is_none() {
             return;
         }
-        let input_tokens = input.unwrap_or(0);
-        let cache_hit = cache_read.unwrap_or(0);
-        self.usage.prompt_tokens = input_tokens;
+        self.input_tokens = input.unwrap_or(0);
+        self.cache_read_tokens = cache_read.unwrap_or(0);
+        self.cache_creation_tokens = cache_creation.unwrap_or(0);
         if let Some(output_tokens) = output {
             self.usage.completion_tokens = output_tokens;
         }
-        self.usage.cache_hit_tokens = cache_hit;
-        self.usage.cache_miss_tokens = input_tokens.saturating_sub(cache_hit);
+        self.sync_usage();
     }
 
     fn apply_delta_usage(&mut self, usage: &Value) {
@@ -337,13 +400,18 @@ impl StreamState {
             self.usage.completion_tokens = output;
         }
         if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.prompt_tokens = input;
-            self.usage.cache_miss_tokens = input.saturating_sub(self.usage.cache_hit_tokens);
+            self.input_tokens = input;
         }
         if let Some(cache_read) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.usage.cache_hit_tokens = cache_read;
-            self.usage.cache_miss_tokens = self.usage.prompt_tokens.saturating_sub(cache_read);
+            self.cache_read_tokens = cache_read;
         }
+        if let Some(cache_creation) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_creation_tokens = cache_creation;
+        }
+        self.sync_usage();
     }
 
     fn finish(self) -> ChatTurnResult {
@@ -388,12 +456,17 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
         .get("cache_read_input_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cache_miss = input.saturating_sub(cache_hit);
-    if input == 0 && output == 0 && cache_hit == 0 && cache_miss == 0 {
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_miss = input.saturating_add(cache_creation);
+    let prompt_tokens = cache_miss.saturating_add(cache_hit);
+    if prompt_tokens == 0 && output == 0 {
         return None;
     }
     Some(TokenUsage {
-        prompt_tokens: input,
+        prompt_tokens,
         completion_tokens: output,
         cache_hit_tokens: cache_hit,
         cache_miss_tokens: cache_miss,
@@ -497,9 +570,39 @@ pub async fn stream_messages(
     reasoning_effort: Option<&str>,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<ChatTurnResult, FimError> {
+    stream_messages_with_caching(
+        http,
+        base_url,
+        model,
+        api_key,
+        messages,
+        tools,
+        max_tokens,
+        reasoning_effort,
+        false,
+        on_delta,
+    )
+    .await
+}
+
+/// Sends one Messages API request with optional explicit prompt caching breakpoints.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_messages_with_caching(
+    http: &reqwest::Client,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    messages: &[ChatMessage],
+    tools: Option<&Value>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<&str>,
+    prompt_caching: bool,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<ChatTurnResult, FimError> {
     let endpoint = resolve_messages_endpoint(base_url);
     let max_tokens = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
-    let mut body = build_messages_body(model, messages, tools, max_tokens);
+    let mut body =
+        build_messages_body_with_caching(model, messages, tools, max_tokens, prompt_caching);
     if let Some(effort) = reasoning_effort
         .map(str::trim)
         .filter(|effort| !effort.is_empty() && !effort.eq_ignore_ascii_case("off"))
@@ -892,10 +995,15 @@ mod tests {
         assert_eq!(turn.tool_calls[0].name, "read_file");
         assert_eq!(turn.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
         let usage = turn.usage.unwrap();
-        assert_eq!(usage.prompt_tokens, 100);
+        // Anthropic reports input_tokens (uncached), cache_creation and cache_read separately.
+        assert_eq!(usage.prompt_tokens, 150);
         assert_eq!(usage.completion_tokens, 25);
         assert_eq!(usage.cache_hit_tokens, 40);
-        assert_eq!(usage.cache_miss_tokens, 60);
+        assert_eq!(usage.cache_miss_tokens, 110);
+        assert_eq!(
+            usage.cache_hit_tokens + usage.cache_miss_tokens,
+            usage.prompt_tokens
+        );
     }
 
     #[tokio::test]
@@ -952,10 +1060,10 @@ mod tests {
         assert_eq!(turn.tool_calls[0].name, "run_command");
         assert_eq!(turn.tool_calls[0].arguments, r#"{"cmd":"ls"}"#);
         let usage = turn.usage.unwrap();
-        assert_eq!(usage.prompt_tokens, 50);
+        assert_eq!(usage.prompt_tokens, 65);
         assert_eq!(usage.completion_tokens, 7);
         assert_eq!(usage.cache_hit_tokens, 10);
-        assert_eq!(usage.cache_miss_tokens, 40);
+        assert_eq!(usage.cache_miss_tokens, 55);
     }
 
     #[tokio::test]
@@ -982,5 +1090,189 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, FimError::Unauthorized("invalid x-api-key".to_owned()));
         let _ = handle.await.unwrap();
+    }
+
+    #[test]
+    fn prompt_caching_adds_cache_control_breakpoints_only_when_enabled() {
+        let messages = vec![
+            ChatMessage::new("system", "sys one"),
+            ChatMessage::new("user", "hi"),
+            ChatMessage::assistant_tool_calls(
+                "checking",
+                vec![ToolCall {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                }],
+            ),
+            ChatMessage::tool_result("toolu_1", "file contents"),
+            ChatMessage::new("user", "continue"),
+        ];
+
+        // Disabled: unchanged legacy body (string system, string message content, no cache_control).
+        let plain = build_messages_body("claude-sonnet-4", &messages, None, 128);
+        assert_eq!(plain["system"], "sys one");
+        assert!(!plain.to_string().contains("cache_control"));
+        assert_eq!(plain["messages"][0]["content"], "hi");
+
+        let cached = build_messages_body_with_caching("claude-sonnet-4", &messages, None, 128, true);
+        assert_eq!(
+            cached["system"],
+            json!([{
+                "type": "text",
+                "text": "sys one",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+        let cached_msgs = cached["messages"].as_array().unwrap();
+        // Non-last message keeps its string content without cache_control.
+        assert_eq!(cached_msgs[0], json!({ "role": "user", "content": "hi" }));
+        // Last message merges tool_result + user text; breakpoint lands on the last text block.
+        assert_eq!(cached_msgs[1]["role"], "assistant");
+        let last = cached_msgs[2].as_object().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].get("cache_control").is_none());
+        assert_eq!(
+            blocks[1],
+            json!({
+                "type": "text",
+                "text": "continue",
+                "cache_control": { "type": "ephemeral" }
+            })
+        );
+        // Exactly two breakpoints: system + last message.
+        let count = cached
+            .to_string()
+            .matches("\"cache_control\"")
+            .count();
+        assert_eq!(count, 2);
+
+        // Last message with only tool_use blocks: breakpoint lands on tool_use.
+        let tool_tail = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user", "run"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "toolu_9".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"cmd":"ls"}"#.into(),
+                }],
+            ),
+        ];
+        let body = build_messages_body_with_caching("claude", &tool_tail, None, 64, true);
+        let last_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            last_blocks.last().unwrap()["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(last_blocks.last().unwrap()["type"], "tool_use");
+
+        // Empty last message text is skipped (no empty text block with cache_control).
+        let empty_tail = vec![
+            ChatMessage::new("system", "sys"),
+            ChatMessage::new("user", "hi"),
+            ChatMessage::new("assistant", ""),
+        ];
+        let body = build_messages_body_with_caching("claude", &empty_tail, None, 64, true);
+        // Trailing empty assistant message is left as an empty string without cache_control.
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["content"], "");
+        assert!(!body.to_string().contains("cache_control\":{\"type\":\"ephemeral\"}},\"text\":\"\""));
+        // System breakpoint still added; no breakpoint on the empty trailing message.
+        assert_eq!(
+            body.to_string().matches("\"cache_control\"").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn prompt_caching_skips_image_only_last_block() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_anthropic_cache_img_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        std::fs::write(&path, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let image = crate::chat::image::ImageAttachment {
+            path: path.to_string_lossy().replace('\\', "/"),
+            name: "a.png".into(),
+        };
+        let mut msg = ChatMessage::new("user", "");
+        msg.images.push(image);
+        let messages = vec![ChatMessage::new("system", "sys"), msg];
+        let body = build_messages_body_with_caching("claude", &messages, None, 64, true);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image");
+        assert!(blocks[0].get("cache_control").is_none(), "image must not carry cache_control");
+        // System breakpoint is still present.
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_merges_cache_buckets_across_start_and_delta_without_double_counting() {
+        let mut state = StreamState::default();
+        state.apply_start_usage(&json!({
+            "input_tokens": 20,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 80,
+            "cache_creation_input_tokens": 30
+        }));
+        assert_eq!(state.usage.prompt_tokens, 130);
+        assert_eq!(state.usage.cache_hit_tokens, 80);
+        assert_eq!(state.usage.cache_miss_tokens, 50);
+
+        // message_delta typically only reports cumulative output_tokens.
+        state.apply_delta_usage(&json!({ "output_tokens": 25 }));
+        assert_eq!(state.usage.completion_tokens, 25);
+        assert_eq!(state.usage.prompt_tokens, 130);
+        assert_eq!(state.usage.cache_hit_tokens, 80);
+        assert_eq!(state.usage.cache_miss_tokens, 50);
+
+        // If message_delta repeats cache_read/input buckets, keep the totals consistent.
+        state.apply_delta_usage(&json!({
+            "input_tokens": 20,
+            "cache_read_input_tokens": 100,
+            "output_tokens": 30
+        }));
+        assert_eq!(state.usage.prompt_tokens, 150);
+        assert_eq!(state.usage.cache_hit_tokens, 100);
+        assert_eq!(state.usage.cache_miss_tokens, 50);
+        assert_eq!(state.usage.completion_tokens, 30);
+
+        // parse_usage (non-streaming JSON) maps the same buckets.
+        let parsed = parse_usage(&json!({
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 64,
+            "cache_creation_input_tokens": 24
+        }))
+        .unwrap();
+        assert_eq!(parsed.prompt_tokens, 100);
+        assert_eq!(parsed.cache_hit_tokens, 64);
+        assert_eq!(parsed.cache_miss_tokens, 36);
+        assert_eq!(parsed.cache_hit_tokens + parsed.cache_miss_tokens, parsed.prompt_tokens);
+        // Cache-only replies still produce usage.
+        let cached_only = parse_usage(&json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 50
+        }))
+        .unwrap();
+        assert_eq!(cached_only.prompt_tokens, 50);
+        assert_eq!(cached_only.cache_hit_tokens, 50);
+        assert_eq!(cached_only.cache_miss_tokens, 0);
     }
 }

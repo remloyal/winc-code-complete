@@ -56,6 +56,7 @@ impl Engine {
             terminal_poll_at: None,
             mcp_poll_at: None,
             pictures: crate::chat::pictures::PictureManager::default(),
+            mcp_browser: Default::default(),
             exit: false,
         };
         if let Some(saved) = &engine.panel_settings {

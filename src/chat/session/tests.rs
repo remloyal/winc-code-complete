@@ -165,11 +165,13 @@ fn pops_last_assistant_for_retry() {
     session.prepare_user_turn("hello").unwrap();
     session.finish_stream(Ok("first reply".into()));
     assert_eq!(session.current().messages.len(), 2);
-    let expanded = session.retry_from_assistant(1).unwrap();
-    assert_eq!(expanded, "hello");
+    let plan = session.plan_retry_turn(Some(1)).unwrap();
+    assert_eq!(plan.user_text, "hello");
+    session.apply_retry_turn_plan(&plan);
     assert_eq!(session.current().messages.len(), 1);
-    // Nothing left to pop when the last message is the user turn.
-    assert!(session.retry_from_assistant(0).is_none());
+    assert_eq!(session.current().messages[0].role, "user");
+    // Explicit retry on the user message itself is not offered.
+    assert!(session.plan_retry_turn(Some(0)).is_none());
 
     // Tool-call messages are not treated as a plain reply.
     session.push_assistant_tool_calls(
@@ -180,7 +182,111 @@ fn pops_last_assistant_for_retry() {
             arguments: "{}".into(),
         }],
     );
-    assert!(session.retry_from_assistant(1).is_none());
+    assert!(session.plan_retry_turn(Some(1)).is_none());
+    // Retrying the last turn after tool activity removes tool calls + results too.
+    let last = session.plan_retry_turn(None).unwrap();
+    assert_eq!(last.user_text, "hello");
+    session.apply_retry_turn_plan(&last);
+    assert_eq!(session.current().messages.len(), 1);
+    assert_eq!(session.current().messages[0].role, "user");
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn retry_after_tool_use_and_error_keeps_user_prompt_last() {
+    let (path, mut session) = temp_session("retry_tools");
+    session.prepare_user_turn("inspect").unwrap();
+    session.push_assistant_tool_calls(
+        "checking".into(),
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    );
+    session.push_tool_result("c1", "file body");
+    session.finish_stream(Ok("done".into()));
+
+    let plan = session.plan_retry_turn(None).unwrap();
+    assert_eq!(plan.user_text, "inspect");
+    session.apply_retry_turn_plan(&plan);
+    let msgs = &session.current().messages;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].content, "inspect");
+
+    // Error turn with no assistant reply: retry_last_turn still finds the last user turn.
+    session.last_error = Some("HTTP 500".to_owned());
+    session.push_assistant_tool_calls(
+        String::new(),
+        vec![ToolCall {
+            id: "c2".into(),
+            name: "grep_search".into(),
+            arguments: "{}".into(),
+        }],
+    );
+    session.push_tool_result("c2", "err");
+    let failed = session.plan_retry_turn(None).unwrap();
+    session.apply_retry_turn_plan(&failed);
+    assert_eq!(session.current().messages.len(), 1);
+    assert_eq!(session.current().messages.last().unwrap().role, "user");
+    assert!(session.last_error.is_none());
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn stored_trim_never_splits_tool_batches_or_drops_latest_user() {
+    let (path, mut session) = temp_session("trim_groups");
+    let msgs = session.current_mut();
+    msgs.messages.push(ChatMessage::new("user", "initial turn"));
+    msgs.messages.push(ChatMessage::new("assistant", "old answer"));
+    msgs.messages.push(ChatMessage::new("user", "big tool turn"));
+    // 20 tool rounds -> 1 user + 1 assistant/tool pair each.
+    for i in 0..20 {
+        let id = format!("c{i}");
+        msgs.messages.push(ChatMessage::assistant_tool_calls(
+            String::new(),
+            vec![ToolCall {
+                id: id.clone(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        msgs.messages.push(ChatMessage::tool_result(&id, "x".repeat(50)));
+    }
+    // Also a pending assistant tool batch not yet answered (must not be dropped by trim).
+    msgs.messages.push(ChatMessage::assistant_tool_calls(
+        String::new(),
+        vec![
+            ToolCall {
+                id: "p1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            ToolCall {
+                id: "p2".into(),
+                name: "list_dir".into(),
+                arguments: "{}".into(),
+            },
+        ],
+    ));
+    session.push_tool_result("p1", "partial batch result");
+    // 3 + 40 + 2 + 1 = 46 messages; force trim at 20 to exercise in-turn batch dropping.
+    let raw = &mut session.current_mut().messages;
+    super::turn::trim_stored_messages(raw, 20);
+    assert!(raw.len() <= 20, "trimmed len = {}", raw.len());
+    assert!(!raw.is_empty());
+    assert_ne!(raw[0].role, "tool", "trim left orphan tool result first: {raw:?}");
+    // Latest user message must survive trimming.
+    assert!(raw.iter().any(|m| m.role == "user" && m.content == "big tool turn"));
+    // Every tool message must have a preceding assistant tool_call with matching id.
+    for (idx, m) in raw.iter().enumerate() {
+        if m.role == "tool" {
+            let tid = m.tool_call_id.as_deref().unwrap();
+            assert!(raw[..idx].iter().any(|prev| prev.role == "assistant"
+                && prev.tool_calls.iter().any(|c| c.id == tid)));
+        }
+    }
     let _ = fs::remove_file(path);
 }
 
@@ -218,7 +324,9 @@ fn manages_conversations_and_message_editing() {
 
     session.prepare_user_turn("fresh").unwrap();
     session.finish_stream(Ok("fresh reply".into()));
-    assert_eq!(session.retry_from_assistant(1), Some("fresh".to_owned()));
+    let plan = session.plan_retry_turn(Some(1)).unwrap();
+    session.apply_retry_turn_plan(&plan);
+    assert_eq!(session.current().messages[0].content, "fresh");
     assert_eq!(session.current().messages.len(), 1);
 
     // Deleting the last remaining conversation clears its messages.

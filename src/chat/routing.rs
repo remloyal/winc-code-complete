@@ -1,6 +1,8 @@
 //! ACP agent routing configuration: choose which external ACP agent handles a turn
 //! manually, by suggestion, or automatically based on role/request.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::normalize_acp_agent_preset;
@@ -44,6 +46,15 @@ pub struct AcpRouteAgent {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_command: Option<String>,
+    /// Per-route session model override applied before prompting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-route session mode override applied before prompting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Extra `session/set_config_option` overrides keyed by config option id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_options: BTreeMap<String, serde_json::Value>,
     pub enabled: bool,
     pub is_default: bool,
 }
@@ -56,6 +67,9 @@ impl Default for AcpRouteAgent {
             roles: Vec::new(),
             command: None,
             init_command: None,
+            model: None,
+            mode: None,
+            config_options: BTreeMap::new(),
             enabled: true,
             is_default: false,
         }
@@ -242,13 +256,61 @@ fn normalize_roles(roles: &[String]) -> Vec<String> {
 }
 
 fn normalize_agent(agent: &AcpRouteAgent) -> AcpRouteAgent {
+    let config_options = agent
+        .config_options
+        .iter()
+        .filter(|(key, value)| !key.trim().is_empty() && !value.is_null())
+        .map(|(key, value)| (key.trim().to_owned(), value.clone()))
+        .collect();
     AcpRouteAgent {
         preset: normalize_preset(&agent.preset),
         label: trim_non_empty(&agent.label),
         roles: normalize_roles(&agent.roles),
         command: trim_non_empty(&agent.command),
         init_command: trim_non_empty(&agent.init_command),
+        model: trim_non_empty(&agent.model),
+        mode: trim_non_empty(&agent.mode),
+        config_options,
         enabled: agent.enabled,
         is_default: agent.is_default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn route_agent_overrides_normalize_and_skip_nulls() {
+        let mut agent = AcpRouteAgent::new("claude");
+        agent.model = Some("  mock-model-2  ".to_owned());
+        agent.mode = Some("   ".to_owned());
+        agent.config_options = BTreeMap::from([
+            (" fast ".to_owned(), json!(true)),
+            ("empty".to_owned(), Value::Null),
+            ("  ".to_owned(), json!("ignored")),
+        ]);
+        let normalized = AcpRoutingConfig {
+            mode: RoutingMode::Auto,
+            decision_model: None,
+            agents: vec![agent],
+        }
+        .normalized();
+        let agent = &normalized.agents[0];
+        assert_eq!(agent.model.as_deref(), Some("mock-model-2"));
+        assert_eq!(agent.mode, None);
+        assert_eq!(agent.config_options.len(), 1);
+        assert_eq!(agent.config_options.get("fast"), Some(&json!(true)));
+
+        // Empty overrides are omitted from serialized config and default when missing.
+        let empty = AcpRouteAgent::default();
+        let value = serde_json::to_value(&empty).unwrap();
+        assert!(value.get("model").is_none());
+        assert!(value.get("mode").is_none());
+        assert!(value.get("config_options").is_none());
+        let decoded: AcpRouteAgent = serde_json::from_value(json!({"preset": "codex"})).unwrap();
+        assert_eq!(decoded.model, None);
+        assert!(decoded.config_options.is_empty());
     }
 }

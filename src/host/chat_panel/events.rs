@@ -310,12 +310,13 @@ impl Engine {
                 }
             }
             PendingRpcRequest::AgentSubagentGetSecret {
+                seq,
                 call_id,
                 cfg,
                 task,
                 max_steps,
             } => {
-                if !self.chat.agent_turn_active {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let key = msg
@@ -330,7 +331,7 @@ impl Engine {
                     );
                     self.process_next_tool_call();
                 } else {
-                    self.spawn_subagent_task(call_id, cfg, key, task, max_steps);
+                    self.spawn_subagent_task(seq, call_id, cfg, key, task, max_steps);
                 }
             }
             PendingRpcRequest::ChatTestGetSecret { seq, cfg } => {
@@ -443,8 +444,8 @@ impl Engine {
             PendingRpcRequest::AcpAuthTerminalOpen { method_id, name } => {
                 self.handle_acp_auth_terminal_open(&method_id, &name, msg);
             }
-            PendingRpcRequest::EditorCommand { call_id, command } => {
-                if !self.chat.agent_turn_active {
+            PendingRpcRequest::EditorCommand { seq, call_id, command } => {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let text = if let Some(err) = msg.get("error") {
@@ -464,8 +465,8 @@ impl Engine {
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
-            PendingRpcRequest::EditorKeys { call_id, keys } => {
-                if !self.chat.agent_turn_active {
+            PendingRpcRequest::EditorKeys { seq, call_id, keys } => {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let text = if let Some(err) = msg.get("error") {
@@ -531,6 +532,7 @@ impl Engine {
                 self.render_chat_full();
             }
             PendingRpcRequest::AgentWrite {
+                seq,
                 call_id,
                 abs_path,
                 display_path,
@@ -538,6 +540,7 @@ impl Engine {
                 before,
                 after,
             } => self.on_agent_write_response(
+                seq,
                 &call_id,
                 &abs_path,
                 &display_path,
@@ -546,13 +549,14 @@ impl Engine {
                 msg,
             ),
             PendingRpcRequest::AgentPatchWrite {
+                seq,
                 call_id,
                 files,
                 index,
                 results,
-            } => self.on_agent_patch_write_response(&call_id, files, index, results, msg),
-            PendingRpcRequest::AgentRun { call_id, command } => {
-                self.on_agent_run_response(&call_id, &command, msg)
+            } => self.on_agent_patch_write_response(seq, &call_id, files, index, results, msg),
+            PendingRpcRequest::AgentRun { seq, call_id, command } => {
+                self.on_agent_run_response(seq, &call_id, &command, msg)
             }
             PendingRpcRequest::AgentReview { keep } => self.on_agent_review_response(keep, msg),
             PendingRpcRequest::AgentHunkWrite {
@@ -564,8 +568,8 @@ impl Engine {
             PendingRpcRequest::AgentRevertFile { abs, hunk_index } => {
                 self.on_agent_revert_file_response(&abs, hunk_index, msg)
             }
-            PendingRpcRequest::AgentSymbols { call_id } => {
-                if !self.chat.agent_turn_active {
+            PendingRpcRequest::AgentSymbols { seq, call_id } => {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let text = match msg.get("result") {
@@ -575,8 +579,8 @@ impl Engine {
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
-            PendingRpcRequest::AgentLsp { call_id, kind } => {
-                if !self.chat.agent_turn_active {
+            PendingRpcRequest::AgentLsp { seq, call_id, kind } => {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let lsp_result = msg.get("result").and_then(|r| r.get("result"));
@@ -614,7 +618,7 @@ impl Engine {
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
-            PendingRpcRequest::AgentBackgroundOpen { call_id, command } => {
+            PendingRpcRequest::AgentBackgroundOpen { seq, call_id, command } => {
                 let (text, started_id) = if let Some(err) = msg.get("error") {
                     (
                         format!(
@@ -641,14 +645,14 @@ impl Engine {
                 if let Some(id) = started_id {
                     self.chat.track_background_terminal(id, &command);
                 }
-                if !self.chat.agent_turn_active {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 self.append_agent_tool_result(&call_id, &text);
                 self.process_next_tool_call();
             }
-            PendingRpcRequest::AgentTerminalOutput { call_id, id } => {
-                if !self.chat.agent_turn_active {
+            PendingRpcRequest::AgentTerminalOutput { seq, call_id, id } => {
+                if !self.is_current_tool_call(seq, &call_id) {
                     return;
                 }
                 let text = if let Some(err) = msg.get("error") {

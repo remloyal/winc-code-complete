@@ -65,5 +65,7 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         acp_menu: None,
         workspace_root: None,
         context_window_override: 0,
+        tool_details_open: Box::leak(Box::new(std::collections::HashSet::new())),
+        mcp_browser: Box::leak(Box::new(crate::chat::mcp_browse::McpBrowserState::default())),
     }
 }

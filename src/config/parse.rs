@@ -119,6 +119,9 @@ impl PluginConfig {
         if let Some(v) = obj.get("conciseChat").and_then(Value::as_bool) {
             cfg.concise_chat = v;
         }
+        if let Some(v) = obj.get("promptCaching").and_then(Value::as_bool) {
+            cfg.prompt_caching = v;
+        }
         if let Some(v) = obj.get("approvalPolicy").and_then(Value::as_str) {
             cfg.approval_policy = ApprovalPolicy::parse(v);
         }

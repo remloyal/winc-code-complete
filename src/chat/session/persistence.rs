@@ -131,15 +131,16 @@ impl ChatSession {
     fn read_stored(&self) -> Option<StoredHistory> {
         let _lock = HistoryLock::acquire(&self.history_path);
         let text = fs::read_to_string(&self.history_path).ok()?;
-        serde_json::from_str(&text).ok()
+        let mut stored: StoredHistory = serde_json::from_str(&text).ok()?;
+        for conv in &mut stored.conversations {
+            conv.normalize_backend_fields();
+        }
+        Some(stored)
     }
 
     pub(super) fn trim_messages(&mut self) {
         let current = self.current_mut();
-        if current.messages.len() > MAX_STORED_MESSAGES {
-            let drop = current.messages.len() - MAX_STORED_MESSAGES;
-            current.messages.drain(0..drop);
-        }
+        super::turn::trim_stored_messages(&mut current.messages, MAX_STORED_MESSAGES);
     }
 
     pub(super) fn prune_conversations(&mut self) {

@@ -145,7 +145,7 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "apply_patch",
-                "description": "Apply a *** Begin Patch ... *** End Patch block to the workspace. The block may contain multiple file sections: *** Update File: path (optionally followed by *** Move to: newpath), *** Add File: path, and *** Delete File: path. Requires user approval.",
+                "description": "Apply a *** Begin Patch ... *** End Patch block to the workspace. The block may contain multiple file sections: *** Update File: path (optionally followed by *** Move to: newpath), *** Add File: path, and *** Delete File: path. Updates, adds, moves, and deletions are all tracked in the review card where the user can keep or undo them. Requires user approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -240,7 +240,7 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "delete_file",
-                "description": "Delete a single file inside the workspace. This cannot be undone through the review card. Requires user approval.",
+                "description": "Delete a single file inside the workspace. Deletes the file on disk and records the deletion in the review card, where Undo restores the file's saved content. Requires user approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -254,7 +254,7 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "move_file",
-                "description": "Move or rename a file inside the workspace. Requires user approval.",
+                "description": "Move or rename a file inside the workspace. Recorded in the review card and can be undone from there. Requires user approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -389,7 +389,7 @@ pub fn agent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Use paths relative to the workspace root.\n\
          - Inspect files with read_file, list_dir, grep_search and file_glob before editing.\n\
          - Use edit_file with a unique old_string, apply_patch for multi-hunk or multi-file patches (Update File, Add File, Delete File, and Move to inside Update File), or create_file for new files.\n\
-         - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval.\n\
+         - Use move_file to rename/move files and delete_file only when the user explicitly wants a file removed; both require approval and are recorded in the review card (including apply_patch moves/deletions), where the user can keep or undo them.\n\
          - Use run_editor_command for allowed Winc editor commands and send_editor_keys for Vim key sequences; both require approval.\n\
          - Use run_background_command to start long-running processes (dev servers, watchers) without blocking the turn; inspect their output with read_terminal_output by terminal id (defaults to the most recent background terminal).\n\
          - Use search_codebase for semantic or conceptual code searches when you do not know the exact text to grep.\n\

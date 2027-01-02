@@ -442,6 +442,34 @@ pub(super) fn build_model_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
             add_profile_label,
         )]
     }));
+    let caching_tip = match locale {
+        UiLocale::En => {
+            "Adds Anthropic cache_control breakpoints on the system prompt and last message so repeated prefixes are cached. Turn on for Anthropic Claude; other providers handle caching automatically."
+        }
+        UiLocale::Zh => {
+            "在系统提示词与最后一条消息上添加 Anthropic cache_control 缓存断点，使重复前缀命中缓存。适用于 Anthropic Claude；其他提供方自动管理缓存。"
+        }
+    };
+    model.push(field_group(
+        match locale {
+            UiLocale::En => "Prompt caching (Anthropic)",
+            UiLocale::Zh => "提示词缓存（Anthropic）",
+        },
+        button(
+            "prompt_caching_toggle",
+            match (draft.prompt_caching, locale) {
+                (true, UiLocale::En) => "Enabled",
+                (false, UiLocale::En) => "Disabled",
+                (true, UiLocale::Zh) => "已启用",
+                (false, UiLocale::Zh) => "已禁用",
+            },
+            draft.prompt_caching,
+            !draft.prompt_caching,
+            false,
+            caching_tip,
+        ),
+        Some(caching_tip),
+    ));
     model.push(field_group(
         match locale {
             UiLocale::En => "Config file (configFile)",

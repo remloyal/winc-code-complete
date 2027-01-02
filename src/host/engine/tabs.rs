@@ -69,6 +69,7 @@ impl Engine {
         self.chat.tab = crate::chat::TabState::default();
         self.chat.tab.agent_mode = active_mode;
         self.active_tab_id = active_id;
+        self.restore_delegated_tasks_for_conversation();
         self.tab_order = valid.iter().map(|tab| tab.id).collect();
         self.tabs = valid
             .into_iter()
@@ -200,6 +201,7 @@ impl Engine {
                 .min(self.chat.session.conversations.len().saturating_sub(1));
         }
         self.active_tab_id = tab.id;
+        self.restore_delegated_tasks_for_conversation();
     }
 
     pub(crate) fn tab_id_for_conversation(&self, conversation_id: u64) -> Option<u64> {
@@ -506,6 +508,7 @@ impl Engine {
         title_reset: bool,
         agent_choice: Option<(crate::config::AgentBackend, String)>,
     ) {
+        self.chat.abort_detached_tools();
         self.chat_reset_acp();
         self.clear_background_terminals();
         self.chat.agent_always_allow.clear();
@@ -616,6 +619,7 @@ impl Engine {
             self.chat.session.activate_conversation(conversation_id);
             self.chat.tab = crate::chat::TabState::default();
             self.chat.tab.agent_mode = agent_mode;
+            self.restore_delegated_tasks_for_conversation();
             self.clear_ui_modes();
             self.save_tabs_state();
             self.sync_acp_view();
@@ -636,6 +640,7 @@ impl Engine {
             .session
             .apply_ui_state(crate::chat::session::SessionUiState::default());
         self.chat.session.activate_conversation(conversation_id);
+        self.restore_delegated_tasks_for_conversation();
         self.clear_ui_modes();
         self.save_tabs_state();
         self.sync_acp_view();
@@ -649,6 +654,7 @@ impl Engine {
     }
 
     pub(in crate::host) fn stop_inactive_tab_resources(&mut self, tab: &mut OpenTab) {
+        tab.tab.abort_detached_tools();
         if let Some(task) = tab.tab.task.take() {
             task.abort();
         }
@@ -700,6 +706,7 @@ impl Engine {
     }
 
     pub(in crate::host) fn reset_active_tab_for_discard(&mut self) {
+        self.chat.abort_detached_tools();
         self.cancel_delegated_acp_tasks();
         if let Some(task) = self.chat.task.take() {
             task.abort();
@@ -949,11 +956,16 @@ impl Engine {
     }
 
     pub(crate) fn shutdown_all_tabs(&mut self) {
+        self.chat.abort_detached_tools();
+        if let Some(task) = self.chat.task.take() {
+            task.abort();
+        }
         self.clear_all_background_terminals();
         self.chat_reset_acp();
         let mut owners = Vec::new();
         let mut auth_terminals = Vec::new();
         for tab in &mut self.tabs {
+            tab.tab.abort_detached_tools();
             if let Some(task) = tab.tab.task.take() {
                 task.abort();
             }

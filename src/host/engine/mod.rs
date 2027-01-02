@@ -191,10 +191,12 @@ pub(in crate::host) enum PendingRpcRequest {
         name: String,
     },
     EditorCommand {
+        seq: u64,
         call_id: String,
         command: String,
     },
     EditorKeys {
+        seq: u64,
         call_id: String,
         keys: String,
     },
@@ -220,6 +222,7 @@ pub(in crate::host) enum PendingRpcRequest {
     /// `textDocument/documentSymbol` reply used to resolve `@symbol:` mentions.
     ChatResolveSymbols,
     AgentWrite {
+        seq: u64,
         call_id: String,
         abs_path: String,
         display_path: String,
@@ -229,16 +232,19 @@ pub(in crate::host) enum PendingRpcRequest {
     },
     /// Multi-file `apply_patch`: sequential `winc/writeFile` calls with one combined tool result.
     AgentPatchWrite {
+        seq: u64,
         call_id: String,
         files: Vec<StagedPatchWrite>,
         index: usize,
         results: Vec<String>,
     },
     AgentRun {
+        seq: u64,
         call_id: String,
         command: String,
     },
     AgentSubagentGetSecret {
+        seq: u64,
         call_id: String,
         cfg: crate::chat::llm::ChatModelConfig,
         task: String,
@@ -258,20 +264,24 @@ pub(in crate::host) enum PendingRpcRequest {
         hunk_index: usize,
     },
     AgentSymbols {
+        seq: u64,
         call_id: String,
     },
     AgentLsp {
+        seq: u64,
         call_id: String,
         kind: AgentLspKind,
     },
     AgentDiff,
     /// `winc/openTerminal` reply for an agent-started background command.
     AgentBackgroundOpen {
+        seq: u64,
         call_id: String,
         command: String,
     },
     /// `winc/terminalOutput` reply for `read_terminal_output`.
     AgentTerminalOutput {
+        seq: u64,
         call_id: String,
         id: u64,
     },
@@ -478,6 +488,7 @@ pub struct Engine {
     pub(in crate::host) terminal_poll_at: Option<Instant>,
     pub(in crate::host) mcp_poll_at: Option<Instant>,
     pub(in crate::host) pictures: crate::chat::pictures::PictureManager,
+    pub(in crate::host) mcp_browser: crate::chat::mcp_browse::McpBrowserState,
 
     pub(in crate::host) exit: bool,
 }

@@ -183,6 +183,14 @@ use serde_json::json;
     }
 
     #[test]
+    fn parses_prompt_caching_setting() {
+        assert!(!PluginConfig::default().prompt_caching);
+        assert!(PluginConfig::from_settings(&json!({ "promptCaching": true })).prompt_caching);
+        assert!(!PluginConfig::from_settings(&json!({ "promptCaching": false })).prompt_caching);
+        assert!(!PluginConfig::from_settings(&json!({ "promptCaching": "yes" })).prompt_caching);
+    }
+
+    #[test]
     fn parses_acp_init_command_and_builds_launch_line() {
         let cfg = PluginConfig::from_settings(&json!({
             "acpAgent": "pi",

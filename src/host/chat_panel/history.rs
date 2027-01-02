@@ -78,30 +78,63 @@ impl Engine {
         );
     }
 
-    /// Removes the last plain assistant reply and asks the model again with the same history
-    /// (and the attached context of that turn when still available).
+    /// Regenerates the last turn: works after a plain assistant reply, after an error with no
+    /// assistant reply, and after partial tool calls (whole old tool batch is removed).
     pub(super) fn retry_last_turn(&mut self) {
-        let idx = self.chat.session.current().messages.len().checked_sub(1);
-        if let Some(idx) = idx {
-            self.retry_turn(idx);
-        }
+        self.start_retry(None);
     }
 
     pub(super) fn retry_turn(&mut self, idx: usize) {
+        self.start_retry(Some(idx));
+    }
+
+    fn start_retry(&mut self, assistant_idx: Option<usize>) {
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
+            || self.chat.acp_prompt_in_flight
+            || self.chat.subagents_active()
         {
             return;
         }
-        let Some(expanded) = self.chat.session.retry_from_assistant(idx) else {
+        let Some(plan) = self.chat.session.plan_retry_turn(assistant_idx) else {
             return;
         };
-        let context = if self.chat.turn_expanded == expanded {
+        let acp_backend = crate::host::agent_backend::acp_backend_active(self);
+        if !acp_backend
+            && !self.validate_turn_model_support(plan.has_images, self.chat.agent_mode)
+        {
+            return;
+        }
+        let context = if plan.is_latest_user && self.chat.turn_expanded == plan.user_text {
             std::mem::take(&mut self.chat.turn_context)
         } else {
             Vec::new()
         };
-        self.launch_prepared_turn(expanded, context, None);
+        self.chat.session.apply_retry_turn_plan(&plan);
+        self.chat.pending_route = None;
+        self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
+        if acp_backend {
+            // External ACP session still remembers the old exchange; start a fresh session so
+            // the resent prompt isn't duplicated in the agent's context and truncated local
+            // history matches the new session.
+            self.prepare_acp_fresh_session_for_retry();
+        }
+        self.launch_prepared_turn(plan.user_text, context, None);
+    }
+
+    /// Loads a user message into the composer for editing. In ACP mode also resets the
+    /// external session binding so sending the edited message does not replay it on top of
+    /// the old (now-truncated) exchange in the external session.
+    pub(in crate::host) fn edit_user_turn_for_composer(&mut self, idx: usize) -> Option<String> {
+        if self.chat.session.streaming || self.chat.agent_turn_active || self.chat.acp_prompt_in_flight {
+            return None;
+        }
+        let acp_backend = crate::host::agent_backend::acp_backend_active(self);
+        let text = self.chat.session.edit_from_user(idx)?;
+        if acp_backend {
+            self.prepare_acp_fresh_session_for_retry();
+        }
+        Some(text)
     }
 }

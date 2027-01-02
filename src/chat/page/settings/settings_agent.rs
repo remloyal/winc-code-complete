@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::chat::panel_settings::{value_index, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES};
-use crate::chat::routing::join_roles;
+use crate::chat::routing::{join_roles, RoutingMode};
 
 use super::settings_labels::*;
 
@@ -301,6 +301,26 @@ fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
         UiLocale::En => vec!["Manual".to_owned(), "Suggest".to_owned(), "Auto".to_owned()],
         UiLocale::Zh => vec!["手动".to_owned(), "建议".to_owned(), "自动".to_owned()],
     };
+    let mode_hint = match (&draft.routing.mode, locale) {
+        (RoutingMode::Manual, UiLocale::En) => {
+            "Default-agent turns are never auto-routed; delegation still works via the delegate_to_acp tool."
+        }
+        (RoutingMode::Manual, UiLocale::Zh) => {
+            "默认 Agent 轮次不会自动路由；仍可通过 delegate_to_acp 工具委派任务。"
+        }
+        (RoutingMode::Suggest, UiLocale::En) => {
+            "Suggests a matching ACP agent in a card and waits for you to click Use (or Use default agent) before delegating."
+        }
+        (RoutingMode::Suggest, UiLocale::Zh) => {
+            "在卡片中建议匹配的 ACP Agent，等待你点击“使用”或“使用默认 Agent”后才委派。"
+        }
+        (RoutingMode::Auto, UiLocale::En) => {
+            "Automatically delegates matching turns to the chosen ACP agent without a confirmation card."
+        }
+        (RoutingMode::Auto, UiLocale::Zh) => {
+            "匹配时直接把本轮委派给选定的 ACP Agent，无需点击确认卡片。"
+        }
+    };
     body.push(field_group(
         match locale {
             UiLocale::En => "Routing mode",
@@ -312,11 +332,11 @@ fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
             value_index(&mode_values, draft.routing.mode.as_str()),
             false,
             match locale {
-                UiLocale::En => "Manual uses only the selected ACP agent; Suggest proposes agents; Auto delegates to enabled agents",
-                UiLocale::Zh => "手动仅使用所选 ACP Agent；建议由模型推荐 Agent；自动委派给已启用的 Agent",
+                UiLocale::En => "Manual: never auto-route. Suggest: show a suggestion card and wait for confirmation. Auto: delegate matching turns immediately without confirmation.",
+                UiLocale::Zh => "手动：不自动路由。建议：弹出建议卡片并等待确认后再委派。自动：匹配时直接委派，无需确认。",
             },
         ),
-        None,
+        Some(mode_hint),
     ));
     let mut decision_labels = vec![
         match locale {
@@ -370,8 +390,8 @@ fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
             decision_selected,
             false,
             match locale {
-                UiLocale::En => "Model used to choose or suggest ACP agents",
-                UiLocale::Zh => "用于选择或建议 ACP Agent 的模型",
+                UiLocale::En => "Model used to choose an ACP agent: Suggest shows its choice on a confirmation card, Auto delegates directly to it. Off uses keyword heuristics.",
+                UiLocale::Zh => "用于选择 ACP Agent 的模型：建议模式会将其结果显示在确认卡片上；自动模式会直接按其选择委派。关闭时使用关键词启发式。",
             },
         ),
         None,
@@ -410,6 +430,13 @@ fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
         let remove_label = match locale {
             UiLocale::En => "Remove",
             UiLocale::Zh => "移除",
+        };
+        // Compact JSON object string when non-empty, empty input otherwise; keep in sync
+        // with the handler/sync convention for `routing_agent_options:{index}`.
+        let options_text = if agent.config_options.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&agent.config_options).unwrap_or_default()
         };
         body.push(json!({
             "type": "box",
@@ -510,13 +537,44 @@ fn build_acp_routing_section(draft: &SettingsDraft, locale: UiLocale) -> Value {
                             },
                         )
                     ]
-                })
+                }),
+                json!({
+                    "type": "box",
+                    "direction": "row",
+                    "gap": 4,
+                    "children": [
+                        text_input(
+                            &format!("routing_agent_model:{index}"),
+                            agent.model.as_deref().unwrap_or(""),
+                            match locale {
+                                UiLocale::En => "Model override (optional)",
+                                UiLocale::Zh => "模型覆盖（可选）",
+                            },
+                        ),
+                        text_input(
+                            &format!("routing_agent_mode:{index}"),
+                            agent.mode.as_deref().unwrap_or(""),
+                            match locale {
+                                UiLocale::En => "Mode override (optional)",
+                                UiLocale::Zh => "模式覆盖（可选）",
+                            },
+                        )
+                    ]
+                }),
+                text_input(
+                    &format!("routing_agent_options:{index}"),
+                    &options_text,
+                    match locale {
+                        UiLocale::En => "Extra config options JSON (optional), e.g. {\"verbosity\":\"high\"}",
+                        UiLocale::Zh => "额外配置选项 JSON（可选），如 {\"verbosity\":\"high\"}",
+                    },
+                )
             ]
         }));
     }
     body.push(muted_text(match locale {
-        UiLocale::En => "Roles are comma-separated tags such as coding, review, research. Delegation and suggestions only use enabled agents; the default agent is tried first, falling back to the first enabled agent.",
-        UiLocale::Zh => "角色为逗号分隔的标签，如 coding、review、research。委派与建议只使用已启用的 Agent；优先使用默认 Agent，否则回退到第一个已启用的 Agent。",
+        UiLocale::En => "Roles are comma-separated tags such as coding, review, research. Delegation and suggestions only use enabled agents; the default agent is tried first, falling back to the first enabled agent. Model/Mode override the ACP session before prompting; Extra options is a JSON object whose keys are session config option ids.",
+        UiLocale::Zh => "角色为逗号分隔的标签，如 coding、review、research。委派与建议只使用已启用的 Agent；优先使用默认 Agent，否则回退到第一个已启用的 Agent。模型/模式会在发送提示前覆盖 ACP 会话选项；额外选项为 JSON 对象，键为会话配置项 id。",
     }));
     body.push(json!({
         "type": "box",

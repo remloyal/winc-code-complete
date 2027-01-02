@@ -1,35 +1,38 @@
 //! Plugin-initiated ACP task delegation: one dedicated ACP process/session per delegated task.
 
+#[path = "delegation_overrides.rs"]
+mod delegation_overrides;
+#[path = "delegation_stream.rs"]
+mod delegation_stream;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::acp::{
-    auth_error, Incoming, Update, AUTH_REQUIRED, CLOSED, TIMEOUT,
-};
+use crate::acp::{auth_error, Incoming, Update, AUTH_REQUIRED, CLOSED, TIMEOUT};
 use crate::autocomplete::WorkerEvent;
 use crate::chat::routing::{AcpRouteAgent, AcpRoutingConfig};
 use crate::chat::session::ToolCall;
 use crate::chat::{AcpPermission, DelegatedAcpHandle, DelegatedAcpTask};
-use crate::config::{normalize_acp_agent_preset, AgentBackend, PluginConfig};
+use crate::config::{AgentBackend, PluginConfig};
 use crate::host::Engine;
 use crate::{log_debug, log_warn};
 
-const MAX_DELEGATED_TEXT: usize = 12_000;
-const MAX_BUFFER_BYTES: usize = 200_000;
+use delegation_overrides::{
+    apply_route_launch, apply_route_overrides, send_step_event, RouteOverrides, STEP_METHOD,
+};
+use delegation_stream::{
+    apply_session_update, clip_text, persisted_task_snapshot, push_step, MAX_DELEGATED_TEXT,
+};
 
-fn clip_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
-}
+const MAX_BUFFER_BYTES: usize = 200_000;
+const MAX_PERSISTED_TASKS: usize = 20;
+const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_millis(800);
 
 fn cancel_pending_permissions(
     permissions: &mut Vec<AcpPermission>,
@@ -53,18 +56,53 @@ fn cancel_pending_permissions(
     }
 }
 
-pub(in crate::host) fn cleanup_delegated_tab_state(tab: &mut crate::chat::TabState) {
+/// Shared cleanup for delegated handles + tasks of one tab: cancels pending permissions,
+/// notifies `session/cancel`, stops processes, kills owner terminals and marks running tasks
+/// cancelled. Used by tab close/reset cleanup, Stop, and `cancel_delegated_acp_tasks`.
+fn cancel_tab_delegated_handles(tab: &mut crate::chat::TabState) {
     let handles = std::mem::take(&mut tab.delegated_acp_handles);
     for handle in handles {
+        if let Some(session_id) = handle.session_id.as_deref() {
+            handle
+                .conn
+                .notify("session/cancel", json!({ "sessionId": session_id }));
+        }
         cancel_pending_permissions(&mut tab.acp_permissions, &handle.conn);
-        handle.conn.stop(handle.session_id.clone());
         crate::host::acp_panel::cleanup_terminals(handle.owner);
+        handle.conn.stop(handle.session_id.clone());
     }
     for task in &mut tab.delegated_acp {
         if task.status == "running" {
             task.status = "cancelled".to_owned();
         }
     }
+}
+
+pub(in crate::host) fn cleanup_delegated_tab_state(tab: &mut crate::chat::TabState) {
+    cancel_tab_delegated_handles(tab);
+}
+
+/// Throttles history writes during streamed task progress (at most one save per task
+/// per `PROGRESS_PERSIST_INTERVAL`), keyed by `(conversation_id, task_id)`.
+fn should_persist_progress(conversation_id: u64, task_id: u64) -> bool {
+    static TIMES: std::sync::OnceLock<Mutex<HashMap<(u64, u64), Instant>>> =
+        std::sync::OnceLock::new();
+    let times = TIMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut guard = times
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() > 256 {
+        guard.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+    }
+    let key = (conversation_id, task_id);
+    let due = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= PROGRESS_PERSIST_INTERVAL);
+    if due {
+        guard.insert(key, now);
+    }
+    due
 }
 
 struct DelegatedSessionArgs {
@@ -80,6 +118,7 @@ struct DelegatedSessionArgs {
     worker_tx: UnboundedSender<WorkerEvent>,
     tab_id: u64,
     task_id: u64,
+    overrides: RouteOverrides,
 }
 
 fn initialize_params() -> Value {
@@ -254,6 +293,16 @@ fn run_delegated_session(args: DelegatedSessionArgs) -> Result<String, String> {
         task_id: args.task_id,
         session_id: session_id.clone(),
     });
+    if !args.overrides.is_empty() {
+        apply_route_overrides(
+            &args.conn,
+            &session_id,
+            &created,
+            &args.overrides,
+            args.timeout,
+            &|line| send_step_event(&args.worker_tx, args.tab_id, args.task_id, &line),
+        );
+    }
     let blocks = filter_prompt_blocks(args.blocks, &capabilities);
     let result = args
         .conn
@@ -346,29 +395,14 @@ impl Engine {
         call_id: Option<String>,
     ) -> Result<u64, String> {
         let route = self.resolve_delegated_route(agent_query, role_query)?;
+        let route_name = route.display_name();
         let role_label = role_query
             .map(str::trim)
             .filter(|role| !role.is_empty())
             .map(str::to_owned);
         let mut config: PluginConfig = self.config.clone();
         config.agent_backend = AgentBackend::Acp;
-        config.acp_agent = normalize_acp_agent_preset(&route.preset);
-        if let Some(command) = route
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            config.acp_command = command.to_owned();
-        }
-        if let Some(init) = route
-            .init_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            config.acp_init_command = init.to_owned();
-        }
+        apply_route_launch(&mut config, &route);
         let command = config.acp_command_line().ok_or_else(|| {
             format!(
                 "ACP agent `{}` command is not configured (set a command in the routing entry or acpCommand).",
@@ -384,6 +418,7 @@ impl Engine {
         };
         launch.env.extend(config.acp_environment());
         let display_line = launch_line.unwrap_or(command);
+        let overrides = RouteOverrides::from_route(&route);
         let cwd = self
             .workspace_root
             .as_ref()
@@ -401,7 +436,25 @@ impl Engine {
         let timeout = crate::host::acp_panel::acp_setup_timeout();
 
         let tab_id = self.active_tab_id;
-        self.chat.next_delegated_acp_id = self.chat.next_delegated_acp_id.wrapping_add(1).max(1);
+        let max_existing_id = self
+            .chat
+            .delegated_acp
+            .iter()
+            .map(|task| task.id)
+            .chain(
+                self.chat
+                    .delegated_acp_handles
+                    .iter()
+                    .map(|handle| handle.task_id),
+            )
+            .max()
+            .unwrap_or(0);
+        self.chat.next_delegated_acp_id = self
+            .chat
+            .next_delegated_acp_id
+            .max(max_existing_id)
+            .wrapping_add(1)
+            .max(1);
         let task_id = self.chat.next_delegated_acp_id;
         self.chat.next_acp_conn_id = self.chat.next_acp_conn_id.wrapping_add(1);
         let owner = self.chat.next_acp_conn_id;
@@ -411,7 +464,7 @@ impl Engine {
         log_debug!(
             "delegated acp launch: task={} agent={} command={} cwd={}",
             task_id,
-            route.display_name(),
+            route_name,
             display_line,
             cwd
         );
@@ -440,12 +493,13 @@ impl Engine {
         let task_display = clip_text(&display_task, 2000);
         self.chat.delegated_acp.push(DelegatedAcpTask {
             id: task_id,
-            agent: route.display_name(),
+            agent: route_name,
             role: role_label,
             task: task_display,
             status: "running".to_owned(),
             text: String::new(),
             error: None,
+            ..Default::default()
         });
         let parent_seq = self.chat.stream_seq;
         self.chat.delegated_acp_handles.push(DelegatedAcpHandle {
@@ -456,6 +510,7 @@ impl Engine {
             call_id,
             parent_seq,
         });
+        self.persist_delegated_tasks();
         self.render_chat_full();
 
         let thread_conn = conn.clone();
@@ -474,6 +529,7 @@ impl Engine {
                 worker_tx: thread_tx.clone(),
                 tab_id,
                 task_id,
+                overrides,
             });
             let _ = thread_tx.send(WorkerEvent::DelegatedAcpDone {
                 tab_id,
@@ -526,7 +582,7 @@ impl Engine {
     }
 
     pub(in crate::host) fn delegated_acp_incoming(&mut self, task_id: u64, incoming: Incoming) {
-        let Some((conn, owner, session_id, routed)) = self
+        let Some((conn, owner, session_id, routed, parent_seq)) = self
             .chat
             .delegated_acp_handles
             .iter()
@@ -537,6 +593,7 @@ impl Engine {
                     handle.owner,
                     handle.session_id.clone(),
                     handle.call_id.is_none(),
+                    handle.parent_seq,
                 )
             })
         else {
@@ -545,7 +602,27 @@ impl Engine {
         match incoming {
             Incoming::Notification { method, params } => {
                 if method == "$/cancel_request" {
-                    self.acp_cancel_request(&params);
+                    self.acp_cancel_request(&conn, &params);
+                    return;
+                }
+                if method == STEP_METHOD {
+                    let line = params
+                        .get("line")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !line.trim().is_empty() {
+                        if let Some(task) = self
+                            .chat
+                            .delegated_acp
+                            .iter_mut()
+                            .find(|task| task.id == task_id && task.status == "running")
+                        {
+                            push_step(task, &line);
+                        }
+                        self.persist_delegated_progress(task_id);
+                        self.render_chat_full();
+                    }
                     return;
                 }
                 if method != "session/update" {
@@ -563,23 +640,27 @@ impl Engine {
                 let Some(update_value) = params.get("update") else {
                     return;
                 };
-                if let Update::Message(text) = crate::acp::update(update_value) {
-                    if text.is_empty() {
-                        return;
-                    }
-                    if routed && self.chat.session.streaming {
-                        self.chat.session.append_delta(&text);
-                    }
-                    if let Some(task) = self
-                        .chat
-                        .delegated_acp
-                        .iter_mut()
-                        .find(|task| task.id == task_id)
+                let update = crate::acp::update(update_value);
+                if let Update::Message(text) = &update {
+                    if !text.is_empty()
+                        && routed
+                        && parent_seq == self.chat.stream_seq
+                        && self.chat.session.streaming
                     {
-                        if task.text.chars().count() < MAX_DELEGATED_TEXT {
-                            task.text.push_str(&text);
-                        }
+                        self.chat.session.append_delta(text);
                     }
+                }
+                let mut changed = false;
+                if let Some(task) = self
+                    .chat
+                    .delegated_acp
+                    .iter_mut()
+                    .find(|task| task.id == task_id && task.status == "running")
+                {
+                    changed = apply_session_update(task, &update);
+                }
+                if changed {
+                    self.persist_delegated_progress(task_id);
                     self.render_chat_full();
                 }
             }
@@ -615,10 +696,10 @@ impl Engine {
             .iter()
             .position(|task| task.id == task_id)
         else {
+            self.persist_delegated_tasks();
             return;
         };
         let call_id = handle.call_id.clone();
-        let routed = call_id.is_none();
         let parent_seq = handle.parent_seq;
         match result {
             Ok(text) => {
@@ -628,21 +709,22 @@ impl Engine {
                     task.text = text.clone();
                     task.error = None;
                 }
-                if let Some(call_id) = call_id {
-                    if self.chat.agent_turn_active {
-                        self.append_agent_tool_result(&call_id, &text);
-                        self.render_chat_full();
-                        self.process_next_tool_call();
-                    } else {
-                        self.render_chat_full();
+                self.persist_delegated_tasks();
+                match call_id {
+                    Some(call_id) => {
+                        // Ignore late results from a stopped/replaced parent turn.
+                        if self.is_current_tool_call(parent_seq, &call_id) {
+                            self.append_agent_tool_result(&call_id, &text);
+                            self.process_next_tool_call();
+                        }
                     }
-                } else {
-                    if self.chat.session.streaming && parent_seq == self.chat.stream_seq {
-                        self.chat.session.finish_stream(Ok(text.clone()));
-                        self.chat.agent_turn_active = false;
-                        self.chat.pending_apply_target = None;
+                    None => {
+                        if self.chat.session.streaming && parent_seq == self.chat.stream_seq {
+                            self.chat.session.finish_stream(Ok(text));
+                            self.chat.agent_turn_active = false;
+                            self.chat.pending_apply_target = None;
+                        }
                     }
-                    self.render_chat_full();
                 }
             }
             Err(err) => {
@@ -656,47 +738,221 @@ impl Engine {
                         task.error = Some(err.clone());
                     }
                 }
-                if let Some(call_id) = call_id {
-                    if self.chat.agent_turn_active {
-                        let message = if cancelled {
-                            "Error: delegated task cancelled.".to_owned()
-                        } else {
-                            format!("Error: {err}")
-                        };
-                        self.append_agent_tool_result(&call_id, &message);
-                        self.process_next_tool_call();
-                    } else {
-                        self.render_chat_full();
-                    }
-                } else {
-                    if self.chat.session.streaming && parent_seq == self.chat.stream_seq {
-                        if cancelled {
-                            self.chat.session.stop_stream();
-                        } else {
-                            self.chat.session.finish_stream(Err(err));
+                self.persist_delegated_tasks();
+                match call_id {
+                    Some(call_id) => {
+                        if self.is_current_tool_call(parent_seq, &call_id) {
+                            let message = if cancelled {
+                                "Error: delegated task cancelled.".to_owned()
+                            } else {
+                                format!("Error: {err}")
+                            };
+                            self.append_agent_tool_result(&call_id, &message);
+                            self.process_next_tool_call();
                         }
-                        self.chat.agent_turn_active = false;
-                        self.chat.pending_apply_target = None;
                     }
-                    self.render_chat_full();
+                    None => {
+                        if self.chat.session.streaming && parent_seq == self.chat.stream_seq {
+                            if cancelled {
+                                self.chat.session.stop_stream();
+                            } else {
+                                self.chat.session.finish_stream(Err(err));
+                            }
+                            self.chat.agent_turn_active = false;
+                            self.chat.pending_apply_target = None;
+                        }
+                    }
                 }
             }
         }
-        let _ = routed;
+        self.render_chat_full();
+    }
+
+    /// Syncs the active tab's delegated task cards into the active conversation and saves history.
+    pub(in crate::host) fn persist_delegated_tasks(&mut self) {
+        let start = self
+            .chat
+            .delegated_acp
+            .len()
+            .saturating_sub(MAX_PERSISTED_TASKS);
+        let stored: Vec<DelegatedAcpTask> = self.chat.delegated_acp[start..]
+            .iter()
+            .map(persisted_task_snapshot)
+            .collect();
+        self.chat.session.current_mut().delegated_tasks = stored;
+        self.chat.session.save();
+    }
+
+    fn persist_delegated_progress(&mut self, task_id: u64) {
+        let conversation_id = self.chat.session.current().id;
+        if should_persist_progress(conversation_id, task_id) {
+            self.persist_delegated_tasks();
+        }
+    }
+
+    /// Loads persisted delegated task cards for the active conversation (called on tab switch,
+    /// history conversation open, and startup after tabs restore). Live runtime entries with a
+    /// handle win; stale `running` entries without a live handle are marked `cancelled`.
+    pub(in crate::host) fn restore_delegated_tasks_for_conversation(&mut self) {
+        let stored = self.chat.session.current().delegated_tasks.clone();
+        let mut restored: Vec<DelegatedAcpTask> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut changed = false;
+        let mut max_id = 0u64;
+        for mut task in stored.into_iter().rev() {
+            if !seen.insert(task.id) {
+                continue;
+            }
+            max_id = max_id.max(task.id);
+            let live = self
+                .chat
+                .delegated_acp_handles
+                .iter()
+                .any(|handle| handle.task_id == task.id);
+            if live {
+                restored.push(
+                    self.chat
+                        .delegated_acp
+                        .iter()
+                        .find(|runtime| runtime.id == task.id)
+                        .cloned()
+                        .unwrap_or(task),
+                );
+            } else {
+                if task.status == "running" {
+                    task.status = "cancelled".to_owned();
+                    changed = true;
+                }
+                restored.push(task);
+            }
+        }
+        // Preserve live in-memory tasks that were not persisted yet.
+        for handle in &self.chat.delegated_acp_handles {
+            if !seen.insert(handle.task_id) {
+                continue;
+            }
+            let Some(runtime) = self
+                .chat
+                .delegated_acp
+                .iter()
+                .find(|task| task.id == handle.task_id)
+            else {
+                continue;
+            };
+            max_id = max_id.max(runtime.id);
+            restored.push(runtime.clone());
+        }
+        restored.sort_by_key(|task| task.id);
+        self.chat.next_delegated_acp_id = self.chat.next_delegated_acp_id.max(max_id);
+        self.chat.delegated_acp = restored;
+        if changed {
+            self.persist_delegated_tasks();
+        }
+        self.render_chat_full();
+    }
+
+    /// Handles `deleg_detail:<task_id>` (toggle detail) and `deleg_cancel:<task_id>` (cancel
+    /// one delegated task) actions. Returns `false` when `id` is not a delegation action.
+    pub(in crate::host) fn handle_delegation_action(&mut self, id: &str) -> bool {
+        if let Some(rest) = id.strip_prefix("deleg_detail:") {
+            self.toggle_delegated_task_detail(rest);
+            return true;
+        }
+        if let Some(rest) = id.strip_prefix("deleg_cancel:") {
+            if let Ok(task_id) = rest.trim().parse::<u64>() {
+                self.cancel_delegated_task(task_id);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn toggle_delegated_task_detail(&mut self, raw_id: &str) {
+        let Ok(task_id) = raw_id.trim().parse::<u64>() else {
+            return;
+        };
+        let Some(index) = self
+            .chat
+            .delegated_acp
+            .iter()
+            .position(|task| task.id == task_id)
+        else {
+            return;
+        };
+        self.chat.delegated_acp[index].expanded = !self.chat.delegated_acp[index].expanded;
+        self.persist_delegated_tasks();
+        self.render_chat_full();
+    }
+
+    /// Cancels a single delegated task without touching other in-flight tasks: sends
+    /// `session/cancel` to its connection, kills its terminals/process, drops only its handle,
+    /// marks the task cancelled and unblocks its parent tool call if the turn is still current.
+    fn cancel_delegated_task(&mut self, task_id: u64) {
+        let Some(task_index) = self
+            .chat
+            .delegated_acp
+            .iter()
+            .position(|task| task.id == task_id)
+        else {
+            return;
+        };
+        if self.chat.delegated_acp[task_index].status != "running" {
+            return;
+        }
+        let handle = self
+            .chat
+            .delegated_acp_handles
+            .iter()
+            .position(|handle| handle.task_id == task_id)
+            .map(|index| self.chat.delegated_acp_handles.remove(index));
+        let (call_id, parent_seq) = match handle {
+            Some(handle) => {
+                if let Some(session_id) = handle.session_id.as_deref() {
+                    handle
+                        .conn
+                        .notify("session/cancel", json!({ "sessionId": session_id }));
+                }
+                cancel_pending_permissions(&mut self.chat.acp_permissions, &handle.conn);
+                crate::host::acp_panel::cleanup_terminals(handle.owner);
+                handle.conn.stop(handle.session_id.clone());
+                (handle.call_id, Some(handle.parent_seq))
+            }
+            None => (None, None),
+        };
+        {
+            let task = &mut self.chat.delegated_acp[task_index];
+            task.status = "cancelled".to_owned();
+            task.error = None;
+            push_step(task, "cancelled by user");
+        }
+        self.persist_delegated_tasks();
+        let Some(call_id) = call_id else {
+            // Routed turn: end an active delegated stream cleanly (partial text is kept).
+            let current_parent = parent_seq
+                .is_some_and(|seq| seq == self.chat.stream_seq && self.chat.session.streaming);
+            if current_parent {
+                self.chat.session.stop_stream();
+                self.chat.session.notice = Some(match self.locale {
+                    crate::i18n::UiLocale::En => "Delegated task cancelled by user.".to_owned(),
+                    crate::i18n::UiLocale::Zh => "已取消委派的 ACP 任务。".to_owned(),
+                });
+                self.chat.agent_turn_active = false;
+                self.chat.pending_apply_target = None;
+            }
+            self.render_chat_full();
+            return;
+        };
+        let current = parent_seq.is_some_and(|seq| self.is_current_tool_call(seq, &call_id));
+        if current {
+            self.append_agent_tool_result(&call_id, "Delegated task cancelled by user.");
+            self.process_next_tool_call();
+        }
+        self.render_chat_full();
     }
 
     /// Cancels and clears all delegated ACP tasks of the active tab (used on Stop/reset).
     pub(in crate::host) fn cancel_delegated_acp_tasks(&mut self) {
-        let handles = std::mem::take(&mut self.chat.delegated_acp_handles);
-        for handle in handles {
-            cancel_pending_permissions(&mut self.chat.acp_permissions, &handle.conn);
-            handle.conn.stop(handle.session_id.clone());
-            crate::host::acp_panel::cleanup_terminals(handle.owner);
-        }
-        for task in &mut self.chat.delegated_acp {
-            if task.status == "running" {
-                task.status = "cancelled".to_owned();
-            }
-        }
+        cancel_tab_delegated_handles(&mut self.chat.tab);
+        self.persist_delegated_tasks();
     }
 }

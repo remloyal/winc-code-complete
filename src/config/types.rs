@@ -143,6 +143,8 @@ pub struct PluginConfig {
     pub auto_title: bool,
     /// Hide thoughts and tool calls in the main chat transcript.
     pub concise_chat: bool,
+    /// Enable explicit provider prompt caching breakpoints (Anthropic cache_control).
+    pub prompt_caching: bool,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
     /// Agent mode backend: rig-agent loop or external ACP agent.
@@ -196,6 +198,7 @@ impl Default for PluginConfig {
             auto_context: true,
             auto_title: true,
             concise_chat: false,
+            prompt_caching: false,
             approval_policy: ApprovalPolicy::Ask,
             agent_backend: AgentBackend::Rig,
             acp_agent: "claude".to_owned(),

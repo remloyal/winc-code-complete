@@ -80,6 +80,13 @@
                                              "description":  "%setting.anthropicApiKey.description%",
                                              "type":  "secret",
                                              "placeholder":  "%setting.apiKey.placeholder%"
+                                         },
+                                         {
+                                             "key":  "promptCaching",
+                                             "title":  "%setting.promptCaching.title%",
+                                             "description":  "%setting.promptCaching.description%",
+                                             "type":  "boolean",
+                                             "default":  false
                                          }
                                      ],
                         "keybindings":  [

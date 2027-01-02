@@ -28,7 +28,7 @@ use crate::autocomplete::generate::TokenUsage;
 use crate::chat::image::ImageAttachment;
 
 const MAX_CONVERSATIONS: usize = 20;
-const MAX_STORED_MESSAGES: usize = 60;
+const MAX_STORED_MESSAGES: usize = 200;
 const MAX_CONTEXT_CHARS: usize = 12_000;
 const MAX_SUMMARY_CHARS: usize = 2000;
 const AUTO_COMPACT_MESSAGES: usize = 40;

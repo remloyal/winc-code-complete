@@ -32,6 +32,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentRun {
+                    seq: self.chat.stream_seq,
                     call_id: call.id.clone(),
                     command: command.clone(),
                 },
@@ -161,6 +162,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentBackgroundOpen {
+                    seq: self.chat.stream_seq,
                     call_id: call.id.clone(),
                     command: command.clone(),
                 },
@@ -215,6 +217,7 @@ impl Engine {
                 sent_at: Instant::now(),
                 tab_id: self.active_tab_id,
                 request: PendingRpcRequest::AgentTerminalOutput {
+                    seq: self.chat.stream_seq,
                     call_id: call.id.clone(),
                     id: terminal_id,
                 },

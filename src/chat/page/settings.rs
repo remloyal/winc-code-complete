@@ -3,6 +3,7 @@ use super::*;
 mod settings_agent;
 mod settings_completion;
 pub(super) mod settings_labels;
+mod settings_mcp_browser;
 mod settings_model;
 mod settings_project;
 
@@ -92,6 +93,10 @@ pub(super) fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> V
     }));
     fim.extend(build_embeddings_tab(draft, locale));
     let mut agent = build_agent_tab(opts, draft, locale);
+    agent.push(settings_mcp_browser::mcp_browser_section(
+        opts.mcp_browser,
+        locale,
+    ));
     agent.extend(build_rules_tab(draft, locale));
     let logs = build_logs_tab(opts, locale);
 

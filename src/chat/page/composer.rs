@@ -413,13 +413,19 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         policy_select["disabled"] = json!(session.streaming);
         actions.push(policy_select);
     }
+    let has_user_turn = session
+        .current()
+        .messages
+        .iter()
+        .any(|m| m.role == "user");
+    let last_is_plain_assistant = session
+        .current()
+        .messages
+        .last()
+        .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty());
     let can_retry = !session.streaming
-        && session.last_error.is_none()
-        && session
-            .current()
-            .messages
-            .last()
-            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty());
+        && has_user_turn
+        && (session.last_error.is_some() || last_is_plain_assistant);
     if can_retry {
         actions.push(button(
             "retry",

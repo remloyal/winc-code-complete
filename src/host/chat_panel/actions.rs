@@ -282,11 +282,11 @@ impl Engine {
             if !self.acp_can_queue() {
                 return;
             }
+            self.cancel_active_turn();
             self.chat.acp_send_after_stop = Some(id);
             for item in &mut self.chat.acp_queue {
                 item.paused = false;
             }
-            self.stop_acp_turn();
             self.chat.session.notice = Some(match self.locale {
                 UiLocale::En => "Stopping the current reply…".to_owned(),
                 UiLocale::Zh => "正在停止当前回复…".to_owned(),
@@ -593,7 +593,21 @@ impl Engine {
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
             _ => {
-                if id == "routing_agent_add" {
+                if self.handle_review_action(id)
+                    || self.handle_local_slash_action(id)
+                    || self.handle_delegation_action(id)
+                    || self.handle_mcp_browser_action(id)
+                {
+                    return;
+                }
+                if id == "prompt_caching_toggle" {
+                    if self.chat.settings_mode {
+                        self.chat.settings_draft.prompt_caching =
+                            !self.chat.settings_draft.prompt_caching;
+                        self.chat.connection_test = None;
+                        self.render_chat_full();
+                    }
+                } else if id == "routing_agent_add" {
                     if self.chat.settings_mode {
                         self.chat
                             .settings_draft
@@ -861,13 +875,15 @@ impl Engine {
                         self.retry_turn(idx);
                     }
                 } else if let Some(idx_str) = id.strip_prefix("edit:") {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        if let Some(text) = self.chat.session.edit_from_user(idx) {
-                            self.chat.pending_apply_target = None;
-                            self.chat.session.draft = text.clone();
-                            self.set_chat_input(&text);
-                            self.render_chat_full();
-                            self.focus_chat_input();
+                    if !busy {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if let Some(text) = self.edit_user_turn_for_composer(idx) {
+                                self.chat.pending_apply_target = None;
+                                self.chat.session.draft = text.clone();
+                                self.set_chat_input(&text);
+                                self.render_chat_full();
+                                self.focus_chat_input();
+                            }
                         }
                     }
                 } else if let Some(conv_str) = id.strip_prefix("conv:") {

@@ -1,5 +1,14 @@
 use super::*;
 
+/// Replaces an existing review entry with the same `abs` in place, or appends it.
+pub(super) fn upsert_edited_file(files: &mut Vec<EditedFile>, entry: EditedFile) {
+    if let Some(existing) = files.iter_mut().find(|e| e.abs == entry.abs) {
+        *existing = entry;
+    } else {
+        files.push(entry);
+    }
+}
+
 impl Engine {
     /// Approval card detail with extra size/existing-destination context for destructive tools.
     pub(in crate::host::chat_panel) fn agent_approval_details(&self, name: &str, args: &Value) -> String {
@@ -79,9 +88,19 @@ impl Engine {
             } else if resolved.is_dir() {
                 Err("delete_file only removes files, not directories".to_owned())
             } else {
-                std::fs::remove_file(&resolved)
-                    .map(|_| format!("Deleted {display}"))
-                    .map_err(|err| format!("delete failed: {err}"))
+                // Snapshot before deleting: never remove content we cannot restore.
+                match tools::read_file_text(&root, &resolved, &self.docs) {
+                    Err(err) => Err(format!("cannot read {display} before deleting: {err}")),
+                    Ok(before) => std::fs::remove_file(&resolved)
+                        .map(|_| {
+                            let abs = resolved.to_string_lossy().replace('\\', "/");
+                            let entry = EditedFile::deleted(abs.clone(), display.clone(), before);
+                            upsert_edited_file(&mut self.chat.edited_paths, entry);
+                            self.send_line_marks_for_path(&abs, Vec::new());
+                            format!("Deleted {display} (recorded in review; Undo restores it)")
+                        })
+                        .map_err(|err| format!("delete failed: {err}")),
+                }
             }
         } else {
             let to_input = args.get("to").and_then(Value::as_str).unwrap_or("").trim();
@@ -108,17 +127,64 @@ impl Engine {
                     } else if dest.is_dir() {
                         Err(format!("{dest_display} is a directory"))
                     } else {
-                        if let Some(parent) = dest.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        // Read both snapshots before touching disk so Undo can restore both sides.
+                        let snapshots = tools::read_file_text(&root, &resolved, &self.docs)
+                            .map_err(|err| format!("cannot read {display} before moving: {err}"))
+                            .and_then(|from_before| {
+                                let to_before = if dest.exists() {
+                                    Some(tools::read_file_text(&root, &dest, &self.docs).map_err(
+                                        |err| {
+                                            format!(
+                                                "cannot read destination {dest_display} before overwriting: {err}"
+                                            )
+                                        },
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                Ok((from_before, to_before))
+                            });
+                        match snapshots {
+                            Err(err) => Err(err),
+                            Ok((from_before, to_before)) => {
+                                let prep = match dest.parent() {
+                                    Some(parent) => std::fs::create_dir_all(parent)
+                                        .map_err(|err| format!("cannot create destination dir: {err}")),
+                                    None => Ok(()),
+                                };
+                                prep.and_then(|_| {
+                                    std::fs::rename(&resolved, &dest).or_else(|_| {
+                                        std::fs::copy(&resolved, &dest)
+                                            .and_then(|_| std::fs::remove_file(&resolved))
+                                            .map(|_| ())
+                                    })
+                                    .map_err(|err| format!("move failed: {err}"))
+                                })
+                                .map(|_| {
+                                    let from_abs =
+                                        resolved.to_string_lossy().replace('\\', "/");
+                                    let to_abs = dest.to_string_lossy().replace('\\', "/");
+                                    let entry = EditedFile::moved(
+                                        from_abs.clone(),
+                                        display.clone(),
+                                        from_before.clone(),
+                                        to_abs.clone(),
+                                        dest_display.clone(),
+                                        to_before,
+                                        from_before,
+                                    );
+                                    self.chat
+                                        .edited_paths
+                                        .retain(|e| e.abs != from_abs && e.abs != to_abs);
+                                    self.chat.edited_paths.push(entry);
+                                    self.send_line_marks_for_path(&from_abs, Vec::new());
+                                    self.refresh_edited_line_marks(&to_abs);
+                                    format!(
+                                        "Moved {display} -> {dest_display} (recorded in review)"
+                                    )
+                                })
+                            }
                         }
-                        let moved = std::fs::rename(&resolved, &dest).or_else(|_| {
-                            std::fs::copy(&resolved, &dest)
-                                .and_then(|_| std::fs::remove_file(&resolved))
-                                .map(|_| ())
-                        });
-                        moved
-                            .map(|_| format!("Moved {display} -> {dest_display}"))
-                            .map_err(|err| format!("move failed: {err}"))
                     }
                 }
             }

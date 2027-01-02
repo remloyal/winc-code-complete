@@ -103,9 +103,14 @@ fn schemas_and_approval_flags() {
         summarize_args("move_file", &json!({ "path": "a.rs", "to": "b.rs" })),
         "move a.rs -> b.rs"
     );
-    assert!(
-        approval_details("delete_file", &json!({ "path": "a.rs" })).contains("cannot be undone")
-    );
+    let delete_detail = approval_details("delete_file", &json!({ "path": "a.rs" }));
+    assert!(delete_detail.contains("review card"), "{delete_detail}");
+    assert!(delete_detail.contains("Undo"), "{delete_detail}");
+    assert!(!delete_detail.contains("cannot be undone"), "{delete_detail}");
+    let move_detail =
+        approval_details("move_file", &json!({ "path": "a.rs", "to": "b.rs" }));
+    assert!(move_detail.contains("review card"), "{move_detail}");
+    assert!(!move_detail.contains("cannot be undone"), "{move_detail}");
     assert_eq!(
         summarize_args("fetch_url", &json!({ "url": "https://example.com/docs" })),
         "fetch https://example.com/docs"

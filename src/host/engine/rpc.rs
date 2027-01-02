@@ -108,29 +108,32 @@ impl Engine {
             }
             WorkerEvent::AgentFetch {
                 tab_id,
+                seq,
                 call_id,
                 result,
             } => {
                 self.with_tab_event(tab_id, false, |engine| {
-                    engine.chat_agent_fetch_event(call_id, result);
+                    engine.chat_agent_fetch_event(seq, call_id, result);
                 });
             }
             WorkerEvent::AgentRead {
                 tab_id,
+                seq,
                 call_id,
                 result,
             } => {
                 self.with_tab_event(tab_id, false, |engine| {
-                    engine.chat_agent_read_event(call_id, result);
+                    engine.chat_agent_read_event(seq, call_id, result);
                 });
             }
             WorkerEvent::AgentSubagent {
                 tab_id,
+                seq,
                 call_id,
                 result,
             } => {
                 self.with_tab_event(tab_id, false, |engine| {
-                    engine.chat_agent_subagent_event(call_id, result);
+                    engine.chat_agent_subagent_event(seq, call_id, result);
                 });
             }
             WorkerEvent::McpReady {
@@ -143,11 +146,23 @@ impl Engine {
             } => self.chat_mcp_ready(generation, configs, connections, tools, prompts, failed),
             WorkerEvent::McpCall {
                 tab_id,
+                seq,
                 call_id,
                 result,
             } => {
                 self.with_tab_event(tab_id, false, |engine| {
-                    engine.chat_mcp_call_event(call_id, result);
+                    engine.chat_mcp_call_event(seq, call_id, result);
+                });
+            }
+            WorkerEvent::McpBrowserLoaded {
+                tab_id,
+                request_id,
+                server,
+                kind,
+                result,
+            } => {
+                self.with_tab_event(tab_id, true, |engine| {
+                    engine.mcp_browser_loaded(request_id, server, kind, result);
                 });
             }
             WorkerEvent::McpPromptReady {
@@ -199,11 +214,12 @@ impl Engine {
             }
             WorkerEvent::AgentCodebase {
                 tab_id,
+                seq,
                 call_id,
                 result,
             } => {
                 self.with_tab_event(tab_id, false, |engine| {
-                    engine.chat_agent_codebase_event(call_id, result);
+                    engine.chat_agent_codebase_event(seq, call_id, result);
                 });
             }
             WorkerEvent::Acp { tab_id, event } => {

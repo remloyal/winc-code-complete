@@ -29,6 +29,8 @@ pub struct ChatModelConfig {
     pub max_output_tokens: u64,
     /// Active model advertised parameters (empty = unknown).
     pub supported_parameters: Vec<String>,
+    /// Enable explicit provider prompt caching breakpoints.
+    pub prompt_caching: bool,
 }
 
 impl ChatModelConfig {
@@ -87,6 +89,7 @@ impl ChatModelConfig {
             fallback_models,
             max_output_tokens: cfg.max_output_tokens,
             supported_parameters: cfg.supported_parameters.clone(),
+            prompt_caching: cfg.prompt_caching,
         }
     }
 }

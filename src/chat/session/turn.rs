@@ -164,28 +164,52 @@ impl ChatSession {
         Some((expanded, context))
     }
 
-    /// Truncates history at a plain assistant message `idx` (removing that reply and anything
-    /// after it) so the model can regenerate from there. Returns the last preceding user text.
-    pub fn retry_from_assistant(&mut self, idx: usize) -> Option<String> {
+    /// Computes how to regenerate a turn without mutating history yet.
+    /// `assistant_idx = Some(i)` retries the turn of a specific plain assistant reply `i`;
+    /// `assistant_idx = None` retries the last turn (also after an error or partial tool run
+    /// where no plain assistant reply was stored).
+    pub fn plan_retry_turn(&self, assistant_idx: Option<usize>) -> Option<RetryTurnPlan> {
         if self.streaming {
             return None;
         }
+        let msgs = &self.current().messages;
+        let is_plain_assistant = |i: usize| {
+            msgs.get(i)
+                .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty())
+        };
+        let user_idx = match assistant_idx {
+            Some(i) => {
+                if !is_plain_assistant(i) {
+                    return None;
+                }
+                msgs[..i].iter().rposition(|m| m.role == "user")?
+            }
+            None => msgs.iter().rposition(|m| m.role == "user")?,
+        };
+        let msg = msgs.get(user_idx)?;
+        let is_latest_user = msgs[user_idx + 1..].iter().all(|m| m.role != "user");
+        Some(RetryTurnPlan {
+            user_idx,
+            user_text: msg.content.clone(),
+            has_images: !msg.images.is_empty(),
+            is_latest_user,
+        })
+    }
+
+    /// Applies a retry plan computed by `plan_retry_turn`: removes the entire old assistant
+    /// turn (tool calls, tool results and final reply) and later messages, keeping the user
+    /// message (and its attached images) as the last message so provider/rig requests are valid.
+    pub fn apply_retry_turn_plan(&mut self, plan: &RetryTurnPlan) {
+        let keep = plan.user_idx.saturating_add(1);
         let msgs = &mut self.current_mut().messages;
-        let msg = msgs.get(idx)?;
-        if msg.role != "assistant" || !msg.tool_calls.is_empty() {
-            return None;
+        if msgs.len() > keep {
+            msgs.truncate(keep);
         }
-        let expanded = msgs[..idx]
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.clone())?;
-        msgs.truncate(idx);
         self.current_mut().updated_at = unix_millis();
         self.last_error = None;
         self.notice = None;
+        self.trim_messages();
         self.save();
-        Some(expanded)
     }
 
     /// Truncates history at a user message `idx` and returns its text so the composer can load
@@ -281,6 +305,46 @@ impl ChatSession {
         }
         self.save();
         true
+    }
+}
+
+/// Non-destructive description of a retry regeneration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryTurnPlan {
+    pub user_idx: usize,
+    pub user_text: String,
+    pub has_images: bool,
+    pub is_latest_user: bool,
+}
+
+/// Trims stored history to at most `max_messages` without ever separating an assistant
+/// tool-call message from its `tool` results. Whole oldest turns (from one user message up to
+/// the next) are dropped first; if one single turn exceeds the budget, oldest complete tool
+/// batches are removed from just after that user message.
+pub(super) fn trim_stored_messages(messages: &mut Vec<ChatMessage>, max_messages: usize) {
+    let max_messages = max_messages.max(2);
+    while messages.len() > max_messages {
+        let mut users = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "user")
+            .map(|(i, _)| i);
+        let _first = users.next();
+        if let Some(second_user) = users.next().filter(|idx| *idx > 0) {
+            messages.drain(0..second_user);
+            continue;
+        }
+        // Single user turn (or leading non-user prefix) is larger than the cap: drop the
+        // oldest complete non-user block after the leading user message.
+        let start = usize::from(messages.first().is_some_and(|m| m.role == "user"));
+        if start >= messages.len().saturating_sub(1) {
+            break;
+        }
+        let mut end = start + 1;
+        while end < messages.len() && messages[end].role == "tool" {
+            end += 1;
+        }
+        messages.drain(start..end);
     }
 }
 

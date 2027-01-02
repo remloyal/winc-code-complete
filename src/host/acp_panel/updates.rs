@@ -13,7 +13,9 @@ use super::{terminals::format_tool_content, Engine};
 impl Engine {
     pub(super) fn acp_notification(&mut self, method: &str, params: &Value) {
         if method == "$/cancel_request" {
-            self.acp_cancel_request(params);
+            if let Some(conn) = self.chat.acp.as_ref().map(|rt| rt.conn.clone()) {
+                self.acp_cancel_request(&conn, params);
+            }
             return;
         }
         if method != "session/update" {

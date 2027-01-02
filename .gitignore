@@ -1,3 +1,5 @@
 /target/
 /plugins/winc-complete/.winc-bin/
 /.zcode/
+/.morph/
+/response_data_*.json

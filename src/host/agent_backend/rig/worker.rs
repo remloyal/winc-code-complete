@@ -91,11 +91,13 @@ async fn drive_rig_turn(
     reasoning_effort: Option<&str>,
 ) -> Result<ChatTurnResult, FimError> {
     let mut converted = convert::messages_to_rig(messages);
-    let Some(prompt) = converted.pop() else {
+    // Always pass an actual user message as the rig prompt; trailing tool results stay in history.
+    let Some(prompt_idx) = messages.iter().rposition(|m| m.role == "user") else {
         return Err(FimError::Network(
-            "rig: conversation has no prompt message".to_owned(),
+            "rig: conversation has no user prompt message".to_owned(),
         ));
     };
+    let prompt = converted.remove(prompt_idx);
     let spec = RunSpec {
         // No fixed tool-step limit in Agent mode; the turn ends when the model answers or the
         // user presses Stop.
@@ -110,51 +112,7 @@ async fn drive_rig_turn(
     let mut last_content = String::new();
 
     loop {
-        let step = match run.next_step() {
-            Ok(step) => step,
-            Err(PromptError::MaxTurns {
-                max_turns,
-                chat_history,
-                ..
-            }) => {
-                // Budget exhausted: ask for a final answer without tools so the gathered work is
-                // summarized instead of ending abruptly.
-                let mut final_messages = convert::messages_from_rig(chat_history.iter());
-                final_messages.push(ChatMessage::new(
-                    "user",
-                    format!(
-                        "You have reached the tool-call step limit ({max_turns}). Do not call any more tools. Based on the conversation and tool results so far, give your final answer to the user now, and note anything that remains unfinished."
-                    ),
-                ));
-                let summary = client
-                    .chat_stream(
-                        cfg,
-                        api_key,
-                        &final_messages,
-                        None,
-                        reasoning_effort,
-                        |delta| {
-                            let _ = tx.send(WorkerEvent::ChatDelta {
-                                tab_id,
-                                seq,
-                                text: delta.to_owned(),
-                            });
-                        },
-                    )
-                    .await?;
-                let content = if summary.content.trim().is_empty() {
-                    format!("Stopped: reached the maximum of {max_turns} agent steps.")
-                } else {
-                    summary.content
-                };
-                return Ok(ChatTurnResult {
-                    content,
-                    tool_calls: Vec::new(),
-                    usage: summary.usage,
-                });
-            }
-            Err(err) => return Err(rig_error(err)),
-        };
+        let step = run.next_step().map_err(rig_error)?;
         match step {
             AgentRunStep::Done(response) => {
                 return Ok(ChatTurnResult {
@@ -222,26 +180,49 @@ async fn drive_rig_turn(
                 if calls.is_empty() {
                     continue;
                 }
+                // Give every call in this batch a distinct engine-facing id so duplicate model
+                // ids cannot stall result collection, then match answers by batch position.
+                let mut used_ids = std::collections::HashSet::new();
                 let mut descriptors = Vec::with_capacity(calls.len());
-                for pending in &calls {
+                for (idx, pending) in calls.iter().enumerate() {
+                    let raw_id = match pending {
+                        PendingToolCall::Execute(call) => call.id().to_string(),
+                        PendingToolCall::Malformed(call) => call.id().to_string(),
+                        _ => {
+                            return Err(FimError::Network(
+                                "rig: unsupported pending tool call variant".to_owned(),
+                            ));
+                        }
+                    };
+                    let mut id = if raw_id.trim().is_empty() {
+                        format!("call_{}", idx + 1)
+                    } else {
+                        raw_id
+                    };
+                    let mut suffix = 1usize;
+                    while !used_ids.insert(id.clone()) {
+                        id = format!("{id}_{suffix}");
+                        suffix += 1;
+                    }
                     let descriptor = match pending {
                         PendingToolCall::Execute(call) => ToolCall {
-                            id: call.id().to_string(),
+                            id,
                             name: call.name().as_str().to_owned(),
                             arguments: serde_json::to_string(&call.arguments())
                                 .unwrap_or_else(|_| "{}".to_owned()),
                         },
                         PendingToolCall::Malformed(call) => ToolCall {
-                            id: call.id().to_string(),
+                            id,
                             name: call.name().as_str().to_owned(),
                             arguments: call.raw_arguments().to_owned(),
                         },
-                        _ => continue,
+                        _ => {
+                            return Err(FimError::Network(
+                                "rig: unsupported pending tool call variant".to_owned(),
+                            ));
+                        }
                     };
                     descriptors.push(descriptor);
-                }
-                if descriptors.is_empty() {
-                    continue;
                 }
                 let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<(String, String)>();
                 let _ = tx.send(WorkerEvent::RigToolCalls {
@@ -266,21 +247,24 @@ async fn drive_rig_turn(
                     }
                 }
                 let mut answers = Vec::with_capacity(calls.len());
-                for pending in calls {
+                for (pending, descriptor) in calls.into_iter().zip(descriptors.iter()) {
                     match pending {
                         PendingToolCall::Execute(call) => {
-                            let id = call.id().to_string();
-                            let text = results.remove(&id).unwrap_or_default();
+                            let text = results.get(&descriptor.id).cloned().unwrap_or_default();
                             answers.push(call.answer(ToolResult::success(ToolOutput::text(text))));
                         }
                         PendingToolCall::Malformed(call) => {
-                            let id = call.id().to_string();
                             let reason = results
-                                .remove(&id)
+                                .get(&descriptor.id)
+                                .cloned()
                                 .unwrap_or_else(|| "Invalid tool arguments.".to_owned());
                             answers.push(call.answer(Some(InvalidToolCallAction::skip(reason))));
                         }
-                        _ => {}
+                        _ => {
+                            return Err(FimError::Network(
+                                "rig: unsupported pending tool call variant".to_owned(),
+                            ));
+                        }
                     }
                 }
                 run.answer_all(answers).map_err(rig_error)?;

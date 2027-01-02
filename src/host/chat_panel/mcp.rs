@@ -218,6 +218,16 @@ impl Engine {
         self.chat.mcp_tools.clear();
         self.chat.mcp_prompts.clear();
         self.chat.mcp_prompt_lookup = None;
+        self.mcp_browser.request_seq = self.mcp_browser.request_seq.wrapping_add(1);
+        self.mcp_browser.read_seq = self.mcp_browser.read_seq.wrapping_add(1);
+        self.mcp_browser.pending_servers.clear();
+        self.mcp_browser.loading = false;
+        self.mcp_browser.resources.clear();
+        self.mcp_browser.prompts.clear();
+        self.mcp_browser.detail_title = None;
+        self.mcp_browser.detail_text = None;
+        self.mcp_browser.detail_uri = None;
+        self.mcp_browser.error = None;
         page::set_mcp_prompts(Vec::new());
         for (_, connection) in self.chat.mcp_connections.drain(..) {
             connection.stop();
@@ -464,6 +474,9 @@ impl Engine {
                 ),
             });
         }
+        if self.mcp_browser.open && self.chat.settings_mode {
+            self.refresh_mcp_browser();
+        }
         if self.chat.open && (self.chat.settings_mode || refresh_notice) {
             self.render_chat_full();
         }
@@ -501,6 +514,7 @@ impl Engine {
         let tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
         let call_id = call.id.clone();
+        let seq = self.chat.stream_seq;
         let original_name = tool.original_name.clone();
         tokio::task::spawn_blocking(move || {
             let result = connection
@@ -508,14 +522,15 @@ impl Engine {
                 .and_then(|value| crate::mcp::format_tool_result(&value));
             let _ = tx.send(WorkerEvent::McpCall {
                 tab_id,
+                seq,
                 call_id,
                 result,
             });
         });
     }
 
-    pub(in crate::host) fn chat_mcp_call_event(&mut self, call_id: String, result: Result<String, String>) {
-        if !self.chat.agent_turn_active {
+    pub(in crate::host) fn chat_mcp_call_event(&mut self, seq: u64, call_id: String, result: Result<String, String>) {
+        if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
         let connection_lost = result.as_ref().err().is_some_and(|err| {
@@ -536,5 +551,785 @@ impl Engine {
             self.refresh_mcp();
         }
         self.process_next_tool_call();
+    }
+}
+
+/// Matches `session::MAX_CONTEXT_CHARS` used when building `<code>` context blocks.
+const MAX_MCP_CONTEXT_CHARS: usize = 12_000;
+
+fn fetch_mcp_browser_list(
+    connection: &crate::mcp::McpConnection,
+) -> Result<serde_json::Value, String> {
+    let resources = if connection.has_capability("resources") {
+        connection.list_resources()?
+    } else {
+        Vec::new()
+    };
+    let prompts = if connection.has_capability("prompts") {
+        connection.list_prompts()?
+    } else {
+        Vec::new()
+    };
+    let resources_json: Vec<Value> = resources
+        .iter()
+        .map(|r| {
+            json!({
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mimeType": r.mime_type,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "resources": resources_json,
+        "prompts": serde_json::to_value(&prompts).unwrap_or_else(|_| Value::Array(Vec::new())),
+    }))
+}
+
+impl Engine {
+    fn refresh_mcp_browser(&mut self) {
+        let servers: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)> = self
+            .chat
+            .mcp_connections
+            .iter()
+            .filter(|(name, _)| !self.chat.mcp_disabled.iter().any(|off| off == name))
+            .map(|(name, connection)| (name.clone(), connection.clone()))
+            .collect();
+        self.mcp_browser.request_seq = self.mcp_browser.request_seq.wrapping_add(1);
+        self.mcp_browser.error = None;
+        self.mcp_browser.pending_servers = servers.iter().map(|(name, _)| name.clone()).collect();
+        self.mcp_browser.loading = !servers.is_empty();
+        if servers.is_empty() {
+            return;
+        }
+        let request_id = self.mcp_browser.request_seq;
+        let tab_id = self.active_tab_id;
+        let tx = self.worker_tx.clone();
+        for (server_name, connection) in servers {
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = fetch_mcp_browser_list(&connection);
+                let _ = tx.send(WorkerEvent::McpBrowserLoaded {
+                    tab_id,
+                    request_id,
+                    server: server_name,
+                    kind: "list".to_owned(),
+                    result,
+                });
+            });
+        }
+    }
+
+    fn read_mcp_browser_resource(&mut self, index: usize) {
+        let Some(item) = self.mcp_browser.resources.get(index).cloned() else {
+            return;
+        };
+        let Some(connection) = self
+            .chat
+            .mcp_connections
+            .iter()
+            .find(|(name, _)| name == &item.server)
+            .map(|(_, connection)| connection.clone())
+        else {
+            self.mcp_browser.error = Some(match self.locale {
+                UiLocale::En => format!("MCP server `{}` is not connected.", item.server),
+                UiLocale::Zh => format!("MCP 服务器 `{}` 未连接。", item.server),
+            });
+            return;
+        };
+        self.mcp_browser.read_seq = self.mcp_browser.read_seq.wrapping_add(1);
+        let read_id = self.mcp_browser.read_seq;
+        self.mcp_browser.error = None;
+        let tx = self.worker_tx.clone();
+        let tab_id = self.active_tab_id;
+        let server = item.server;
+        let uri = item.uri;
+        tokio::task::spawn_blocking(move || {
+            let result = connection
+                .read_resource(&uri)
+                .map(|text| json!({ "uri": uri, "text": text }));
+            let _ = tx.send(WorkerEvent::McpBrowserLoaded {
+                tab_id,
+                request_id: read_id,
+                server,
+                kind: "read".to_owned(),
+                result,
+            });
+        });
+    }
+
+    fn use_mcp_browser_prompt(&mut self, index: usize) {
+        let Some((server, prompt)) = self.mcp_browser.prompts.get(index).cloned() else {
+            return;
+        };
+        let Some(command) = crate::chat::mcp_prompt_command(&server, &prompt.name) else {
+            self.mcp_browser.error = Some(match self.locale {
+                UiLocale::En => format!(
+                    "Prompt `{server}/{}` cannot be used as a /mcp command (names with spaces or `:` are unsupported).",
+                    prompt.name
+                ),
+                UiLocale::Zh => format!(
+                    "提示词 `{server}/{}` 无法作为 /mcp 命令使用（名称含空格或 `:` 时不受支持）。",
+                    prompt.name
+                ),
+            });
+            self.render_chat_full();
+            return;
+        };
+        let input = format!("{command} ");
+        self.chat.session.draft = input.clone();
+        self.chat.session.show_help = false;
+        self.chat.session.slash_selected = 0;
+        self.chat.session.slash_closed = false;
+        self.set_chat_input(&input);
+        self.chat.settings_mode = false;
+        self.chat.history_mode = false;
+        self.chat.log_view = None;
+        self.mcp_browser.error = None;
+        self.chat.session.notice = Some(if prompt.arguments.is_empty() {
+            match self.locale {
+                UiLocale::En => {
+                    format!("{server}/{} ready — press Enter to send.", prompt.name)
+                }
+                UiLocale::Zh => format!("{server}/{} 已填入，按 Enter 发送。", prompt.name),
+            }
+        } else {
+            let args = prompt
+                .arguments
+                .iter()
+                .map(|arg| {
+                    if arg.required {
+                        format!("{}=<value>", arg.name)
+                    } else {
+                        format!("[{}=<value>]", arg.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            match self.locale {
+                UiLocale::En => format!(
+                    "{server}/{} arguments: {args} — fill values (or press Enter for optional-only prompts).",
+                    prompt.name
+                ),
+                UiLocale::Zh => format!(
+                    "{server}/{} 参数：{args} — 请补全参数值后按 Enter 发送。",
+                    prompt.name
+                ),
+            }
+        });
+        self.render_chat_full();
+        self.focus_chat_input();
+        self.show_chat_page(true);
+    }
+
+    pub(in crate::host) fn mcp_browser_loaded(
+        &mut self,
+        request_id: u64,
+        server: String,
+        kind: String,
+        result: Result<serde_json::Value, String>,
+    ) {
+        match kind.as_str() {
+            "list" => {
+                if request_id != self.mcp_browser.request_seq {
+                    return;
+                }
+                self.mcp_browser.pending_servers.retain(|name| name != &server);
+                self.mcp_browser.resources.retain(|item| item.server != server);
+                self.mcp_browser.prompts.retain(|(name, _)| name != &server);
+                match result {
+                    Ok(value) => {
+                        if let Some(items) = value.get("resources").and_then(Value::as_array) {
+                            for item in items {
+                                let Some(uri) = item
+                                    .get("uri")
+                                    .and_then(Value::as_str)
+                                    .filter(|uri| !uri.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let name = item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or(uri);
+                                self.mcp_browser.resources.push(
+                                    crate::chat::mcp_browse::McpResourceItem {
+                                        server: server.clone(),
+                                        uri: uri.to_owned(),
+                                        name: name.to_owned(),
+                                        description: item
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_owned(),
+                                        mime_type: item
+                                            .get("mimeType")
+                                            .or_else(|| item.get("mime_type"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_owned(),
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(prompts) = value.get("prompts") {
+                            if let Ok(prompts) =
+                                serde_json::from_value::<Vec<crate::mcp::McpPrompt>>(prompts.clone())
+                            {
+                                for prompt in prompts {
+                                    self.mcp_browser.prompts.push((server.clone(), prompt));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let line = format!("{server}: {err}");
+                        let error = self
+                            .mcp_browser
+                            .error
+                            .get_or_insert_with(String::new);
+                        if !error.is_empty() {
+                            error.push('\n');
+                        }
+                        error.push_str(&line);
+                    }
+                }
+                self.mcp_browser.loading = !self.mcp_browser.pending_servers.is_empty();
+                self.render_chat_full();
+            }
+            "read" => {
+                if request_id != self.mcp_browser.read_seq {
+                    return;
+                }
+                match result {
+                    Ok(value) => {
+                        let text = value
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let uri = value
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let label = self
+                            .mcp_browser
+                            .resources
+                            .iter()
+                            .find(|item| {
+                                item.server == server && (item.uri == uri || uri.is_empty())
+                            })
+                            .map(|item| {
+                                if item.name.is_empty() {
+                                    item.uri.clone()
+                                } else {
+                                    item.name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| uri.clone());
+                        self.mcp_browser.detail_title = Some(if label.is_empty() {
+                            server.clone()
+                        } else {
+                            format!("{server} · {label}")
+                        });
+                        self.mcp_browser.detail_text = Some(text);
+                        self.mcp_browser.detail_uri =
+                            (!uri.is_empty()).then_some(uri);
+                        self.mcp_browser.error = None;
+                    }
+                    Err(err) => {
+                        self.mcp_browser.error = Some(err);
+                    }
+                }
+                self.render_chat_full();
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::host) fn handle_mcp_browser_action(&mut self, id: &str) -> bool {
+        match id {
+            "mcp_browse_toggle" => {
+                self.mcp_browser.open = !self.mcp_browser.open;
+                if self.mcp_browser.open
+                    && !self.mcp_browser.loading
+                    && self.mcp_browser.resources.is_empty()
+                    && self.mcp_browser.prompts.is_empty()
+                {
+                    self.refresh_mcp_browser();
+                    self.render_chat_full();
+                    return true;
+                }
+                self.render_chat_full();
+                true
+            }
+            "mcp_browse_refresh" => {
+                self.refresh_mcp_browser();
+                self.render_chat_full();
+                true
+            }
+            "mcp_browse_attach" => {
+                let text = self
+                    .mcp_browser
+                    .detail_text
+                    .clone()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = text {
+                    let code: String = text.chars().take(MAX_MCP_CONTEXT_CHARS).collect();
+                    let label = self
+                        .mcp_browser
+                        .detail_uri
+                        .clone()
+                        .filter(|uri| !uri.trim().is_empty())
+                        .unwrap_or_else(|| "mcp-resource".to_owned());
+                    self.chat.session.attach_context(ContextItem {
+                        label,
+                        code,
+                        target: None,
+                    });
+                    self.chat.settings_mode = false;
+                    self.chat.history_mode = false;
+                    self.chat.log_view = None;
+                    self.chat.session.notice = Some(match self.locale {
+                        UiLocale::En => "Attached MCP resource to chat context.".to_owned(),
+                        UiLocale::Zh => "已将 MCP 资源附加到对话上下文。".to_owned(),
+                    });
+                    self.render_chat_full();
+                }
+                true
+            }
+            "mcp_browse_server_all" => {
+                self.mcp_browser.server = None;
+                self.render_chat_full();
+                true
+            }
+            _ => {
+                if let Some(server) = id.strip_prefix("mcp_browse_server:") {
+                    self.mcp_browser.server =
+                        (!server.is_empty()).then(|| server.to_owned());
+                    self.render_chat_full();
+                    return true;
+                }
+                if let Some(index) = id
+                    .strip_prefix("mcp_browse_res:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.read_mcp_browser_resource(index);
+                    self.render_chat_full();
+                    return true;
+                }
+                if let Some(index) = id
+                    .strip_prefix("mcp_browse_prompt:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.use_mcp_browser_prompt(index);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autocomplete::generate::FimClient;
+    use crate::mcp::{McpServerConfig, McpTransport};
+    use crate::rpc::RpcSender;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_length {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        Some(String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn spawn_mcp_http_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(body) = read_http_request(&mut socket).await else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<Value>(&body) else {
+                    continue;
+                };
+                let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                if method == "notifications/initialized" {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                        "serverInfo": { "name": "mcp-browser-mock", "version": "1.0.0" }
+                    }),
+                    "tools/list" => json!({ "tools": [] }),
+                    "resources/list" => json!({
+                        "resources": [
+                            {
+                                "uri": "mock://readme",
+                                "name": "Mock README",
+                                "description": "Mock README resource",
+                                "mimeType": "text/markdown"
+                            },
+                            {
+                                "uri": "mock://notes",
+                                "name": "Mock notes",
+                                "description": "Mock notes resource",
+                                "mimeType": "text/plain"
+                            }
+                        ]
+                    }),
+                    "resources/read" => {
+                        let uri = message
+                            .pointer("/params/uri")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "text/markdown",
+                                "text": format!("# Mock README\n\nResource body for {uri}")
+                            }]
+                        })
+                    }
+                    "prompts/list" => json!({
+                        "prompts": [{
+                            "name": "greet",
+                            "description": "Greeting prompt",
+                            "arguments": [{
+                                "name": "who",
+                                "description": "Who to greet",
+                                "required": true
+                            }]
+                        }]
+                    }),
+                    _ => json!({}),
+                };
+                let payload = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-browser\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/mcp"), server)
+    }
+
+    fn test_engine(
+        connections: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)>,
+    ) -> (
+        Engine,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+        tokio::sync::mpsc::UnboundedReceiver<WorkerEvent>,
+    ) {
+        let (rpc_tx, rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            RpcSender::new(rpc_tx),
+            FimClient::new().expect("fim client"),
+            worker_tx,
+        );
+        engine.chat.open = true;
+        engine.chat.settings_mode = true;
+        engine.chat.settings_tab = crate::chat::SettingsTab::Agent;
+        engine.chat.mcp_disabled.clear();
+        engine.chat.mcp_connections = connections;
+        (engine, rpc_rx, worker_rx)
+    }
+
+    async fn next_browser_event(
+        worker_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerEvent>,
+    ) -> WorkerEvent {
+        tokio::time::timeout(Duration::from_secs(10), worker_rx.recv())
+            .await
+            .expect("timed out waiting for worker event")
+            .expect("worker channel closed")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_browser_actions_fetch_read_attach_and_use_prompt() {
+        let (url, server) = spawn_mcp_http_server().await;
+        let config = McpServerConfig {
+            name: "mock".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            url: Some(url),
+            headers: Vec::new(),
+            transport: McpTransport::Http,
+            oauth: None,
+        };
+        let (connection, tools) = tokio::task::spawn_blocking(move || {
+            crate::mcp::reconnect(&config, &std::env::temp_dir())
+        })
+        .await
+        .unwrap()
+        .expect("reconnect mock MCP server");
+        assert!(tools.iter().any(|tool| tool.original_name == "@read_resource"));
+        let (mut engine, mut rpc_rx, mut worker_rx) =
+            test_engine(vec![("mock".into(), connection.clone())]);
+
+        assert!(!engine.handle_mcp_browser_action("unrelated_action"));
+
+        // Toggle opens the browser and auto-refreshes when empty.
+        assert!(engine.handle_mcp_browser_action("mcp_browse_toggle"));
+        assert!(engine.mcp_browser.open);
+        assert!(engine.mcp_browser.loading);
+        assert_eq!(engine.mcp_browser.pending_servers, vec!["mock".to_owned()]);
+
+        let event = next_browser_event(&mut worker_rx).await;
+        let WorkerEvent::McpBrowserLoaded {
+            request_id,
+            server: event_server,
+            kind,
+            result,
+            ..
+        } = event
+        else {
+            panic!("unexpected worker event");
+        };
+        assert_eq!(kind, "list");
+        assert_eq!(event_server, "mock");
+        engine.mcp_browser_loaded(request_id, event_server, kind, result);
+        assert!(!engine.mcp_browser.loading);
+        assert!(engine.mcp_browser.error.is_none());
+        assert_eq!(engine.mcp_browser.resources.len(), 2);
+        assert_eq!(engine.mcp_browser.resources[0].uri, "mock://readme");
+        assert_eq!(engine.mcp_browser.resources[0].name, "Mock README");
+        assert_eq!(engine.mcp_browser.resources[0].mime_type, "text/markdown");
+        assert_eq!(engine.mcp_browser.prompts.len(), 1);
+        assert_eq!(engine.mcp_browser.prompts[0].1.name, "greet");
+        assert_eq!(engine.mcp_browser.prompts[0].1.arguments[0].name, "who");
+
+        // Settings render includes the MCP browser card and the prompt caching toggle.
+        let mut rendered = String::new();
+        while let Ok(msg) = rpc_rx.try_recv() {
+            if msg.get("method").and_then(Value::as_str) == Some("winc/render") {
+                rendered = msg.to_string();
+            }
+        }
+        assert!(rendered.contains("mcp_browser_card"), "{rendered}");
+        assert!(rendered.contains("mcp_browse_res:0"), "{rendered}");
+        assert!(rendered.contains("mcp_browse_prompt:0"), "{rendered}");
+
+        // Model tab renders the prompt caching toggle switch.
+        engine.chat.settings_tab = crate::chat::SettingsTab::Model;
+        engine.render_chat_full();
+        let mut model_rendered = String::new();
+        while let Ok(msg) = rpc_rx.try_recv() {
+            if msg.get("method").and_then(Value::as_str) == Some("winc/render") {
+                model_rendered = msg.to_string();
+            }
+        }
+        assert!(
+            model_rendered.contains("prompt_caching_toggle"),
+            "{model_rendered}"
+        );
+        assert!(model_rendered.contains("\"text\":\"Disabled\""));
+        engine.chat.settings_tab = crate::chat::SettingsTab::Agent;
+
+        // Server filter actions.
+        assert!(engine.handle_mcp_browser_action("mcp_browse_server:mock"));
+        assert_eq!(engine.mcp_browser.server.as_deref(), Some("mock"));
+        assert!(engine.handle_mcp_browser_action("mcp_browse_server_all"));
+        assert_eq!(engine.mcp_browser.server, None);
+
+        // Stale list responses are ignored (wrong request_id).
+        engine.mcp_browser_loaded(
+            9999,
+            "mock".into(),
+            "list".into(),
+            Ok(json!({ "resources": [], "prompts": [] })),
+        );
+        assert_eq!(engine.mcp_browser.resources.len(), 2);
+
+        // Partial failure from another server keeps existing results and sets an aggregated error.
+        engine.mcp_browser.request_seq += 1;
+        let current_seq = engine.mcp_browser.request_seq;
+        engine.mcp_browser.pending_servers = vec!["mock".into(), "other".into()];
+        engine.mcp_browser.loading = true;
+        engine.mcp_browser_loaded(
+            current_seq,
+            "other".into(),
+            "list".into(),
+            Err("connection refused".into()),
+        );
+        assert!(engine.mcp_browser.loading);
+        assert_eq!(
+            engine.mcp_browser.error.as_deref(),
+            Some("other: connection refused")
+        );
+        assert_eq!(engine.mcp_browser.resources.len(), 2);
+        engine.mcp_browser_loaded(
+            current_seq,
+            "mock".into(),
+            "list".into(),
+            Ok(json!({ "resources": [], "prompts": [] })),
+        );
+        assert!(!engine.mcp_browser.loading);
+        assert!(engine.mcp_browser.resources.is_empty());
+        // Restore list state for the remaining steps (as a fresh refresh would).
+        engine.mcp_browser.request_seq += 1;
+        engine.mcp_browser.error = None;
+        let restore_seq = engine.mcp_browser.request_seq;
+        engine.mcp_browser.pending_servers = vec!["mock".into()];
+        engine.mcp_browser.loading = true;
+        engine.mcp_browser_loaded(
+            restore_seq,
+            "mock".into(),
+            "list".into(),
+            Ok(json!({
+                "resources": [{
+                    "uri": "mock://readme",
+                    "name": "Mock README",
+                    "description": "Mock README resource",
+                    "mimeType": "text/markdown"
+                }],
+                "prompts": [{
+                    "name": "greet",
+                    "description": "Greeting prompt",
+                    "arguments": [{ "name": "who", "required": true }]
+                }]
+            })),
+        );
+        assert_eq!(engine.mcp_browser.resources.len(), 1);
+        assert_eq!(engine.mcp_browser.prompts.len(), 1);
+        assert!(engine.mcp_browser.error.is_none());
+
+        // Read resource 0.
+        assert!(engine.handle_mcp_browser_action("mcp_browse_res:0"));
+        let event = next_browser_event(&mut worker_rx).await;
+        let WorkerEvent::McpBrowserLoaded {
+            request_id,
+            server: event_server,
+            kind,
+            result,
+            ..
+        } = event
+        else {
+            panic!("unexpected worker event");
+        };
+        assert_eq!(kind, "read");
+        assert_eq!(event_server, "mock");
+        engine.mcp_browser_loaded(request_id, event_server, kind, result);
+        assert_eq!(engine.mcp_browser.detail_uri.as_deref(), Some("mock://readme"));
+        assert!(engine
+            .mcp_browser
+            .detail_title
+            .as_deref()
+            .unwrap_or("")
+            .contains("Mock README"));
+        assert!(engine
+            .mcp_browser
+            .detail_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Resource body for mock://readme"));
+        assert!(engine.mcp_browser.error.is_none());
+
+        // Stale read responses are ignored.
+        let stale_text = engine.mcp_browser.detail_text.clone();
+        engine.mcp_browser_loaded(
+            request_id.wrapping_sub(1),
+            "mock".into(),
+            "read".into(),
+            Ok(json!({ "uri": "mock://readme", "text": "stale" })),
+        );
+        assert_eq!(engine.mcp_browser.detail_text, stale_text);
+
+        // Attach exits settings mode and adds the resource text to chat context.
+        assert!(engine.handle_mcp_browser_action("mcp_browse_attach"));
+        assert!(!engine.chat.settings_mode);
+        assert_eq!(engine.chat.session.attached.len(), 1);
+        assert_eq!(engine.chat.session.attached[0].label, "mock://readme");
+        assert!(engine.chat.session.attached[0]
+            .code
+            .contains("Resource body for mock://readme"));
+        let mut rendered = String::new();
+        while let Ok(msg) = rpc_rx.try_recv() {
+            if msg.get("method").and_then(Value::as_str) == Some("winc/render") {
+                rendered = msg.to_string();
+            }
+        }
+        assert!(rendered.contains("mock://readme"), "{rendered}");
+        assert!(!rendered.contains("settings_form"), "{rendered}");
+
+        // Using a prompt fills /mcp:<server>:<name> into the composer and returns to chat.
+        engine.chat.settings_mode = true;
+        assert!(engine.handle_mcp_browser_action("mcp_browse_prompt:0"));
+        assert!(!engine.chat.settings_mode);
+        assert_eq!(engine.chat.session.draft, "/mcp:mock:greet ");
+        let mut input_value = None;
+        while let Ok(msg) = rpc_rx.try_recv() {
+            if msg.get("method").and_then(Value::as_str) == Some("winc/setInput") {
+                input_value = msg
+                    .pointer("/params/value")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
+        assert_eq!(input_value.as_deref(), Some("/mcp:mock:greet "));
+        assert!(engine
+            .chat
+            .session
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("who=<value>"));
+
+        connection.stop();
+        server.abort();
     }
 }

@@ -14,10 +14,32 @@ use crate::{log_debug, log_warn};
 
 use super::acp_prompt_blocks;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedDecision {
     Delegate(RouteSuggestion),
     Default,
     Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoRouteAction {
+    Delegate(RouteSuggestion),
+    Default,
+}
+
+/// Resolves what an `Auto` routing turn should do once the decision model (or its
+/// error/fallback) has produced an outcome: delegate immediately or run the default turn.
+fn auto_decision_action(
+    outcome: &ParsedDecision,
+    fallback: Option<&RouteSuggestion>,
+) -> AutoRouteAction {
+    match outcome {
+        ParsedDecision::Delegate(suggestion) => AutoRouteAction::Delegate(suggestion.clone()),
+        ParsedDecision::Default => AutoRouteAction::Default,
+        ParsedDecision::Invalid => fallback
+            .cloned()
+            .map_or(AutoRouteAction::Default, AutoRouteAction::Delegate),
+    }
 }
 
 fn pick_route_agent<'a>(
@@ -121,6 +143,42 @@ fn clip_route_text(text: &str, max_chars: usize) -> String {
     clipped
 }
 
+/// A Latin keyword boundary is any non-ASCII-alphanumeric char (so punctuation, `_`,
+/// whitespace and CJK characters all separate Latin words, while `prefix`/`debug` do not).
+fn is_latin_boundary(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric()
+}
+
+/// Case-insensitive whole-word/phrase match for lowercase ASCII needles. Multi-word
+/// needles match as a unit with boundaries at both ends.
+fn ascii_keyword_matches(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() || !needle_lower.is_ascii() {
+        return false;
+    }
+    for (start, _) in haystack_lower.match_indices(needle_lower) {
+        let end = start + needle_lower.len();
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(is_latin_boundary);
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(is_latin_boundary);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn route_keyword_matches(input: &str, input_lower: &str, needle: &str) -> bool {
+    if !needle.is_ascii() {
+        return input.contains(needle);
+    }
+    ascii_keyword_matches(input_lower, needle)
+}
+
 fn heuristic_route_suggestion(
     routing: &AcpRoutingConfig,
     input: &str,
@@ -179,7 +237,11 @@ fn heuristic_route_suggestion(
             .copied()
             .filter(|agent| agent.has_role(role))
             .collect();
-        if matching.is_empty() || !needles.iter().any(|needle| lower.contains(needle)) {
+        if matching.is_empty()
+            || !needles
+                .iter()
+                .any(|needle| route_keyword_matches(input, &lower, needle))
+        {
             continue;
         }
         let agent = matching
@@ -306,8 +368,9 @@ impl Engine {
         });
     }
 
-    /// Intercepts a prepared default-agent turn and shows a routing suggestion card when a
-    /// configured ACP route matches (or when a decision model is evaluating).
+    /// Intercepts a prepared default-agent turn according to the routing mode:
+    /// `Manual` never intercepts; `Suggest` shows a confirmation card; `Auto` delegates
+    /// directly (immediately for heuristics, or as soon as the decision model answers).
     pub(in crate::host) fn intercept_route_suggestion(
         &mut self,
         expanded: &str,
@@ -315,40 +378,79 @@ impl Engine {
         turn_target: Option<ApplyTarget>,
     ) -> bool {
         let routing = self.acp_routing();
-        if routing.mode == RoutingMode::Manual
-            || !routing.has_configured_agents()
-            || expanded.trim().is_empty()
-        {
+        if !routing.has_configured_agents() || expanded.trim().is_empty() {
             return false;
         }
         let heuristic = heuristic_route_suggestion(&routing, expanded);
         let model_cfg = self.decision_model_config(&routing);
-        if model_cfg.is_none() && heuristic.is_none() {
-            return false;
+        match routing.mode {
+            RoutingMode::Manual => false,
+            RoutingMode::Suggest => {
+                if model_cfg.is_none() && heuristic.is_none() {
+                    return false;
+                }
+                self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
+                let seq = self.chat.route_seq;
+                let evaluating = model_cfg.is_some();
+                let messages = if evaluating {
+                    Some(route_decision_messages(&routing, expanded))
+                } else {
+                    None
+                };
+                self.chat.pending_route = Some(PendingRoute {
+                    seq,
+                    expanded: expanded.to_owned(),
+                    context: context.to_vec(),
+                    turn_target,
+                    suggestion: heuristic,
+                    evaluating,
+                });
+                self.set_chat_input("");
+                self.render_chat_full();
+                if let (Some(cfg), Some(messages)) = (model_cfg, messages) {
+                    log_debug!("routing decision model start seq={}", seq);
+                    self.start_route_decision(seq, cfg, messages);
+                }
+                true
+            }
+            RoutingMode::Auto => {
+                let Some(cfg) = model_cfg else {
+                    return match heuristic {
+                        Some(suggestion) => {
+                            self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
+                            let seq = self.chat.route_seq;
+                            self.chat.pending_route = Some(PendingRoute {
+                                seq,
+                                expanded: expanded.to_owned(),
+                                context: context.to_vec(),
+                                turn_target,
+                                suggestion: Some(suggestion),
+                                evaluating: false,
+                            });
+                            self.route_accept_suggestion(true);
+                            true
+                        }
+                        None => false,
+                    };
+                };
+                self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
+                let seq = self.chat.route_seq;
+                let messages = route_decision_messages(&routing, expanded);
+                self.chat.pending_route = Some(PendingRoute {
+                    seq,
+                    expanded: expanded.to_owned(),
+                    context: context.to_vec(),
+                    turn_target,
+                    suggestion: heuristic,
+                    evaluating: true,
+                });
+                self.set_chat_input("");
+                self.render_chat_full();
+                log_debug!("routing decision model start (auto) seq={}", seq);
+                self.start_route_decision(seq, cfg, messages);
+                true
+            }
         }
-        self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
-        let seq = self.chat.route_seq;
-        let evaluating = model_cfg.is_some();
-        let messages = if evaluating {
-            Some(route_decision_messages(&routing, expanded))
-        } else {
-            None
-        };
-        self.chat.pending_route = Some(PendingRoute {
-            seq,
-            expanded: expanded.to_owned(),
-            context: context.to_vec(),
-            turn_target,
-            suggestion: heuristic,
-            evaluating,
-        });
-        self.set_chat_input("");
-        self.render_chat_full();
-        if let (Some(cfg), Some(messages)) = (model_cfg, messages) {
-            log_debug!("routing decision model start seq={}", seq);
-            self.start_route_decision(seq, cfg, messages);
-        }
-        true
     }
 
     fn continue_pending_route_default(&mut self) {
@@ -373,6 +475,7 @@ impl Engine {
         if pending.seq != seq || !pending.evaluating {
             return;
         }
+        let mode = self.acp_routing().mode;
         let fallback = pending.suggestion.clone();
         let outcome = match &result {
             Ok(text) => parse_route_decision(&self.acp_routing(), text),
@@ -381,6 +484,19 @@ impl Engine {
                 ParsedDecision::Invalid
             }
         };
+        if mode == RoutingMode::Auto {
+            match auto_decision_action(&outcome, fallback.as_ref()) {
+                AutoRouteAction::Delegate(suggestion) => {
+                    if let Some(pending) = self.chat.pending_route.as_mut() {
+                        pending.evaluating = false;
+                        pending.suggestion = Some(suggestion);
+                    }
+                    self.route_accept_suggestion(true);
+                }
+                AutoRouteAction::Default => self.continue_pending_route_default(),
+            }
+            return;
+        }
         match outcome {
             ParsedDecision::Delegate(suggestion) => {
                 if let Some(pending) = self.chat.pending_route.as_mut() {
@@ -469,19 +585,17 @@ mod tests {
                     preset: "codex".into(),
                     label: Some("Reviewer".into()),
                     roles: vec!["review".into()],
-                    command: None,
-                    init_command: None,
                     enabled: true,
                     is_default: true,
+                    ..Default::default()
                 },
                 AcpRouteAgent {
                     preset: "opencode".into(),
                     label: Some("Coder".into()),
                     roles: vec!["coding".into()],
-                    command: None,
-                    init_command: None,
                     enabled: true,
                     is_default: false,
+                    ..Default::default()
                 },
             ],
         }
@@ -539,5 +653,107 @@ mod tests {
             by_role,
             ParsedDecision::Delegate(RouteSuggestion { ref label, .. }) if label == "Coder"
         ));
+    }
+
+    #[test]
+    fn heuristic_uses_latin_word_boundaries_and_chinese_substrings() {
+        let mut routing = routing_config();
+        routing.agents.push(AcpRouteAgent {
+            preset: "codex".into(),
+            label: Some("Tester".into()),
+            roles: vec!["testing".into()],
+            enabled: true,
+            ..Default::default()
+        });
+        routing.agents.push(AcpRouteAgent {
+            preset: "gemini".into(),
+            label: Some("Researcher".into()),
+            roles: vec!["research".into()],
+            enabled: true,
+            ..Default::default()
+        });
+
+        // Substring lookalikes must not match.
+        assert!(heuristic_route_suggestion(&routing, "strip the prefix from path").is_none());
+        assert!(heuristic_route_suggestion(&routing, "what is the latest contest winner").is_none());
+        assert!(heuristic_route_suggestion(&routing, "please debug this module").is_none());
+        assert!(heuristic_route_suggestion(&routing, "preview the markdown output").is_none());
+        assert!(heuristic_route_suggestion(&routing, "suffix of a filename").is_none());
+
+        // Real word / phrase matches.
+        for text in [
+            "Fix the parser bug",
+            "FIX: crash on startup",
+            "(fix) handle null",
+            "Add a unit test for config",
+            "run tests please",
+            "Please do a code review",
+            "Pull request #12 needs review",
+            "Research and analyze this error",
+        ] {
+            assert!(
+                heuristic_route_suggestion(&routing, text).is_some(),
+                "expected route for {text:?}"
+            );
+        }
+
+        // Mixed CJK + Latin still treats CJK characters as boundaries for Latin keywords.
+        let mixed_fix = heuristic_route_suggestion(&routing, "帮我fix一下这个bug").unwrap();
+        assert_eq!(mixed_fix.label, "Coder");
+        let mixed_review = heuristic_route_suggestion(&routing, "帮我review一下这段代码").unwrap();
+        assert_eq!(mixed_review.label, "Reviewer");
+
+        // Chinese keywords keep substring matching.
+        assert_eq!(
+            heuristic_route_suggestion(&routing, "请审查一下这段改动").unwrap().label,
+            "Reviewer"
+        );
+        assert_eq!(
+            heuristic_route_suggestion(&routing, "帮我实现一个新功能").unwrap().label,
+            "Coder"
+        );
+        assert_eq!(
+            heuristic_route_suggestion(&routing, "补充单元测试用例").unwrap().label,
+            "Tester"
+        );
+        assert_eq!(
+            heuristic_route_suggestion(&routing, "调研一下这个库的结构").unwrap().label,
+            "Researcher"
+        );
+    }
+
+    #[test]
+    fn auto_decision_action_handles_delegate_default_and_fallback() {
+        let suggestion = RouteSuggestion {
+            agent: "Coder".into(),
+            label: "Coder".into(),
+            role: Some("coding".into()),
+            reason: "matches".into(),
+        };
+        let model_suggestion = RouteSuggestion {
+            agent: "Reviewer".into(),
+            label: "Reviewer".into(),
+            role: Some("review".into()),
+            reason: "model".into(),
+        };
+        assert_eq!(
+            auto_decision_action(
+                &ParsedDecision::Delegate(model_suggestion.clone()),
+                Some(&suggestion)
+            ),
+            AutoRouteAction::Delegate(model_suggestion)
+        );
+        assert_eq!(
+            auto_decision_action(&ParsedDecision::Default, Some(&suggestion)),
+            AutoRouteAction::Default
+        );
+        assert_eq!(
+            auto_decision_action(&ParsedDecision::Invalid, Some(&suggestion)),
+            AutoRouteAction::Delegate(suggestion)
+        );
+        assert_eq!(
+            auto_decision_action(&ParsedDecision::Invalid, None),
+            AutoRouteAction::Default
+        );
     }
 }

@@ -36,6 +36,8 @@ pub struct SavedPanelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concise_chat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
@@ -94,6 +96,7 @@ impl SavedPanelSettings {
             && self.auto_context.is_none()
             && self.auto_title.is_none()
             && self.concise_chat.is_none()
+            && self.prompt_caching.is_none()
             && self.agent_backend.is_none()
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
@@ -170,6 +173,9 @@ impl SavedPanelSettings {
         }
         if let Some(value) = self.concise_chat {
             config.concise_chat = value;
+        }
+        if let Some(value) = self.prompt_caching {
+            config.prompt_caching = value;
         }
         if let Some(value) = &self.agent_backend {
             config.agent_backend = AgentBackend::parse(value);

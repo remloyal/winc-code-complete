@@ -518,6 +518,7 @@ mod tests {
             acp_session_id: None,
             agent_backend: None,
             acp_agent: None,
+            delegated_tasks: Vec::new(),
         }
     }
 

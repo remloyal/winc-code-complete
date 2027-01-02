@@ -406,6 +406,8 @@ impl Engine {
             acp_menu: Some(&acp_menu),
             workspace_root: self.workspace_root.as_deref(),
             context_window_override: self.config.context_window,
+            tool_details_open: &self.chat.tool_details_open,
+            mcp_browser: &self.mcp_browser,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.sync_pictures_before_render();
@@ -482,6 +484,7 @@ impl Engine {
             self.chat.acp_subagent_open,
             &label,
             &pricing_overrides,
+            &self.chat.tool_details_open,
         );
         self.sync_pictures_before_render();
         self.rpc.notify(
@@ -599,6 +602,20 @@ impl Engine {
                 &format!("routing_agent_init:{index}"),
                 agent.init_command.as_deref().unwrap_or(""),
             );
+            self.set_page_input(
+                &format!("routing_agent_model:{index}"),
+                agent.model.as_deref().unwrap_or(""),
+            );
+            self.set_page_input(
+                &format!("routing_agent_mode:{index}"),
+                agent.mode.as_deref().unwrap_or(""),
+            );
+            let options_text = if agent.config_options.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&agent.config_options).unwrap_or_default()
+            };
+            self.set_page_input(&format!("routing_agent_options:{index}"), &options_text);
         }
     }
 
