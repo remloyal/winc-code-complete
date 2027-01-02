@@ -976,9 +976,10 @@ fn renders_goal_card_phases_and_goal_empty_state() {
         (GoalPhase::Blocked, "Phase: Blocked", false, true),
         (GoalPhase::Complete, "Phase: Complete", false, false),
     ] {
-        let mut goal = GoalState::new("Ship the feature", 50);
+        let mut goal = GoalState::new("Ship the feature");
         goal.phase = phase;
         goal.rounds = 3;
+        goal.max_rounds = Some(50);
         if phase == GoalPhase::Blocked {
             goal.blocker = Some("Missing credentials".into());
         }
@@ -1012,7 +1013,7 @@ fn renders_goal_card_phases_and_goal_empty_state() {
         objective: "Ship the feature".into(),
         phase: GoalPhase::Blocked,
         rounds: 50,
-        max_rounds: 50,
+        max_rounds: Some(50),
         blocker: Some("Round limit reached.".into()),
         updated_at: 0,
     };
@@ -1024,7 +1025,7 @@ fn renders_goal_card_phases_and_goal_empty_state() {
     assert!(!text.contains("\"id\":\"goal_resume\""), "{text}");
     assert!(text.contains("\"id\":\"goal_clear\""), "{text}");
 
-    let mut zh_goal = GoalState::new("发布功能", 50);
+    let mut zh_goal = GoalState::new("发布功能");
     zh_goal.phase = GoalPhase::Complete;
     zh_goal.rounds = 2;
     let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
@@ -1034,12 +1035,13 @@ fn renders_goal_card_phases_and_goal_empty_state() {
     assert!(zh.contains("\"id\":\"goal_card\""), "{zh}");
     assert!(zh.contains("目标"), "{zh}");
     assert!(zh.contains("阶段：已完成"), "{zh}");
-    assert!(zh.contains("轮次 2/50"), "{zh}");
+    assert!(zh.contains("轮次 2"), "{zh}");
+    assert!(!zh.contains("轮次 2/"), "{zh}");
     assert!(zh.contains("清除"), "{zh}");
     assert!(!zh.contains("\"id\":\"goal_pause\""), "{zh}");
     assert!(!zh.contains("\"id\":\"goal_resume\""), "{zh}");
 
-    let mut zh_paused = GoalState::new("发布功能", 50);
+    let mut zh_paused = GoalState::new("发布功能");
     zh_paused.phase = GoalPhase::Paused;
     zh_paused.rounds = 3;
     let mut zh_paused_opts = base_opts("mock/m", UiLocale::Zh);

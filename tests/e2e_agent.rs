@@ -3877,7 +3877,7 @@ async fn e2e_goal_mode_slash_auto_continues_and_completes() {
         );
         let second = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(second.contains("Step 1 done."), "{second}");
-        assert!(second.contains("Goal round 2/50"), "{second}");
+        assert!(second.contains("Goal round 2"), "{second}");
         assert!(second.contains("Ship feature"), "{second}");
         let third = serde_json::to_string(&bodies[2]["messages"]).unwrap();
         assert!(third.contains("Goal marked complete."), "{third}");
@@ -3889,7 +3889,7 @@ async fn e2e_goal_mode_slash_auto_continues_and_completes() {
     assert_eq!(goal["phase"], "complete");
     assert_eq!(goal["objective"], "Ship feature");
     assert_eq!(goal["rounds"], 2);
-    assert_eq!(goal["max_rounds"], 50);
+    assert!(goal.get("max_rounds").is_none(), "default goal should be unlimited: {goal}");
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -4010,7 +4010,46 @@ async fn e2e_goal_pause_resume_stop_or_round_limit() {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && text.contains("Goal (paused): Ship feature")
-            && text.contains("round 1/50")
+            && text.contains("round 1")
+            && !text.contains("round 1/")
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal max 1024" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal round limit set to 1024.")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal (paused): Ship feature")
+            && text.contains("round 1/1024")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal max off" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal round limit disabled (unlimited).")
     })
     .await;
 
@@ -4075,7 +4114,7 @@ async fn e2e_goal_pause_resume_stop_or_round_limit() {
             "expected 3 mock requests (aborted + 2 resumed)"
         );
         let resumed = serde_json::to_string(&bodies[1]["messages"]).unwrap();
-        assert!(resumed.contains("Goal round 2/50"), "{resumed}");
+        assert!(resumed.contains("Goal round 2 —"), "{resumed}");
         assert!(resumed.contains("Ship the feature"), "{resumed}");
         let tools = bodies[1]["tools"].to_string();
         assert!(tools.contains("update_goal"), "{tools}");

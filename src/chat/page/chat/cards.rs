@@ -415,7 +415,10 @@ pub(super) fn goal_card(goal: &GoalState, locale: UiLocale) -> Value {
                     GoalPhase::Complete => "Complete",
                 }
             ),
-            format!("Round {}/{}", goal.rounds, goal.max_rounds),
+            match goal.max_rounds {
+                Some(max) => format!("Round {}/{}", goal.rounds, max),
+                None => format!("Round {}", goal.rounds),
+            },
             "Blocked: ",
             "Pause",
             "Pause the goal after the current round",
@@ -435,7 +438,10 @@ pub(super) fn goal_card(goal: &GoalState, locale: UiLocale) -> Value {
                     GoalPhase::Complete => "已完成",
                 }
             ),
-            format!("轮次 {}/{}", goal.rounds, goal.max_rounds),
+            match goal.max_rounds {
+                Some(max) => format!("轮次 {}/{}", goal.rounds, max),
+                None => format!("轮次 {}", goal.rounds),
+            },
             "阻塞：",
             "暂停",
             "暂停目标",
@@ -482,7 +488,7 @@ pub(super) fn goal_card(goal: &GoalState, locale: UiLocale) -> Value {
         ));
     }
     if matches!(goal.phase, GoalPhase::Paused | GoalPhase::Blocked)
-        && goal.rounds < goal.max_rounds
+        && goal.max_rounds.is_none_or(|max| goal.rounds < max)
     {
         buttons.push(button(
             "goal_resume",

@@ -10,9 +10,6 @@ pub const CHAT_SYSTEM_PROMPT: &str =
      When returning code that should replace or insert code, put it in a fenced code block \
      with language tag (for example ```rust). Do not wrap the whole answer in backticks.";
 
-/// Default maximum autonomous rounds for a persistent Goal-mode goal.
-pub const DEFAULT_GOAL_MAX_ROUNDS: u32 = 50;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GoalPhase {
@@ -34,10 +31,6 @@ impl GoalPhase {
     }
 }
 
-fn default_goal_max_rounds() -> u32 {
-    DEFAULT_GOAL_MAX_ROUNDS
-}
-
 /// Persistent long-running objective for a conversation in Goal mode.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GoalState {
@@ -46,8 +39,9 @@ pub struct GoalState {
     pub phase: GoalPhase,
     #[serde(default)]
     pub rounds: u32,
-    #[serde(default = "default_goal_max_rounds")]
-    pub max_rounds: u32,
+    /// Optional manual round cap; `None` (default) means unlimited autonomous rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
     #[serde(default)]
@@ -55,12 +49,12 @@ pub struct GoalState {
 }
 
 impl GoalState {
-    pub fn new(objective: impl Into<String>, max_rounds: u32) -> Self {
+    pub fn new(objective: impl Into<String>) -> Self {
         Self {
             objective: objective.into(),
             phase: GoalPhase::Active,
             rounds: 1,
-            max_rounds,
+            max_rounds: None,
             blocker: None,
             updated_at: 0,
         }

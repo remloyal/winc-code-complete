@@ -5,19 +5,23 @@ use crate::host::agent_backend::ApprovalAction;
 /// Extra guidance and current state appended to the agent prompt in Goal mode.
 fn goal_system_prompt(goal: Option<&GoalState>) -> String {
     match goal {
-        Some(goal) => format!(
-            "Goal mode (autonomous long-running goal):\n\
-             - Objective: {}\n\
-             - Phase: {}\n\
-             - Round: {}/{}\n\
-             - Keep working autonomously toward the objective across rounds and take concrete next steps with tools.\n\
-             - When the objective is fully achieved, call update_goal with action \"complete\".\n\
-             - If you cannot proceed, call update_goal with action \"block\" and a concise reason.",
-            goal.objective,
-            goal.phase.as_str(),
-            goal.rounds,
-            goal.max_rounds
-        ),
+        Some(goal) => {
+            let round = match goal.max_rounds {
+                Some(max) => format!("{}/{}", goal.rounds, max),
+                None => goal.rounds.to_string(),
+            };
+            format!(
+                "Goal mode (autonomous long-running goal):\n\
+                 - Objective: {}\n\
+                 - Phase: {}\n\
+                 - Round: {round}\n\
+                 - Keep working autonomously toward the objective across rounds and take concrete next steps with tools.\n\
+                 - When the objective is fully achieved, call update_goal with action \"complete\".\n\
+                 - If you cannot proceed, call update_goal with action \"block\" and a concise reason.",
+                goal.objective,
+                goal.phase.as_str(),
+            )
+        }
         None => "Goal mode: no goal is set yet. Treat the user's message as the objective and work toward it; call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed.".to_owned(),
     }
 }

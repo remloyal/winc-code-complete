@@ -1016,19 +1016,21 @@ impl Engine {
             self.render_chat_full();
             return;
         }
-        if goal.rounds >= goal.max_rounds {
-            self.chat.session.notice = Some(match self.locale {
-                UiLocale::En => format!(
-                    "Goal has reached its round limit ({}/{}). Use /goal clear or /goal <objective> to start a new goal.",
-                    goal.rounds, goal.max_rounds
-                ),
-                UiLocale::Zh => format!(
-                    "目标已达到轮次上限（{}/{}）。请使用 /goal clear 或 /goal <目标> 重新开始。",
-                    goal.rounds, goal.max_rounds
-                ),
-            });
-            self.render_chat_full();
-            return;
+        if let Some(max) = goal.max_rounds {
+            if goal.rounds >= max {
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => format!(
+                        "Goal has reached its round limit ({}/{}). Use /goal clear or /goal <objective> to start a new goal.",
+                        goal.rounds, max
+                    ),
+                    UiLocale::Zh => format!(
+                        "目标已达到轮次上限（{}/{}）。请使用 /goal clear 或 /goal <目标> 重新开始。",
+                        goal.rounds, max
+                    ),
+                });
+                self.render_chat_full();
+                return;
+            }
         }
         goal.phase = GoalPhase::Active;
         goal.blocker = None;

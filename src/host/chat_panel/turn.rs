@@ -327,15 +327,15 @@ impl Engine {
                             GoalPhase::Complete => "已完成".to_owned(),
                         },
                     };
+                    let round = match (self.locale, goal.max_rounds) {
+                        (UiLocale::En, Some(max)) => format!("round {}/{}", goal.rounds, max),
+                        (UiLocale::En, None) => format!("round {}", goal.rounds),
+                        (UiLocale::Zh, Some(max)) => format!("轮次 {}/{}", goal.rounds, max),
+                        (UiLocale::Zh, None) => format!("轮次 {}", goal.rounds),
+                    };
                     let mut message = match self.locale {
-                        UiLocale::En => format!(
-                            "Goal ({phase}): {} — round {}/{}",
-                            goal.objective, goal.rounds, goal.max_rounds
-                        ),
-                        UiLocale::Zh => format!(
-                            "目标（{phase}）：{} — 轮次 {}/{}",
-                            goal.objective, goal.rounds, goal.max_rounds
-                        ),
+                        UiLocale::En => format!("Goal ({phase}): {} — {round}", goal.objective),
+                        UiLocale::Zh => format!("目标（{phase}）：{} — {round}", goal.objective),
                     };
                     if let Some(reason) = goal
                         .blocker
@@ -385,6 +385,55 @@ impl Engine {
             self.clear_goal();
             return;
         }
+        let is_max = rest.eq_ignore_ascii_case("max")
+            || rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("max "));
+        if is_max {
+            let arg = rest.get(4..).map(str::trim).unwrap_or("");
+            let notice = if arg.is_empty() {
+                match self.locale {
+                    UiLocale::En => "Usage: /goal max <rounds>|off.".to_owned(),
+                    UiLocale::Zh => "用法：/goal max <轮数>|off。".to_owned(),
+                }
+            } else if let Some(mut goal) = self.chat.session.current_goal().cloned() {
+                if arg.eq_ignore_ascii_case("off")
+                    || arg == "0"
+                    || arg.eq_ignore_ascii_case("none")
+                {
+                    goal.max_rounds = None;
+                    self.chat.session.set_goal(Some(goal));
+                    match self.locale {
+                        UiLocale::En => "Goal round limit disabled (unlimited).".to_owned(),
+                        UiLocale::Zh => "已取消目标轮次上限（不限制轮数）。".to_owned(),
+                    }
+                } else if let Ok(limit) = arg.parse::<u32>() {
+                    if limit == 0 || limit > 1_000_000 {
+                        match self.locale {
+                            UiLocale::En => "Usage: /goal max <rounds>|off.".to_owned(),
+                            UiLocale::Zh => "用法：/goal max <轮数>|off。".to_owned(),
+                        }
+                    } else {
+                        goal.max_rounds = Some(limit);
+                        self.chat.session.set_goal(Some(goal));
+                        match self.locale {
+                            UiLocale::En => format!("Goal round limit set to {limit}."),
+                            UiLocale::Zh => format!("目标轮次上限已设为 {limit}。"),
+                        }
+                    }
+                } else {
+                    match self.locale {
+                        UiLocale::En => "Usage: /goal max <rounds>|off.".to_owned(),
+                        UiLocale::Zh => "用法：/goal max <轮数>|off。".to_owned(),
+                    }
+                }
+            } else {
+                no_goal_notice(self.locale)
+            };
+            self.chat.session.notice = Some(notice);
+            self.finish_goal_command();
+            return;
+        }
         let is_edit = rest.eq_ignore_ascii_case("edit")
             || rest
                 .get(..5)
@@ -428,7 +477,7 @@ impl Engine {
             self.finish_goal_command();
             return;
         }
-        let goal = GoalState::new(rest, DEFAULT_GOAL_MAX_ROUNDS);
+        let goal = GoalState::new(rest);
         self.chat.session.set_goal(Some(goal));
         self.chat.work_mode = crate::chat::WorkMode::Goal;
         self.save_tabs_state();
@@ -462,7 +511,10 @@ impl Engine {
         if !goal.is_active() {
             return;
         }
-        if goal.rounds >= goal.max_rounds {
+        if goal
+            .max_rounds
+            .is_some_and(|max| goal.rounds >= max)
+        {
             goal.phase = GoalPhase::Blocked;
             goal.blocker = Some("Round limit reached.".to_owned());
             self.chat.session.set_goal(Some(goal));
@@ -475,11 +527,14 @@ impl Engine {
         }
         goal.rounds = goal.rounds.saturating_add(1);
         let rounds = goal.rounds;
-        let max_rounds = goal.max_rounds;
+        let round_label = match goal.max_rounds {
+            Some(max) => format!("{rounds}/{max}"),
+            None => rounds.to_string(),
+        };
         let objective = goal.objective.clone();
         self.chat.session.set_goal(Some(goal));
         let prompt = format!(
-            "Goal round {rounds}/{max_rounds} — continue working autonomously toward the goal objective:\n{objective}\n\nReview progress so far, take the next concrete step with tools, and call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed."
+            "Goal round {round_label} — continue working autonomously toward the goal objective:\n{objective}\n\nReview progress so far, take the next concrete step with tools, and call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed."
         );
         self.begin_chat_turn(prompt, Vec::new());
     }
@@ -612,7 +667,7 @@ impl Engine {
                 .current_goal()
                 .is_none_or(|goal| goal.phase == GoalPhase::Complete);
             if needs_new_goal {
-                let goal = GoalState::new(input.trim(), DEFAULT_GOAL_MAX_ROUNDS);
+                let goal = GoalState::new(input.trim());
                 self.chat.session.set_goal(Some(goal));
             }
         }

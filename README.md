@@ -5,7 +5,7 @@
 插件以 JSON-RPC 2.0（stdio，`Content-Length` 帧）与 Winc 通信，提供一个 Winc 内的轻量 AI 工作台：
 
 - **FIM 行内补全**：DeepSeek / Codestral / Ollama / 自定义 OpenAI 兼容端点，Continue 风格模板、跨文件上下文、LSP 定义/hover/诊断、语义检索、补全缓存、多候选与 Next Edit。
-- **对话面板**：多标签会话、历史/搜索/置顶/分支/导入导出、规则文件、`@` 上下文与图片多模态、斜杠命令面板、上下文压缩；模式按钮循环 Chat / Agent / Plan / Goal（Plan 只读探索 + `exit_plan_mode` 计划审阅，Goal 持久化目标 + `update_goal` + 自动续跑 + `/goal` 命令，按标签页持久化）。
+- **对话面板**：多标签会话、历史/搜索/置顶/分支/导入导出、规则文件、`@` 上下文与图片多模态、斜杠命令面板、上下文压缩；模式按钮循环 Chat / Agent / Plan / Goal（Plan 只读探索 + `exit_plan_mode` 计划审阅，Goal 持久化目标 + `update_goal` + 自动续跑（默认不限轮次，`/goal max <N>` 可选上限）+ `/goal` 命令，模式按标签页持久化）。
 - **默认 Agent（rig-agent）**：`rig-agent` `AgentRun` 编排模型回合，插件引擎负责 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史；Agent 回合无固定步数上限。工具包括读写/搜索/glob、`edit_file`/`create_file`、`run_command`/后台终端、`apply_patch`、`delete_file`/`move_file`（回收站 + 审阅卡片）、LSP、`fetch_url`、`search_codebase`、`update_todo`、`spawn_subagent`、`delegate_to_acp` 等。
 - **外部 ACP Agent**：支持显式会话后端或由默认 Agent 工具委派/路由到 ACP v1 Agent；会话生命周期（new/load/resume/fork/close/delete）、权限队列、终端、MCP 转发、队列发送、会话搜索、标题同步、providers/auth status/logout/quota/session options/archive 等扩展能力。
 - **默认 Agent 子代理**：同批并行执行、命名持久会话、角色提示词与模型覆盖；`mode:"workspace"` 可编辑/删除/移动工作区文件并调用已启用 MCP 工具，由父级审批后经插件引擎进入审阅状态。

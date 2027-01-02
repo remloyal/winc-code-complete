@@ -20,7 +20,7 @@ use crate::chat::panel_settings::{
 use crate::chat::rules;
 use crate::chat::session::{
     extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, GoalPhase, GoalState, ToolCall,
-    CHAT_SYSTEM_PROMPT, DEFAULT_GOAL_MAX_ROUNDS,
+    CHAT_SYSTEM_PROMPT,
 };
 use crate::chat::tools;
 use crate::chat::{

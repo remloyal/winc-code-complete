@@ -806,10 +806,10 @@ fn goal_state_persists_and_legacy_history_loads_without_goal() {
     assert!(loaded.current().goal.is_none());
     assert_eq!(loaded.current().title, "Legacy");
 
-    let goal = GoalState::new("Ship the feature", DEFAULT_GOAL_MAX_ROUNDS);
+    let goal = GoalState::new("Ship the feature");
     assert_eq!(goal.phase, GoalPhase::Active);
     assert_eq!(goal.rounds, 1);
-    assert_eq!(goal.max_rounds, 50);
+    assert_eq!(goal.max_rounds, None);
     assert!(goal.is_active());
     let mut expected = goal.clone();
     loaded.set_goal(Some(goal));
@@ -824,7 +824,10 @@ fn goal_state_persists_and_legacy_history_loads_without_goal() {
 
     let minimal: GoalState = serde_json::from_value(json!({ "objective": "Minimal" })).unwrap();
     assert_eq!(minimal.phase, GoalPhase::Active);
-    assert_eq!(minimal.max_rounds, DEFAULT_GOAL_MAX_ROUNDS);
+    assert_eq!(minimal.max_rounds, None);
+    let capped: GoalState =
+        serde_json::from_value(json!({ "objective": "Capped", "max_rounds": 1024 })).unwrap();
+    assert_eq!(capped.max_rounds, Some(1024));
     assert_eq!(
         serde_json::to_value(GoalPhase::Blocked).unwrap(),
         json!("blocked")
