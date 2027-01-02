@@ -196,7 +196,12 @@ fn renders_session_tabs_with_active_and_streaming_state() {
 
 #[test]
 fn in_conversation_search_filters_messages_and_renders_input() {
-    let mut s = ChatSession::default();
+    let path = std::env::temp_dir().join(format!(
+        "winc_complete_page_search_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut s = ChatSession::load(path.clone());
     s.current_mut()
         .messages
         .push(ChatMessage::new("user", "fix the bug in parser"));
@@ -226,6 +231,7 @@ fn in_conversation_search_filters_messages_and_renders_input() {
         serde_json::to_string(&build_nodes(&s, &base_opts("m/mock", UiLocale::En))).unwrap();
     assert!(!text.contains("\"id\":\"chat_search\""), "{text}");
     assert!(text.contains("other answer"), "{text}");
+    let _ = std::fs::remove_file(&path);
 }
 
 

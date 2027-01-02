@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
-pub const MAX_AGENT_STEPS: u32 = 12;
+pub const MAX_AGENT_STEPS: u32 = 24;
 pub const MAX_TOOL_RESULT_CHARS: usize = 12_000;
 
 pub fn tool_schemas() -> Value {

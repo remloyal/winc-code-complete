@@ -110,12 +110,21 @@ fn chat_message_to_rig(message: &ChatMessage, tool_names: &HashMap<&str, &str>) 
     }
 }
 
+/// Converts rig messages into Winc chat messages (used for the final summary request after the
+/// tool-call budget is exhausted).
+pub(super) fn messages_from_rig<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    for message in messages {
+        push_rig_message(message, &mut out);
+    }
+    out
+}
+
 /// Converts a rig prepared request into Winc's chat message list and OpenAI tool schema array.
 pub(super) fn request_to_chat(request: &rig_core::completion::CompletionRequest) -> (Vec<ChatMessage>, Option<Value>) {
-    let mut messages = Vec::new();
-    for message in &request.chat_history {
-        push_rig_message(message, &mut messages);
-    }
+    let messages = messages_from_rig(request.chat_history.iter().map(|message| message.as_ref()));
     let tools = if request.tools.is_empty() {
         None
     } else {

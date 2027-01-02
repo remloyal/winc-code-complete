@@ -3348,16 +3348,24 @@ async fn e2e_agent_rig_stops_at_max_turns() {
             let Some(body) = read_http_request(&mut socket).await else {
                 continue;
             };
+            let has_tools = body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
             let call_index = {
                 let mut all = bodies_srv.lock().await;
                 all.push(body);
                 all.len() - 1
             };
-            let sse = sse_tool_call(
-                &format!("call_{}", call_index + 1),
-                "read_file",
-                r#"{"path":"src/main.rs"}"#,
-            );
+            let sse = if has_tools {
+                sse_tool_call(
+                    &format!("call_{}", call_index + 1),
+                    "read_file",
+                    r#"{"path":"src/main.rs"}"#,
+                )
+            } else {
+                sse_text("Final summary after tool limit.")
+            };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
             );
@@ -3375,16 +3383,28 @@ async fn e2e_agent_rig_stops_at_max_turns() {
     .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg
-                .to_string()
-                .contains("Stopped: reached the maximum of 12 agent steps.")
+            && msg.to_string().contains("Final summary after tool limit.")
     })
     .await;
-    assert_eq!(
-        bodies.lock().await.len(),
-        12,
-        "rig max_turns should stop after 12 model calls"
-    );
+    {
+        let all = bodies.lock().await;
+        assert_eq!(
+            all.len(),
+            25,
+            "rig should run 24 tool steps and one final no-tools summary call"
+        );
+        assert!(
+            all.last()
+                .and_then(|body| body.get("tools"))
+                .is_none_or(Value::is_null),
+            "final summary request must not offer tools"
+        );
+        let last = serde_json::to_string(&all[24]["messages"]).unwrap();
+        assert!(
+            last.contains("tool-call step limit") && last.contains("fn main() {}"),
+            "final summary should include tool results and the stop instruction: {last}"
+        );
+    }
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;

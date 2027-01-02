@@ -244,6 +244,7 @@ impl Engine {
                 );
                 continue;
             }
+            log_debug!("agent tool call: {} id={}", call.name, call.id);
             if (tools::needs_approval(&call.name) || mcp_tool.is_some())
                 && !self.chat.agent_always_allow.contains(&call.name)
                 && !self

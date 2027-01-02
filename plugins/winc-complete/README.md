@@ -69,7 +69,7 @@ Write tests alongside each new function.
 
 Click **`Mode: Chat`** in the chat header to switch to **`Mode: Agent`**. In Agent mode the chat model can call tools (requires a model with tool-calling support, e.g. `deepseek-chat`/`deepseek-flash`):
 
-Default Chat and Built-in Agent turns are orchestrated by the **rig-agent** loop (`agentEngine`, default `rig`), while provider HTTP/streaming, tools, approvals, MCP, staged writes, context and history remain on the plugin engine; set `agentEngine` to `builtin` (or `WINC_COMPLETE_AGENT_ENGINE=builtin`) to use the original fallback loop. External ACP sessions (`agentBackend=acp`) are unaffected.
+Default Chat and Built-in Agent turns are orchestrated by the **rig-agent** loop (`agentEngine`, default `rig`), while provider HTTP/streaming, tools, approvals, MCP, staged writes, context and history remain on the plugin engine; set `agentEngine` to `builtin` (or `WINC_COMPLETE_AGENT_ENGINE=builtin`) to use the original fallback loop. External ACP sessions (`agentBackend=acp`) are unaffected. Agent turns are capped at 24 model/tool steps; when the cap is reached the model gets one final no-tools request to summarize its findings instead of ending abruptly.
 
 
 | Tool | Approval | Description |

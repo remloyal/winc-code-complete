@@ -81,6 +81,14 @@ impl Engine {
         {
             return;
         }
+        log_debug!(
+            "rig tool batch: {}",
+            calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         if let Some(usage) = &usage {
             self.chat.session.record_usage(usage);
         }

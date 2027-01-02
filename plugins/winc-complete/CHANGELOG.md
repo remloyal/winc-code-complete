@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Agent step limit and final summary
+- Raised `MAX_AGENT_STEPS` from 12 to 24 model/tool steps; the built-in fallback loop and rig `max_turns` both use the same limit.
+- When a rig turn exhausts the step budget, the worker now sends one final no-tools completion request over the gathered rig history with an instruction to summarize findings and unfinished items, instead of ending with only `Stopped: reached the maximum of N agent steps.` (the stop message remains only as a fallback if the summary is empty).
+- Added debug logs for rig tool batches (`rig tool batch: ...`) and built-in tool calls (`agent tool call: <name> id=<id>`), making future step-limit diagnosis visible directly in the plugin log.
+- E2e verifies 24 tool rounds followed by one no-tools summary request; tests: 252 unit + 83 e2e = 335 passing; clippy/plugin check clean.
+- No version number change (version stays 0.0.20).
+
 ### Scope consolidation: 4-tab settings, MCP UI trim, registry removal
 - **Removed ACP registry / install / custom-agent manager**: deleted `src/agents/`, `src/host/chat_panel/agent_catalog.rs`, `src/chat/page/settings/settings_agent_registry.rs`, `Engine.agents`, `AgentCatalogEntry`/`CustomAgentDraft` state, registry worker events and settings actions/tests. All built-in ACP presets remain; custom ACP uses the `custom` preset + `acpCommand`, and legacy saved `custom:<suffix>` values normalize to `custom` (falling back to `acpCommand`). The ACP launch path now always builds from `acp_command_line`/`acp_init_command`, and terminal-auth launch uses `acp_terminal_auth_launch`.
 - **Settings tabs 6 → 4**: replaced numeric `settings_tab` indices with a `SettingsTab { Model, Completion, Agent, Diagnostics }` enum/constants used by the page, host lifecycle, actions and persistence; tabs are **Model & service**, **Inline completion** (now includes embeddings `embeddingModel` / `embeddingBaseUrl`), **Agent & context** (now includes `rulesFile` project rules), and **Diagnostics** (log path/view + Refresh/Clear, `settings_tab:3`).

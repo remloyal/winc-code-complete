@@ -115,13 +115,45 @@ async fn drive_rig_turn(
     loop {
         let step = match run.next_step() {
             Ok(step) => step,
-            Err(PromptError::MaxTurns { max_turns, .. }) => {
-                return Ok(ChatTurnResult {
-                    content: format!(
-                        "Stopped: reached the maximum of {max_turns} agent steps."
+            Err(PromptError::MaxTurns {
+                max_turns,
+                chat_history,
+                ..
+            }) => {
+                // Budget exhausted: ask for a final answer without tools so the gathered work is
+                // summarized instead of ending abruptly.
+                let mut final_messages = convert::messages_from_rig(chat_history.iter());
+                final_messages.push(ChatMessage::new(
+                    "user",
+                    format!(
+                        "You have reached the tool-call step limit ({max_turns}). Do not call any more tools. Based on the conversation and tool results so far, give your final answer to the user now, and note anything that remains unfinished."
                     ),
+                ));
+                let summary = client
+                    .chat_stream(
+                        cfg,
+                        api_key,
+                        &final_messages,
+                        None,
+                        reasoning_effort,
+                        |delta| {
+                            let _ = tx.send(WorkerEvent::ChatDelta {
+                                tab_id,
+                                seq,
+                                text: delta.to_owned(),
+                            });
+                        },
+                    )
+                    .await?;
+                let content = if summary.content.trim().is_empty() {
+                    format!("Stopped: reached the maximum of {max_turns} agent steps.")
+                } else {
+                    summary.content
+                };
+                return Ok(ChatTurnResult {
+                    content,
                     tool_calls: Vec::new(),
-                    usage: last_usage,
+                    usage: summary.usage,
                 });
             }
             Err(err) => return Err(rig_error(err)),
