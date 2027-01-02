@@ -536,7 +536,22 @@ impl Engine {
         let prompt = format!(
             "Goal round {round_label} — continue working autonomously toward the goal objective:\n{objective}\n\nReview progress so far, take the next concrete step with tools, and call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed."
         );
-        self.begin_chat_turn(prompt, Vec::new());
+        self.begin_goal_continuation_turn(prompt);
+    }
+
+    /// Starts an automatic goal continuation turn without auto-attaching the active editor
+    /// selection/file (goal rounds are driven by the persisted objective, not editor context).
+    fn begin_goal_continuation_turn(&mut self, prompt: String) {
+        if !self.validate_turn_model_support(false, true) {
+            self.pause_active_goal();
+            self.render_chat_full();
+            return;
+        }
+        let _ = self.chat.session.auto_compact_if_needed();
+        let Some((expanded, context)) = self.chat.session.prepare_user_turn_raw(&prompt) else {
+            return;
+        };
+        self.launch_prepared_turn(expanded, context, None);
     }
 
     pub(super) fn active_lsp_document(&self) -> Option<(u64, u64, String)> {
