@@ -107,6 +107,12 @@ impl Engine {
                 }
                 self.apply_agent_choice("acp", Some(&preset));
             }
+            page::NewMenuAction::ChooseAcpAgent => {
+                if busy {
+                    return;
+                }
+                self.open_acp_agent_picker();
+            }
             page::NewMenuAction::RefreshAcpSessions => {
                 self.refresh_acp_sessions();
             }
@@ -297,6 +303,55 @@ impl Engine {
         });
         self.acp_list_sessions(cwd, None);
         self.render_chat_full();
+    }
+
+    /// Opens Winc's picker for choosing the ACP preset of the current conversation.
+    pub(super) fn open_acp_agent_picker(&mut self) {
+        let presets: Vec<String> = crate::chat::panel_settings::ACP_AGENT_VALUES
+            .iter()
+            .map(|preset| (*preset).to_owned())
+            .collect();
+        let current = self.active_acp_agent();
+        let selected = crate::chat::panel_settings::value_index(
+            crate::chat::panel_settings::ACP_AGENT_VALUES,
+            &current,
+        );
+        let items: Vec<Value> = presets
+            .iter()
+            .map(|preset| {
+                json!({
+                    "label": page::acp_agent_label(preset, self.locale),
+                    "detail": format!("ACP: {preset}"),
+                })
+            })
+            .collect();
+        let id = self.alloc_id();
+        self.pending.insert(
+            id,
+            PendingRpcEntry {
+                sent_at: Instant::now(),
+                tab_id: self.active_tab_id,
+                request: PendingRpcRequest::ChatPickAcpAgent {
+                    presets,
+                },
+            },
+        );
+        self.rpc.request(
+            id,
+            "winc/showPick",
+            json!({
+                "title": match self.locale {
+                    UiLocale::En => "Choose ACP agent",
+                    UiLocale::Zh => "选择 ACP Agent",
+                },
+                "items": items,
+                "placeholder": match self.locale {
+                    UiLocale::En => "Choose an ACP agent…",
+                    UiLocale::Zh => "选择 ACP Agent…",
+                },
+                "selected": selected
+            }),
+        );
     }
 
     pub(super) fn start_acp_auth(&mut self) {

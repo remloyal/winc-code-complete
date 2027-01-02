@@ -1,7 +1,5 @@
 use super::*;
 
-use crate::chat::panel_settings::ACP_AGENT_VALUES;
-
 use super::commands::{acp_argument_choice_row, acp_command_detail};
 
 /// Action selected from the top-right `+` menu.
@@ -10,6 +8,7 @@ pub enum NewMenuAction {
     NewChat,
     UseBuiltinAgent,
     UseAcpAgent { preset: String },
+    ChooseAcpAgent,
     NewAcpChat,
     RefreshAcpSessions,
     SearchAcpSessions,
@@ -62,19 +61,28 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         note: (acp.is_some() && !acp.is_some_and(|view| view.enabled))
             .then(|| current_note.to_owned()),
     });
-    for preset in ACP_AGENT_VALUES {
-        let is_current = acp.is_some_and(|view| {
-            view.enabled && view.current_agent.trim().eq_ignore_ascii_case(preset)
-        });
-        items.push(NewMenuItem {
-            action: NewMenuAction::UseAcpAgent {
-                preset: (*preset).to_owned(),
-            },
-            label: acp_agent_label(preset, locale),
-            group: Some(agent_group.to_owned()),
-            note: is_current.then(|| current_note.to_owned()),
-        });
+    if let Some(view) = acp {
+        let preset = view.current_agent.trim();
+        if !preset.is_empty() {
+            items.push(NewMenuItem {
+                action: NewMenuAction::UseAcpAgent {
+                    preset: preset.to_owned(),
+                },
+                label: format!("ACP Agent · {}", acp_agent_label(preset, locale)),
+                group: Some(agent_group.to_owned()),
+                note: view.enabled.then(|| current_note.to_owned()),
+            });
+        }
     }
+    items.push(NewMenuItem {
+        action: NewMenuAction::ChooseAcpAgent,
+        label: match locale {
+            UiLocale::En => "Choose ACP agent…".to_owned(),
+            UiLocale::Zh => "选择 ACP Agent…".to_owned(),
+        },
+        group: Some(agent_group.to_owned()),
+        note: None,
+    });
     let Some(view) = acp.filter(|view| view.enabled) else {
         return items;
     };

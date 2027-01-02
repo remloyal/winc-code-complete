@@ -491,6 +491,7 @@ impl Engine {
                 | PendingRpcRequest::ChatShowPage
                 | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::ChatPickAuthMethod { .. }
+                | PendingRpcRequest::ChatPickAcpAgent { .. }
                 | PendingRpcRequest::AcpAuthTerminalOpen { .. }
                 | PendingRpcRequest::EditorCommand { .. }
                 | PendingRpcRequest::EditorKeys { .. }
@@ -623,6 +624,7 @@ impl Engine {
             | PendingRpcRequest::ChatShowPage
             | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::ChatPickAuthMethod { .. }
+            | PendingRpcRequest::ChatPickAcpAgent { .. }
             | PendingRpcRequest::AcpAuthTerminalOpen { .. }
             | PendingRpcRequest::EditorCommand { .. }
             | PendingRpcRequest::EditorKeys { .. }

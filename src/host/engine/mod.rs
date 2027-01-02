@@ -187,6 +187,10 @@ pub(in crate::host) enum PendingRpcRequest {
     ChatPickAuthMethod {
         methods: Vec<crate::acp::AuthMethod>,
     },
+    /// `winc/showPick` reply for choosing the ACP preset of the current conversation.
+    ChatPickAcpAgent {
+        presets: Vec<String>,
+    },
     /// `winc/openTerminal` reply for a terminal-based ACP sign-in method.
     AcpAuthTerminalOpen {
         method_id: String,

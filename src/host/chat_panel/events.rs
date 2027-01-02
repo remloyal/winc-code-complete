@@ -454,6 +454,21 @@ impl Engine {
                     self.sign_in_acp_method(method.clone());
                 }
             }
+            PendingRpcRequest::ChatPickAcpAgent { presets } => {
+                if self.chat.session.streaming
+                    || self.chat.agent_turn_active
+                    || self.chat.pending_approval.is_some()
+                {
+                    return;
+                }
+                if let Some(preset) = msg
+                    .pointer("/result/index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| presets.get(index as usize))
+                {
+                    self.apply_agent_choice("acp", Some(preset));
+                }
+            }
             PendingRpcRequest::AcpAuthTerminalOpen { method_id, name } => {
                 self.handle_acp_auth_terminal_open(&method_id, &name, msg);
             }

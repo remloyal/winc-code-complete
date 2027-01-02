@@ -423,23 +423,11 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels[0], "New chat");
     assert!(labels.contains(&"Built-in Agent"));
-    assert!(labels.contains(&"Claude Code"));
-    assert!(labels.contains(&"Codex"));
-    assert!(labels.contains(&"Gemini CLI"));
-    assert!(labels.contains(&"GitHub Copilot"));
-    assert!(labels.contains(&"Cursor"));
-    assert!(labels.contains(&"OpenCode"));
-    assert!(labels.contains(&"pi"));
-    assert!(labels.contains(&"Cline"));
-    assert!(labels.contains(&"Qwen Code"));
-    assert!(labels.contains(&"Kimi Code"));
-    assert!(labels.contains(&"goose"));
-    assert!(labels.contains(&"Amp"));
-    assert!(labels.contains(&"Auggie CLI"));
-    assert!(labels.contains(&"Kilo"));
-    assert!(labels.contains(&"Google Antigravity"));
-    assert!(labels.contains(&"mi"));
-    assert!(labels.contains(&"Custom ACP"));
+    assert!(labels.contains(&"ACP Agent · Claude Code"));
+    assert!(labels.contains(&"Choose ACP agent…"));
+    assert!(!labels.contains(&"Codex"));
+    assert!(!labels.contains(&"OpenCode"));
+    assert!(!labels.contains(&"Custom ACP"));
     assert!(labels.contains(&"New ACP conversation"));
     assert!(labels.contains(&"Refresh ACP sessions"));
     assert!(labels.contains(&"Search ACP sessions…"));
@@ -452,7 +440,7 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     assert!(labels.contains(&"Sign in to ACP agent…"));
     let claude = items
         .iter()
-        .find(|item| item.label == "Claude Code")
+        .find(|item| item.label == "ACP Agent · Claude Code")
         .unwrap();
     assert_eq!(
         claude.action,
@@ -467,6 +455,12 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
         .unwrap()
         .note
         .is_none());
+    let choose = items
+        .iter()
+        .find(|item| item.label == "Choose ACP agent…")
+        .unwrap();
+    assert_eq!(choose.action, NewMenuAction::ChooseAcpAgent);
+    assert_eq!(choose.note, None);
     let load = items
         .iter()
         .find(|item| item.label == "Session One")
@@ -493,17 +487,16 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
         "{text}"
     );
 
-    // Agent choices are available even when the backend view is absent.
+    // The compact menu still offers built-in, current ACP and the ACP preset picker.
     let plain = new_menu_items(None, UiLocale::Zh);
-    assert_eq!(plain.len(), 19);
+    assert_eq!(plain.len(), 3);
     assert_eq!(plain[0].label, "新建聊天");
     assert!(plain.iter().any(|item| item.label == "内置 Agent"));
-    assert!(plain.iter().any(|item| item.label == "Claude Code"));
-    assert!(plain.iter().any(|item| item.label == "OpenCode"));
-    assert!(plain.iter().any(|item| item.label == "pi"));
-    assert!(plain.iter().any(|item| item.label == "Kimi Code"));
-    assert!(plain.iter().any(|item| item.label == "mi"));
-    assert!(plain.iter().any(|item| item.label == "自定义 ACP"));
+    let choose = plain
+        .iter()
+        .find(|item| item.label == "选择 ACP Agent…")
+        .unwrap();
+    assert_eq!(choose.action, NewMenuAction::ChooseAcpAgent);
 }
 
 

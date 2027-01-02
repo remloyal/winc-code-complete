@@ -18,6 +18,7 @@ struct HostClient {
     stdout: BufReader<ChildStdout>,
     requests: Vec<Value>,
     seen: Vec<Value>,
+    pick_index: Option<u64>,
 }
 
 impl HostClient {
@@ -84,6 +85,7 @@ impl HostClient {
             stdout,
             requests: Vec::new(),
             seen: Vec::new(),
+            pick_index: None,
         }
     }
 
@@ -155,6 +157,7 @@ impl HostClient {
                             "winc/getSecret" => json!({ "value": null }),
                             "winc/lspServers" => json!({ "servers": [] }),
                             "winc/openTerminal" => json!({ "id": 55 }),
+                            "winc/showPick" => json!({ "index": self.pick_index }),
                             "winc/writeFile" => Value::Null,
                             "winc/keepChanges" | "winc/rejectChanges" => Value::Null,
                             _ => Value::Null,
@@ -672,26 +675,17 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         })
         .await;
     assert!(menu_index(&first, "Built-in Agent").is_some(), "{first}");
-    assert!(menu_index(&first, "Claude Code").is_some(), "{first}");
-    assert!(menu_index(&first, "Codex").is_some(), "{first}");
-    assert!(menu_index(&first, "Gemini CLI").is_some(), "{first}");
-    assert!(menu_index(&first, "GitHub Copilot").is_some(), "{first}");
-    assert!(menu_index(&first, "Cursor").is_some(), "{first}");
-    assert!(menu_index(&first, "OpenCode").is_some(), "{first}");
-    assert!(menu_index(&first, "pi").is_some(), "{first}");
-    assert!(menu_index(&first, "Cline").is_some(), "{first}");
-    assert!(menu_index(&first, "Qwen Code").is_some(), "{first}");
-    assert!(menu_index(&first, "Kimi Code").is_some(), "{first}");
-    assert!(menu_index(&first, "goose").is_some(), "{first}");
-    assert!(menu_index(&first, "Amp").is_some(), "{first}");
-    assert!(menu_index(&first, "Auggie CLI").is_some(), "{first}");
-    assert!(menu_index(&first, "Kilo").is_some(), "{first}");
     assert!(
-        menu_index(&first, "Google Antigravity").is_some(),
+        menu_index(&first, "ACP Agent · Custom ACP").is_some(),
         "{first}"
     );
-    assert!(menu_index(&first, "mi").is_some(), "{first}");
-    assert!(menu_index(&first, "Custom ACP").is_some(), "{first}");
+    assert!(
+        menu_index(&first, "Choose ACP agent…").is_some(),
+        "{first}"
+    );
+    assert!(menu_index(&first, "Claude Code").is_none(), "{first}");
+    assert!(menu_index(&first, "Codex").is_none(), "{first}");
+    assert!(menu_index(&first, "OpenCode").is_none(), "{first}");
     let options = find_node(&first["params"]["nodes"], "new_menu").unwrap()["options"]
         .as_array()
         .unwrap()
@@ -702,12 +696,13 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .unwrap();
     assert_eq!(builtin_option["note"], "current", "{first}");
 
-    // Pick a preset directly from the `+` menu without opening settings.
-    let codex_index = menu_index(&first, "Codex").expect("Codex menu item");
+    // Pick Codex through the compact ACP agent picker without opening settings.
+    host.pick_index = Some(1);
+    let choose_index = menu_index(&first, "Choose ACP agent…").expect("choose menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": codex_index }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": choose_index }
     }))
     .await;
     let codex = host
@@ -727,7 +722,7 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .clone();
     let codex_option = codex_options
         .iter()
-        .find(|option| option["label"] == "Codex")
+        .find(|option| option["label"] == "ACP Agent · Codex")
         .unwrap();
     assert_eq!(codex_option["note"], "current", "{codex}");
     let builtin_option = codex_options
@@ -736,12 +731,13 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .unwrap();
     assert!(builtin_option.get("note").is_none(), "{codex}");
 
-    // Pick one of the registry-style presets (OpenCode) directly from the menu.
-    let opencode_index = menu_index(&codex, "OpenCode").expect("OpenCode menu item");
+    // Pick OpenCode through the picker.
+    host.pick_index = Some(5);
+    let choose_index = menu_index(&codex, "Choose ACP agent…").expect("choose menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
-        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": opencode_index }
+        "params": { "page": "chat", "tab": 42, "id": "new_menu", "value": choose_index }
     }))
     .await;
     let opencode = host
@@ -760,17 +756,16 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .clone();
     let opencode_option = opencode_options
         .iter()
-        .find(|option| option["label"] == "OpenCode")
+        .find(|option| option["label"] == "ACP Agent · OpenCode")
         .unwrap();
     assert_eq!(opencode_option["note"], "current", "{opencode}");
-    let codex_option = opencode_options
+    assert!(opencode_options
         .iter()
-        .find(|option| option["label"] == "Codex")
-        .unwrap();
-    assert!(codex_option.get("note").is_none(), "{opencode}");
+        .all(|option| option["label"] != "Codex"));
 
     // Switch to the configured custom ACP agent and immediately run a prompt.
-    let custom_index = menu_index(&opencode, "Custom ACP").expect("Custom ACP menu item");
+    host.pick_index = Some(16);
+    let custom_index = menu_index(&opencode, "Choose ACP agent…").expect("choose menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
@@ -3451,7 +3446,8 @@ async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
 
     // Switch this new tab to the pi preset: it opens a new pi tab and leaves the opencode tabs
     // untouched.
-    let pi_index = menu_index(&tab2, "pi").expect("pi menu item");
+    host.pick_index = Some(6);
+    let pi_index = menu_index(&tab2, "Choose ACP agent…").expect("pi menu item");
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/change",
