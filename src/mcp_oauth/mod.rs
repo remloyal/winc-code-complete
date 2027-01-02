@@ -16,5 +16,8 @@ mod tests;
 
 pub use config::{oauth_config_from_entry, McpOAuthConfig};
 pub use flow::OAuthSession;
+pub(crate) use store::{clear_token, has_token};
+#[cfg(test)]
+pub(crate) use store::TOKEN_FILE_ENV_LOCK;
 pub(crate) use pkce::{pkce_challenge, sha256};
 pub(crate) use util::percent_decode;

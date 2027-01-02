@@ -70,6 +70,7 @@ impl Engine {
         self.chat.tab.agent_mode = active_mode;
         self.active_tab_id = active_id;
         self.restore_delegated_tasks_for_conversation();
+        self.restore_subagent_tasks_for_conversation();
         self.tab_order = valid.iter().map(|tab| tab.id).collect();
         self.tabs = valid
             .into_iter()
@@ -202,6 +203,7 @@ impl Engine {
         }
         self.active_tab_id = tab.id;
         self.restore_delegated_tasks_for_conversation();
+        self.restore_subagent_tasks_for_conversation();
     }
 
     pub(crate) fn tab_id_for_conversation(&self, conversation_id: u64) -> Option<u64> {
@@ -620,6 +622,7 @@ impl Engine {
             self.chat.tab = crate::chat::TabState::default();
             self.chat.tab.agent_mode = agent_mode;
             self.restore_delegated_tasks_for_conversation();
+        self.restore_subagent_tasks_for_conversation();
             self.clear_ui_modes();
             self.save_tabs_state();
             self.sync_acp_view();
@@ -641,6 +644,7 @@ impl Engine {
             .apply_ui_state(crate::chat::session::SessionUiState::default());
         self.chat.session.activate_conversation(conversation_id);
         self.restore_delegated_tasks_for_conversation();
+        self.restore_subagent_tasks_for_conversation();
         self.clear_ui_modes();
         self.save_tabs_state();
         self.sync_acp_view();

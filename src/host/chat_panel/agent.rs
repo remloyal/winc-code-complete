@@ -272,10 +272,53 @@ impl Engine {
         if !self.is_current_tool_call(seq, &call_id) {
             return;
         }
+        let ok = result.is_ok();
+        let error_message = result.as_ref().err().cloned();
         let text = match result {
             Ok(text) => text,
             Err(err) => format!("Error: {err}"),
         };
+        let handle = self
+            .chat
+            .subagent_handles
+            .iter()
+            .position(|handle| handle.call_id == call_id)
+            .map(|index| self.chat.subagent_handles.remove(index));
+        let history_messages = handle
+            .as_ref()
+            .and_then(|handle| handle.history.as_ref())
+            .and_then(|slot| slot.lock().ok().map(|messages| messages.clone()))
+            .unwrap_or_default();
+        let mut session_update: Option<(String, Vec<ChatMessage>)> = None;
+        if let Some(task) = self
+            .chat
+            .subagent_tasks
+            .iter_mut()
+            .find(|task| task.call_id == call_id)
+        {
+            if ok {
+                task.status = "done".to_owned();
+                task.text = text.clone();
+                task.error = None;
+            } else {
+                task.status = "error".to_owned();
+                task.error = error_message;
+            }
+            if let Some(session) = task
+                .session
+                .as_deref()
+                .map(str::trim)
+                .filter(|session| !session.is_empty())
+            {
+                if !history_messages.is_empty() {
+                    session_update = Some((session.to_owned(), history_messages));
+                }
+            }
+        }
+        if let Some((session, messages)) = session_update {
+            self.update_subagent_session(&session, messages);
+        }
+        self.sync_subagent_tasks();
         self.complete_agent_tool_call(&call_id, &text);
     }
 

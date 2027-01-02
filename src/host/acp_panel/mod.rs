@@ -26,6 +26,24 @@ pub(super) fn cleanup_terminals(owner: u64) {
     terminals::cleanup_terminals(owner);
 }
 
+/// Builds the built-in `winc` workspace MCP server entry for ACP session requests. Agents that
+/// advertise `mcpCapabilities.acp` receive an in-process ACP server entry (served through
+/// `mcp/message`); others keep the stdio subprocess entry.
+pub(in crate::host) fn builtin_winc_mcp_server_entry(
+    root: &std::path::Path,
+    extra: &[std::path::PathBuf],
+    use_acp_transport: bool,
+) -> Option<Value> {
+    if use_acp_transport {
+        return Some(json!({
+            "type": "acp",
+            "name": crate::workspace_mcp::SERVER_NAME,
+            "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+        }));
+    }
+    crate::mcp::builtin_winc_server_entry(root, extra)
+}
+
 impl Engine {
     fn acp_text(&self, en: &str, zh: &str) -> String {
         match self.locale {
@@ -122,11 +140,22 @@ impl Engine {
     }
 
     /// Builds the ACP `mcpServers` entries from the workspace MCP config plus the built-in
-    /// read-only workspace server, honoring the MCP enabled switches.
+    /// read-only workspace server, honoring the MCP enabled switches. Used before the agent's
+    /// capabilities are known (HTTP/SSE servers are filtered later).
     fn acp_workspace_mcp_servers(&self) -> Vec<Value> {
         self.acp_workspace_mcp_servers_for(&crate::acp::Capabilities {
             mcp_http: true,
             mcp_sse: true,
+            ..Default::default()
+        })
+    }
+
+    /// Like `acp_workspace_mcp_servers`, with the built-in server using the ACP transport.
+    fn acp_workspace_mcp_servers_with_acp(&self) -> Vec<Value> {
+        self.acp_workspace_mcp_servers_for(&crate::acp::Capabilities {
+            mcp_http: true,
+            mcp_sse: true,
+            mcp_acp: true,
             ..Default::default()
         })
     }
@@ -163,7 +192,9 @@ impl Engine {
                 .filter(|folder| folder.is_dir())
                 .cloned()
                 .collect();
-            if let Some(entry) = crate::mcp::builtin_winc_server_entry(root, &extra) {
+            if let Some(entry) =
+                builtin_winc_mcp_server_entry(root, &extra, capabilities.mcp_acp)
+            {
                 servers.insert(0, entry);
             }
         }

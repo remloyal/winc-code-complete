@@ -26,6 +26,10 @@ pub struct SettingsDraft {
     pub acp_agent: String,
     pub acp_command: String,
     pub acp_init_command: String,
+    pub acp_system_prompt: String,
+    pub acp_system_prompt_mode: String,
+    pub prompt_cache_key: String,
+    pub prompt_cache_retention: String,
     pub context_size: String,
     pub template: String,
     pub multiline: String,
@@ -89,6 +93,14 @@ impl SettingsDraft {
             acp_agent: normalize_acp_agent_preset(&config.acp_agent),
             acp_command: config.acp_command.clone(),
             acp_init_command: config.acp_init_command.clone(),
+            acp_system_prompt: config.acp_system_prompt.clone(),
+            acp_system_prompt_mode: if config.acp_system_prompt_mode == "override" {
+                "override".to_owned()
+            } else {
+                "append".to_owned()
+            },
+            prompt_cache_key: config.prompt_cache_key.clone(),
+            prompt_cache_retention: config.prompt_cache_retention.clone(),
             context_size: config.context_size.as_str().to_owned(),
             template: config.template.clone(),
             multiline: config.multiline.as_str().to_owned(),
@@ -122,6 +134,18 @@ impl SettingsDraft {
         config.acp_agent = normalize_acp_agent_preset(&self.acp_agent);
         config.acp_command = self.acp_command.trim().to_owned();
         config.acp_init_command = self.acp_init_command.trim().to_owned();
+        config.acp_system_prompt = self.acp_system_prompt.clone();
+        config.acp_system_prompt_mode = if self.acp_system_prompt_mode.trim().eq_ignore_ascii_case("override") {
+            "override".to_owned()
+        } else {
+            "append".to_owned()
+        };
+        config.prompt_cache_key = self.prompt_cache_key.trim().to_owned();
+        config.prompt_cache_retention = match self.prompt_cache_retention.trim().to_ascii_lowercase().as_str() {
+            "in_memory" => "in_memory".to_owned(),
+            "24h" => "24h".to_owned(),
+            _ => String::new(),
+        };
         config.context_size = ContextSize::parse(&self.context_size);
         config.template = normalize_template(&self.template);
         config.multiline = MultilineMode::parse(&self.multiline);
@@ -192,6 +216,13 @@ impl SettingsDraft {
             },
             acp_command: diff_str(&self.acp_command, &base.acp_command),
             acp_init_command: diff_str(&self.acp_init_command, &base.acp_init_command),
+            acp_system_prompt: (self.acp_system_prompt != base.acp_system_prompt)
+                .then(|| self.acp_system_prompt.clone()),
+            acp_system_prompt_mode: (self.acp_system_prompt_mode
+                != if base.acp_system_prompt_mode == "override" { "override" } else { "append" })
+                .then(|| self.acp_system_prompt_mode.clone()),
+            prompt_cache_key: diff_str(&self.prompt_cache_key, &base.prompt_cache_key),
+            prompt_cache_retention: diff_str(&self.prompt_cache_retention, &base.prompt_cache_retention),
             context_size: (context_size != base.context_size)
                 .then(|| context_size.as_str().to_owned()),
             template: (template != normalize_template(&base.template)).then_some(template),
@@ -217,6 +248,7 @@ impl SettingsDraft {
             provider_profiles: profiles_differ.then(|| self.profiles.clone()),
             active_profile: active,
             mcp_disabled: None,
+            mcp_disabled_tools: None,
             acp_prefs: None,
             acp_routing: (routing != AcpRoutingConfig::default()).then_some(routing),
         }

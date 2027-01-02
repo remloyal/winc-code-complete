@@ -113,7 +113,8 @@ impl StdioConnection {
             if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
                 let _ = self.write(&server_request_reply(method, id));
             } else {
-                self.changes.note(method);
+                self.changes
+                    .note(method, value.get("params").unwrap_or(&Value::Null));
             }
             return;
         }

@@ -313,6 +313,8 @@ mod tests {
             max_output_tokens: 0,
             supported_parameters: Vec::new(),
             prompt_caching: false,
+            prompt_cache_key: String::new(),
+            prompt_cache_retention: String::new(),
         }
     }
 
@@ -421,6 +423,7 @@ mod tests {
                 arguments: "{\"path\":\"a.rs\"}".to_owned(),
             }],
             usage: Some(TokenUsage {
+            cache_write_tokens: 0,
                 prompt_tokens: 12,
                 completion_tokens: 4,
                 cache_hit_tokens: 2,

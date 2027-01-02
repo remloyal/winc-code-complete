@@ -46,6 +46,14 @@ pub struct SavedPanelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_init_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_system_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_system_prompt_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -77,6 +85,9 @@ pub struct SavedPanelSettings {
     pub active_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_disabled: Option<Vec<String>>,
+    /// MCP tool names disabled for the default Agent, formatted as `server::tool`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_disabled_tools: Option<Vec<String>>,
     /// Remembered ACP config-option values keyed by agent preset and option id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_prefs: Option<BTreeMap<String, BTreeMap<String, String>>>,
@@ -101,6 +112,10 @@ impl SavedPanelSettings {
             && self.acp_agent.is_none()
             && self.acp_command.is_none()
             && self.acp_init_command.is_none()
+            && self.acp_system_prompt.is_none()
+            && self.acp_system_prompt_mode.is_none()
+            && self.prompt_cache_key.is_none()
+            && self.prompt_cache_retention.is_none()
             && self.context_size.is_none()
             && self.template.is_none()
             && self.multiline.is_none()
@@ -117,6 +132,7 @@ impl SavedPanelSettings {
             && self.provider_profiles.is_none()
             && self.active_profile.is_none()
             && self.mcp_disabled.is_none()
+            && self.mcp_disabled_tools.is_none()
             && self.acp_prefs.is_none()
             && self.acp_routing.is_none()
     }
@@ -188,6 +204,26 @@ impl SavedPanelSettings {
         }
         if let Some(value) = &self.acp_init_command {
             config.acp_init_command = value.trim().to_owned();
+        }
+        if let Some(value) = &self.acp_system_prompt {
+            config.acp_system_prompt = value.clone();
+        }
+        if let Some(value) = &self.acp_system_prompt_mode {
+            config.acp_system_prompt_mode = if value.trim().eq_ignore_ascii_case("override") {
+                "override".to_owned()
+            } else {
+                "append".to_owned()
+            };
+        }
+        if let Some(value) = &self.prompt_cache_key {
+            config.prompt_cache_key = value.trim().to_owned();
+        }
+        if let Some(value) = &self.prompt_cache_retention {
+            config.prompt_cache_retention = match value.trim().to_ascii_lowercase().as_str() {
+                "in_memory" => "in_memory".to_owned(),
+                "24h" => "24h".to_owned(),
+                _ => String::new(),
+            };
         }
         if let Some(value) = &self.context_size {
             config.context_size = ContextSize::parse(value);

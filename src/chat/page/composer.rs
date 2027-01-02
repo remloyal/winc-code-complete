@@ -244,6 +244,10 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         locale,
     ));
     children.push(delegation_card(opts.delegated_acp, locale));
+    children.push(agent_subagents::agent_subagent_card(
+        opts.agent_subagent_tasks,
+        locale,
+    ));
     children.push(route_suggest_card(opts.pending_route, locale));
 
     children.push(input_node(session, locale));

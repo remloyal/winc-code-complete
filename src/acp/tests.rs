@@ -462,10 +462,13 @@ fn parses_capabilities_modes_and_config_options() {
                 "close": { "supported": true },
                 "delete": false,
                 "fork": {},
-                "additionalDirectories": {}
+                "additionalDirectories": {},
+                "status": {},
+                "title": {},
+                "systemPrompt": { "mode": { "override": {} } }
             },
             "promptCapabilities": { "image": true, "embeddedContext": true },
-            "mcpCapabilities": { "http": true, "sse": false }
+            "mcpCapabilities": { "http": true, "sse": false, "acp": true }
         }
     }));
     assert_eq!(
@@ -482,9 +485,23 @@ fn parses_capabilities_modes_and_config_options() {
             embedded_context: true,
             mcp_http: true,
             mcp_sse: false,
+            mcp_acp: true,
+            status: true,
+            title: true,
+            system_prompt: true,
+            system_prompt_override: true,
         }
     );
     assert_eq!(capabilities(&json!({})), Capabilities::default());
+    let no_override = capabilities(&json!({
+        "agentCapabilities": {
+            "sessionCapabilities": { "systemPrompt": true },
+            "mcpCapabilities": { "acp": false }
+        }
+    }));
+    assert!(no_override.system_prompt);
+    assert!(!no_override.system_prompt_override);
+    assert!(!no_override.mcp_acp);
 
     let methods = auth_methods(&json!([
         { "id": "login", "name": "Login", "description": "Sign in" },
@@ -736,6 +753,46 @@ fn parses_capabilities_modes_and_config_options() {
     assert_eq!(
         session_fork_params_with_dirs("s1", "/w", &mcp, &extra)["additionalDirectories"],
         json!(["/extra-a", "/extra-b"])
+    );
+    let no_system_prompt = Capabilities::default();
+    assert_eq!(
+        with_system_prompt(session_new_params("/w", &mcp), &no_system_prompt, "Be brief.", "override"),
+        session_new_params("/w", &mcp)
+    );
+    let prompt_caps = Capabilities {
+        system_prompt: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        with_system_prompt(session_new_params("/w", &mcp), &prompt_caps, "   ", "append"),
+        session_new_params("/w", &mcp)
+    );
+    assert_eq!(
+        with_system_prompt(session_new_params("/w", &mcp), &prompt_caps, "Be brief.", "append"),
+        json!({
+            "cwd": "/w",
+            "mcpServers": mcp,
+            "systemPrompt": {
+                "mode": "append",
+                "content": [{ "type": "text", "text": "Be brief." }]
+            }
+        })
+    );
+    assert_eq!(
+        with_system_prompt(session_new_params("/w", &mcp), &prompt_caps, "Be brief.", "override")["systemPrompt"]["mode"],
+        json!("append")
+    );
+    let override_caps = Capabilities {
+        system_prompt: true,
+        system_prompt_override: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        with_system_prompt(session_load_params("s1", "/w", &mcp), &override_caps, "Be brief.", "override")["systemPrompt"],
+        json!({
+            "mode": "override",
+            "content": [{ "type": "text", "text": "Be brief." }]
+        })
     );
     assert_eq!(
         session_set_mode_params("s1", "code"),

@@ -5,6 +5,7 @@
 mod acp;
 mod chat;
 mod commands;
+mod agent_subagents;
 mod composer;
 mod delegation;
 mod helpers;
@@ -157,6 +158,12 @@ pub struct McpServerView {
     /// `connected` / `failed` / `disabled` / `not_connected`.
     pub status: String,
     pub detail: String,
+    /// Exposed MCP tool names with their enabled state (default Agent).
+    pub tool_names: Vec<(String, bool)>,
+    /// True when the server is configured with OAuth 2.1.
+    pub oauth: bool,
+    /// True when a cached OAuth token exists for this server.
+    pub authorized: bool,
 }
 
 
@@ -295,6 +302,8 @@ pub struct ChatViewOptions<'a> {
     pub context_window_override: u64,
     pub tool_details_open: &'a std::collections::HashSet<String>,
     pub mcp_browser: &'a crate::chat::mcp_browse::McpBrowserState,
+    /// Default-agent subagent task cards for the active tab.
+    pub agent_subagent_tasks: &'a [crate::chat::SubagentTask],
 }
 
 

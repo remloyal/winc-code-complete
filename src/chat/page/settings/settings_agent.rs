@@ -91,6 +91,58 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
                 }
             }),
         ));
+        agent.push(field_group(
+            match locale {
+                UiLocale::En => "ACP system prompt (optional)",
+                UiLocale::Zh => "ACP 系统提示词（可选）",
+            },
+            text_input(
+                "set_acp_system_prompt",
+                &draft.acp_system_prompt,
+                "Extra system instructions for ACP sessions (optional)",
+            ),
+            Some(match locale {
+                UiLocale::En => {
+                    "Only sent when the ACP agent advertises sessionCapabilities.systemPrompt; leave empty to disable."
+                }
+                UiLocale::Zh => {
+                    "仅在 ACP Agent 声明 sessionCapabilities.systemPrompt 时发送；留空则不发送。"
+                }
+            }),
+        ));
+        agent.push(field_group(
+            match locale {
+                UiLocale::En => "ACP system prompt mode",
+                UiLocale::Zh => "ACP 系统提示词模式",
+            },
+            select_control(
+                "set_acp_system_prompt_mode",
+                match locale {
+                    UiLocale::En => vec!["Append".to_owned(), "Override".to_owned()],
+                    UiLocale::Zh => vec!["追加".to_owned(), "覆盖".to_owned()],
+                },
+                if draft
+                    .acp_system_prompt_mode
+                    .trim()
+                    .eq_ignore_ascii_case("override")
+                {
+                    1
+                } else {
+                    0
+                },
+                false,
+                match locale {
+                    UiLocale::En => "Append adds to the agent's prompt; Override replaces it only when the agent advertises systemPrompt.mode.override (otherwise Append is used).",
+                    UiLocale::Zh => "追加会附加到 Agent 的系统提示词；覆盖仅在 Agent 声明 systemPrompt.mode.override 时生效（否则回退为追加）。",
+                },
+            ),
+            Some(match locale {
+                UiLocale::En => {
+                    "Override falls back to Append when the agent does not support override mode."
+                }
+                UiLocale::Zh => "Agent 不支持覆盖模式时会自动回退为追加。",
+            }),
+        ));
         agent.push(build_acp_routing_section(draft, locale));
     }
     agent.push(field_group(

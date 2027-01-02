@@ -49,6 +49,7 @@ pub fn session_resume(
 }
 
 /// Calls `session/load` with optional additional workspace roots.
+#[allow(dead_code)]
 pub fn session_load_with_dirs(
     conn: &Connection,
     session_id: &str,
@@ -63,6 +64,7 @@ pub fn session_load_with_dirs(
 }
 
 /// Calls `session/resume` with optional additional workspace roots.
+#[allow(dead_code)]
 pub fn session_resume_with_dirs(
     conn: &Connection,
     session_id: &str,
@@ -77,6 +79,7 @@ pub fn session_resume_with_dirs(
 }
 
 /// Calls experimental `session/fork` with optional additional workspace roots.
+#[allow(dead_code)]
 pub fn session_fork_with_dirs(
     conn: &Connection,
     session_id: &str,

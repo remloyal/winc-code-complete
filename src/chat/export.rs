@@ -519,6 +519,8 @@ mod tests {
             agent_backend: None,
             acp_agent: None,
             delegated_tasks: Vec::new(),
+            subagent_tasks: Vec::new(),
+            subagent_sessions: Vec::new(),
         }
     }
 
@@ -526,6 +528,7 @@ mod tests {
     fn renders_conversation_and_history_markdown() {
         let mut conv = sample();
         conv.messages.last_mut().unwrap().usage = Some(crate::autocomplete::generate::TokenUsage {
+            cache_write_tokens: 0,
             prompt_tokens: 34,
             completion_tokens: 9,
             cache_hit_tokens: 16,
@@ -630,6 +633,7 @@ mod tests {
         conv.pinned = true;
         conv.updated_at = 1_700_000_000_000;
         conv.messages.last_mut().unwrap().usage = Some(crate::autocomplete::generate::TokenUsage {
+            cache_write_tokens: 0,
             prompt_tokens: 34,
             completion_tokens: 9,
             cache_hit_tokens: 16,

@@ -23,37 +23,92 @@ fn delegation_status_label(status: &str, locale: UiLocale) -> String {
 }
 
 fn delegation_task_buttons(task: &DelegatedAcpTask, locale: UiLocale) -> Value {
-    let mut buttons = vec![button(
+    let detail_button = button(
         &format!("deleg_detail:{}", task.id),
         match (task.expanded, locale) {
-            (true, UiLocale::En) => "Collapse",
+            (true, UiLocale::En) => "Hide",
             (true, UiLocale::Zh) => "收起",
-            (false, UiLocale::En) => "Expand",
-            (false, UiLocale::Zh) => "展开",
+            (false, UiLocale::En) => "Details",
+            (false, UiLocale::Zh) => "详情",
         },
         false,
         true,
         true,
         match locale {
-            UiLocale::En => "Show or hide the prompt, thought, steps and full output",
-            UiLocale::Zh => "展开或收起任务内容、思考过程、步骤与完整输出",
+            UiLocale::En => "Show or hide the prompt, thought, steps, images and full output",
+            UiLocale::Zh => "展开或收起任务内容、思考过程、步骤、图片与完整输出",
         },
-    )];
-    if task.status == "running" {
-        buttons.push(button(
-            &format!("deleg_cancel:{}", task.id),
-            match locale {
-                UiLocale::En => "Cancel",
-                UiLocale::Zh => "取消",
-            },
-            false,
-            true,
-            true,
-            match locale {
-                UiLocale::En => "Cancel only this delegated task",
-                UiLocale::Zh => "仅取消这个委派任务，不影响其他任务",
-            },
-        ));
+    );
+    let mut buttons = Vec::new();
+    match task.status.as_str() {
+        "running" => {
+            buttons.push(detail_button);
+            buttons.push(button(
+                &format!("deleg_cancel:{}", task.id),
+                match locale {
+                    UiLocale::En => "Cancel",
+                    UiLocale::Zh => "取消",
+                },
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Cancel only this delegated task",
+                    UiLocale::Zh => "仅取消这个委派任务，不影响其他任务",
+                },
+            ));
+        }
+        "error" | "cancelled" => {
+            buttons.push(button(
+                &format!("deleg_retry:{}", task.id),
+                match locale {
+                    UiLocale::En => "Retry",
+                    UiLocale::Zh => "重试",
+                },
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Restart this delegated task in a new session",
+                    UiLocale::Zh => "在新的会话中重新运行这个委派任务",
+                },
+            ));
+            if task.session_id.is_some() {
+                buttons.push(button(
+                    &format!("deleg_resume:{}", task.id),
+                    match locale {
+                        UiLocale::En => "Resume",
+                        UiLocale::Zh => "恢复",
+                    },
+                    false,
+                    true,
+                    true,
+                    match locale {
+                        UiLocale::En => "Resume the stored ACP session for this task",
+                        UiLocale::Zh => "恢复此任务保存的 ACP 会话",
+                    },
+                ));
+            }
+            buttons.push(detail_button);
+        }
+        "done" => {
+            buttons.push(detail_button);
+            buttons.push(button(
+                &format!("deleg_open_tab:{}", task.id),
+                match locale {
+                    UiLocale::En => "Open as tab",
+                    UiLocale::Zh => "在新标签页打开",
+                },
+                false,
+                true,
+                true,
+                match locale {
+                    UiLocale::En => "Open this task transcript in a new tab",
+                    UiLocale::Zh => "在新标签页中打开此任务记录",
+                },
+            ));
+        }
+        _ => buttons.push(detail_button),
     }
     json!({
         "type": "box",
@@ -86,6 +141,17 @@ fn delegation_detail_children(task: &DelegatedAcpTask, locale: UiLocale) -> Vec<
             &format!("deleg_thought:{}", task.id),
             &clip_chars(thought, MAX_THOUGHT_CHARS),
         ));
+    }
+    if !task.images.is_empty() {
+        if let Some(images) =
+            super::images::message_images_node(&task.images, Some(120), locale)
+        {
+            children.push(muted_text(match locale {
+                UiLocale::En => "Images",
+                UiLocale::Zh => "图片",
+            }));
+            children.push(images);
+        }
     }
     if !task.steps.is_empty() {
         children.push(muted_text(match locale {
@@ -339,7 +405,7 @@ mod tests {
         let buttons = row_children[1]["children"].as_array().unwrap();
         assert_eq!(buttons.len(), 2);
         assert_eq!(buttons[0]["id"], "deleg_detail:1");
-        assert_eq!(buttons[0]["text"], "Expand");
+        assert_eq!(buttons[0]["text"], "Details");
         assert_eq!(buttons[1]["id"], "deleg_cancel:1");
         assert_eq!(buttons[1]["text"], "Cancel");
         assert_eq!(row_children[2]["muted"], true);
@@ -348,10 +414,13 @@ mod tests {
         let failed_row = &children[2];
         let failed_children = failed_row["children"].as_array().unwrap();
         assert_eq!(failed_children[0]["spans"][0]["text"], "Failed · claude");
-        // Non-running tasks never show a cancel button.
+        // Non-running tasks never show a cancel button; failed tasks offer Retry + Details
+        // (Resume only when a session id was persisted).
         let failed_buttons = failed_children[1]["children"].as_array().unwrap();
-        assert_eq!(failed_buttons.len(), 1);
-        assert_eq!(failed_buttons[0]["id"], "deleg_detail:2");
+        assert_eq!(failed_buttons.len(), 2);
+        assert_eq!(failed_buttons[0]["id"], "deleg_retry:2");
+        assert_eq!(failed_buttons[0]["text"], "Retry");
+        assert_eq!(failed_buttons[1]["id"], "deleg_detail:2");
         assert_eq!(failed_children[2]["tone"], "error");
         assert_eq!(failed_children[2]["text"], "boom");
 
@@ -359,11 +428,75 @@ mod tests {
             children[3]["children"][0]["spans"][0]["text"],
             "Done · gemini"
         );
+        let done_buttons = children[3]["children"][1]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(done_buttons.len(), 2);
+        assert_eq!(done_buttons[0]["id"], "deleg_detail:3");
+        assert_eq!(done_buttons[1]["id"], "deleg_open_tab:3");
+        assert_eq!(done_buttons[1]["text"], "Open as tab");
         assert_eq!(children[3]["children"][2]["text"], "Finished summary");
         assert_eq!(
             children[4]["children"][0]["spans"][0]["text"],
             "paused · custom"
         );
+    }
+
+    #[test]
+    fn delegation_card_offers_resume_only_with_session_id_and_retry_for_failures() {
+        let mut failed = task(11, "codex", "error");
+        failed.session_id = Some("mock-session-1".into());
+        failed.prompt = Some("resume me".into());
+        let cancelled = task(12, "claude", "cancelled");
+        let mut cancelled_with_session = task(13, "claude", "cancelled");
+        cancelled_with_session.session_id = Some("s-13".into());
+        let card = delegation_card(
+            &[failed, cancelled, cancelled_with_session],
+            UiLocale::En,
+        );
+        let rows = card["children"].as_array().unwrap();
+        let ids = |row: &Value| -> Vec<String> {
+            row["children"][1]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|button| button["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            ids(&rows[1]),
+            vec!["deleg_retry:11", "deleg_resume:11", "deleg_detail:11"]
+        );
+        assert_eq!(ids(&rows[2]), vec!["deleg_retry:12", "deleg_detail:12"]);
+        assert_eq!(
+            ids(&rows[3]),
+            vec!["deleg_retry:13", "deleg_resume:13", "deleg_detail:13"]
+        );
+        let zh = delegation_card(&[task(14, "qwen", "error")], UiLocale::Zh);
+        let zh_buttons = zh["children"][1]["children"][1]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(zh_buttons[0]["id"], "deleg_retry:14");
+        assert_eq!(zh_buttons[0]["text"], "重试");
+        assert_eq!(zh_buttons[1]["id"], "deleg_detail:14");
+        assert_eq!(zh_buttons[1]["text"], "详情");
+
+        // Tooltips and text nodes stay within Winc limits.
+        fn assert_limits(node: &Value) {
+            if let Some(tooltip) = node.get("tooltip").and_then(Value::as_str) {
+                assert!(tooltip.chars().count() <= 500, "tooltip too long: {tooltip}");
+            }
+            if let Some(text) = node.get("text").and_then(Value::as_str) {
+                assert!(text.chars().count() <= 2000, "text too long: {text}");
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children {
+                    assert_limits(child);
+                }
+            }
+        }
+        assert_limits(&card);
+        assert_limits(&zh);
     }
 
     #[test]
@@ -388,7 +521,7 @@ mod tests {
         );
         let buttons = children[1]["children"][1]["children"].as_array().unwrap();
         assert_eq!(buttons[0]["id"], "deleg_detail:7");
-        assert_eq!(buttons[0]["text"], "展开");
+        assert_eq!(buttons[0]["text"], "详情");
         assert_eq!(buttons[1]["id"], "deleg_cancel:7");
         assert_eq!(buttons[1]["text"], "取消");
         assert_eq!(children[1]["children"][2]["text"], "正在检查组件");
@@ -426,7 +559,7 @@ mod tests {
         let row_children = row["children"].as_array().unwrap();
         let buttons = row_children[1]["children"].as_array().unwrap();
         assert_eq!(buttons[0]["id"], "deleg_detail:5");
-        assert_eq!(buttons[0]["text"], "Collapse");
+        assert_eq!(buttons[0]["text"], "Hide");
         assert_eq!(buttons[1]["id"], "deleg_cancel:5");
         assert!(!row["id"].as_str().unwrap().is_empty());
         let text_dump = card.to_string();
@@ -484,6 +617,57 @@ mod tests {
         let big = delegation_card(&expanded_tasks, UiLocale::En);
         let nodes = count_nodes(&big);
         assert!(nodes < 1500, "too many nodes: {nodes}");
+    }
+
+    #[test]
+    fn delegation_card_renders_task_images_in_expanded_detail() {
+        let dir = std::env::temp_dir().join(format!("winc_deleg_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let att = crate::chat::image::ImageAttachment::from_path(&path).unwrap();
+        let mut expanded = task(21, "codex", "done");
+        expanded.task = "Screenshot".into();
+        expanded.text = "Done".into();
+        expanded.images = vec![att.clone()];
+        expanded.expanded = true;
+        crate::chat::page::set_image_previews(true);
+        let card = delegation_card(&[expanded], UiLocale::En);
+        crate::chat::page::set_image_previews(false);
+        let row = &card["children"][1];
+        let row_children = row["children"].as_array().unwrap();
+        let images_heading = row_children
+            .iter()
+            .find(|node| node["text"] == "Images")
+            .expect("images section heading");
+        assert_eq!(images_heading["muted"], true);
+        let image_box = row_children
+            .iter()
+            .find(|node| {
+                node["type"] == "box"
+                    && node["children"]
+                        .as_array()
+                        .is_some_and(|children| children.iter().any(|child| child["type"] == "image"))
+            })
+            .expect("image box");
+        let image = image_box["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["type"] == "image")
+            .unwrap();
+        assert_eq!(image["key"], att.winc_key().unwrap());
+        assert_eq!(image["alt"], "shot.png");
+        assert_eq!(image["height"], 120);
+
+        // Previews disabled -> no image nodes are emitted even with stored images.
+        let mut hidden_task = task(22, "codex", "done");
+        hidden_task.expanded = true;
+        hidden_task.images = vec![att];
+        let hidden = delegation_card(&[hidden_task], UiLocale::En);
+        assert!(!hidden.to_string().contains("\"type\":\"image\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

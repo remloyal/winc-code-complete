@@ -470,6 +470,63 @@ pub(super) fn build_model_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
         ),
         Some(caching_tip),
     ));
+    let cache_key_placeholder = match locale {
+        UiLocale::En => "OpenAI-compatible prompt_cache_key (optional)",
+        UiLocale::Zh => "OpenAI 兼容 prompt_cache_key（可选）",
+    };
+    let cache_key_hint = match locale {
+        UiLocale::En => {
+            "Optional opt-in prompt_cache_key sent to DeepSeek and Custom (OpenAI-compatible) providers so cached prefixes stay stable. Leave empty to omit the field."
+        }
+        UiLocale::Zh => {
+            "可选的 prompt_cache_key，发送给 DeepSeek 与自定义（OpenAI 兼容）提供方以稳定复用缓存前缀；留空则不发送。"
+        }
+    };
+    model.push(field_group(
+        match locale {
+            UiLocale::En => "Prompt cache key",
+            UiLocale::Zh => "提示词缓存键",
+        },
+        text_input(
+            "set_prompt_cache_key",
+            &draft.prompt_cache_key,
+            cache_key_placeholder,
+        ),
+        Some(cache_key_hint),
+    ));
+    let retention_options: Vec<String> = match locale {
+        UiLocale::En => vec!["Provider default", "In-memory", "24h"],
+        UiLocale::Zh => vec!["提供方默认", "内存", "24 小时"],
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let retention_tip = match locale {
+        UiLocale::En => {
+            "Prompt cache retention sent as prompt_cache_retention when the provider supports it (OpenAI-compatible). Provider default omits the field."
+        }
+        UiLocale::Zh => {
+            "受支持时作为 prompt_cache_retention 发送的提示词缓存保留策略；选择“提供方默认”时不下发该字段。"
+        }
+    };
+    let retention_hint = match locale {
+        UiLocale::En => "Only sent when supported/configured, e.g. OpenAI prompt_cache_retention.",
+        UiLocale::Zh => "仅在提供方支持时发送，例如 OpenAI 的 prompt_cache_retention。",
+    };
+    model.push(field_group(
+        match locale {
+            UiLocale::En => "Prompt cache retention",
+            UiLocale::Zh => "提示词缓存保留",
+        },
+        select_control(
+            "set_prompt_cache_retention",
+            retention_options,
+            value_index(&["", "in_memory", "24h"], &draft.prompt_cache_retention),
+            false,
+            retention_tip,
+        ),
+        Some(retention_hint),
+    ));
     model.push(field_group(
         match locale {
             UiLocale::En => "Config file (configFile)",

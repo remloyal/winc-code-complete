@@ -84,29 +84,30 @@ globs: ["src/**/*.rs", "tests/**"]
 | `run_command` | **需批准** | 在工作区根目录运行 shell 命令（`winc/run`，超时 1–120 秒） |
 | `run_background_command` | **需批准** | 在 Winc 终端中启动长驻命令（`winc/openTerminal`，`cwd` 限制在工作区内）；返回终端 id 供 `read_terminal_output` 读取 |
 | `read_terminal_output` | 自动 | 读取已跟踪后台终端的输出（`id` 省略为最近一个，`limit` 默认 8000，范围 100–20000；附截断标记与退出状态） |
-| `apply_patch` | **需批准** | 应用 `*** Begin Patch` 补丁，可包含多个 `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` 段（最多 20 个文件；更新/新增按序暂存；删除/移动在磁盘执行并记录到暂存审阅卡片，可查看 Diff 并撤销） |
+| `apply_patch` | **需批准** | 应用 `*** Begin Patch` 补丁，可包含多个 `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` 段（最多 20 个文件；更新/新增按序暂存；删除移入回收站/废纸篓，移动记录到审阅卡片可查看 Diff 并撤销；拒绝编辑器打开的目标及重复/别名路径） |
 | `get_diagnostics` | 自动 | 读取已打开文件或当前编辑器的语言服务器诊断（错误/警告） |
 | `get_symbols` | 自动 | 列出已打开文件或当前编辑器的符号及行号 |
 | `find_references` | 自动 | 按 1 起始的行/列查找语言服务器引用 |
 | `fetch_url` | **需批准** | GET 一个 `http(s)` 地址（20 秒超时、≤512 KB、HTML 转为文本、输出 ≤2 万字符）；屏蔽云元数据主机 |
 | `update_todo` | 自动 | 替换面板顶部 Todo 卡片中的任务清单（`pending` / `in_progress` / `completed`） |
-| `delete_file` | **始终需批准** | 删除工作区内的单个文件（删除前读取并记录原内容到暂存审阅卡片，撤销时恢复；即使 `approvalPolicy=auto` 也会确认，审批卡显示文件大小） |
-| `move_file` | **始终需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`；在审阅卡片中记录为 Moved 条目并备份源/目标内容，撤销同时恢复两边；即使 `approvalPolicy=auto` 也会确认，审批卡显示源文件大小及目标是否存在/覆盖信息） |
+| `delete_file` | **始终需批准** | 删除工作区内的单个文件（移入系统回收站/废纸篓，回收站不可用时安全失败；文件在 Winc 编辑器中打开时拒绝删除；删除前读取并记录原内容到暂存审阅卡片，撤销时恢复；即使 `approvalPolicy=auto` 也会确认，审批卡显示文件大小及编辑器打开警告） |
+| `move_file` | **始终需批准** | 移动/重命名工作区内的文件（`path`、`to`、可选 `overwrite`；源/目标在 Winc 编辑器中打开时拒绝；在审阅卡片中记录为 Moved 条目并备份源/目标内容，撤销同时恢复两边；即使 `approvalPolicy=auto` 也会确认） |
 | `run_editor_command` | **需批准** | 经 `winc/runCommand` 运行允许的 Winc 编辑器命令 |
 | `send_editor_keys` | **需批准** | 经 `winc/sendKeys` 发送 Vim 按键序列（需开启 Winc Vim 模式） |
 | `search_codebase` | 自动 | 使用嵌入索引对工作区片段做语义检索；未配置 `embeddingModel` 时回退文本搜索 |
 
 - 写文件/运行命令前会弹出审批卡片，显示可读预览（编辑为旧/新内容片段、新建为内容预览、命令为命令行与超时）；可选 **允许一次**、**总是允许**（把该工具保存到全局 `alwaysAllowTools` 覆盖列表，新对话同样自动允许）或 **拒绝**。被拒绝的调用会告知模型且不会重试。
 - `run_background_command` 启动的后台终端会显示在对话顶部的 **后台命令** 卡片中，列出 `#id 命令` 及 **显示** / **终止** / **关闭** 按钮（对应 `winc/showTerminal` / `winc/killTerminal` / `winc/closeTerminal`）；点击 **关闭** 后会从跟踪列表移除。`winc/terminalExited` 会在行尾显示退出/信号状态（如 `(exit 0)`）；新建/清空/切换模式、对话或工作区时会自动关闭已跟踪终端并清理状态。
+- **默认 Agent 子代理**：`spawn_subagent` 任务会在 **子代理** 卡片中显示状态、进度步骤、可展开详情（参数/输出）以及运行中的 **取消** 按钮；点击停止会中止运行中的子代理并把卡片标记为已取消。可选 `session` 参数可续接按名称持久化的子代理会话（保存在对话的 `subagent_sessions` 中），子代理卡片随对话跨标签/重启恢复。
 - **审批策略**（`approvalPolicy` 设置）：`ask` 每次询问（默认）；`edits` 自动允许 `edit_file` 与 `create_file`，`run_command` 仍需审批；`auto` 自动允许全部工具（含运行命令）。策略放行的调用不会弹出审批卡片；仍需审批的调用照常显示卡片，「总是允许」与「拒绝」继续生效。
-- 文件写入经 `winc/writeFile` 由 Winc 暂存；修改/新增文件以及删除/移动文件会显示在审阅卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/后文本）、**保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`；Deleted/Moved 条目先在本机恢复文件，再用 `winc/keepChanges` 收敛基线）、逐文件 **撤销** 按钮（`edit_undo_file:<i>`，只恢复该文件）以及修改/新增条目的逐块 **撤销此块** 按钮。撤销某块会用其余修改重建暂存文件并重新写入（差异视图同步更新）；撤销最后一块时会用 `winc/rejectChanges` 取消该文件暂存（新建文件则被丢弃）。恢复/删除操作严格限制在工作区内，拒绝 `.git` 组件和符号链接，不会删除目录或读取失败的文件。
+- 文件写入经 `winc/writeFile` 由 Winc 暂存；修改/新增文件以及删除/移动文件会显示在审阅卡片中，每个文件有 **差异** 按钮（`winc/showDiff`，查看修改前/后文本）、**保留修改** / **撤销修改**（`winc/keepChanges` / `winc/rejectChanges`；Deleted/Moved 条目先在本机恢复文件，再用 `winc/keepChanges` 收敛基线）、逐文件 **撤销** 按钮（`edit_undo_file:<i>`，只恢复该文件）以及修改/新增条目的逐块 **撤销此块** 按钮。撤销某块会用其余修改重建暂存文件并重新写入（差异视图同步更新）；撤销最后一块时会用 `winc/rejectChanges` 取消该文件暂存（新建文件则被丢弃）。恢复/删除操作严格限制在工作区内，拒绝 `.git` 组件和符号链接，不会删除目录或读取失败的文件。 删除/移动会记录为 Deleted/Moved 审阅条目；删除移入系统回收站/废纸篓，删除/移动会拒绝当前在 Winc 编辑器中打开的文件以避免稍后保存又重建文件；apply_patch 拒绝重复/别名路径，部分失败时保持审阅条目与磁盘一致。
 - 对话中的工具调用卡片提供 **详情/收起** 按钮，展开显示格式化后的完整参数与对应的工具结果（按 Winc 节点上限分块，超长截断并提示）；简洁对话模式下也可展开查看。调用过工具的回合重新生成时会移除整段旧工具批次并以用户消息结尾重发；报错后 **重新生成** 按钮可重试失败的那条消息。停止会取消后台工具任务（并行读取、抓取、子代理、MCP、代码库搜索），已停止回合的迟到结果会被忽略。
 - 路径限制在工作区内；内置敏感文件与 `.winc-completeignore` 对读写都生效。
 - 当 Agent 使用 `update_todo`（或 ACP Agent 发送 `plan` 更新）时，面板顶部会显示 **待办** 卡片：进度（`1/3`）、`✓` / `◐` / `○` 状态标记以及 **清除** 按钮；新建/清空/切换对话或模式时重置。
 - `fetch_url` 会弹出审批卡片并显示 `GET <url>`；批准后抓取页面/API 文本返回给模型（不要在 URL 中放密钥）。HTML 脚本与样式会被剔除，输出会截断。
-- **本地斜杠命令面板**：内置命令与自定义 `.winc-complete/commands` 命令支持 `:` 命名空间、存在父命令时的连字符家族分组、`argument-hint` / `argumentHint` frontmatter 以及可枚举参数提示（`a|b|c`）渲染成可点击的下一级选项（`slash_arg:<command>:<index>`），点击只插入 `/命令 参数 ` 不自动发送。斜杠面板键盘导航（上/下/Tab/Enter/Escape）与分组后的条目顺序保持一致。
+- **本地斜杠命令面板**：内置命令与自定义 `.winc-complete/commands` 命令支持 `:` 命名空间、存在父命令时的连字符家族分组、`argument-hint` / `argumentHint` frontmatter、可枚举参数提示（`a|b|c`）、`<path>`/`<file>` 参数的工作区文件补全，以及 `arguments` / `argumentSchema` frontmatter schema（`name`、`name=opt1|opt2`、`name=<path>`、`name=<text>`）；点击下一级选项（`slash_arg:<command>:<index>`）会替换当前未完成的参数片段并插入完整参数（不自动发送）。斜杠面板键盘导航（上/下/Tab/Enter/Escape）与分组后的条目顺序保持一致。
 - **MCP 提示词**：若已连接的 MCP 服务器声明 `prompts`，输入 `/` 会出现 `/mcp:<server>:<name>`（`/help` 中也会列出）。发送 `/mcp:<server>:<name> [key=value ...] [extra text]` 会调用 `prompts/get`，把渲染后的提示词文本作为用户消息发送（支持带引号的 `key=value`、单参数简写，并校验必填参数；缺参数时保留草稿并显示提示）。
-- **MCP 状态与热刷新**：**Agent 与上下文**设置页显示已连接服务器及工具/提示词数量，并提供 **刷新 MCP** 按钮；`.winc-complete/mcp.json` 与 `.mcp.json` 也通过 `winc/watchFiles` 监视，修改后经 `winc/filesChanged` 自动重连。服务器列表下方新增 **MCP 资源与提示词** 浏览卡片：从已连接服务器加载 `resources/list` 与 `prompts/list`（支持刷新、按服务器筛选、每类最多显示 40 条），点击资源的 Read 会在详情卡片显示 `resources/read` 文本并可 **附加到对话**（加入输入框上下文），点击提示词的 Use 会把 `/mcp:<server>:<name> ` 插入输入框。
+- **MCP 状态与热刷新**：**Agent 与上下文**设置页显示已连接服务器及工具/提示词数量，并提供 **刷新 MCP** 按钮；`.winc-complete/mcp.json` 与 `.mcp.json` 也通过 `winc/watchFiles` 监视，修改后经 `winc/filesChanged` 自动重连。**MCP 资源与提示词** 浏览卡片会加载 `resources/list`、`resources/templates/list` 与 `prompts/list`（支持刷新、按服务器筛选，资源/提示词每类最多 40 条、模板最多 30 条），支持读取列表资源、资源模板或自定义/模板 URI，解码图片资源用于预览并 **附加到对话**，点击带参数的提示词会打开内联参数表单（校验必填参数后插入带引号的 `/mcp:<server>:<name> key=value … ` 命令），并在读取资源时通过 `resources/subscribe` 订阅 `notifications/resources/updated` 自动刷新。下方 **MCP 服务器控制** 提供逐工具启用/禁用开关（持久化到 `mcpDisabledTools`，对默认 Agent 生效且无需重连）以及 OAuth 服务器的授权状态与 **清除认证** 操作。
 - **MCP 工具**：可在工作区根目录的 `.winc-complete/mcp.json`（或 `.mcp.json`）配置 stdio 服务器（`command`/`args`/`env`）、Streamable HTTP 服务器（`url`/`serverUrl`，可选 `headers` 与 `type: "http"`）或旧版 HTTP+SSE 服务器（`type: "sse"`）：
 
 ```json
@@ -148,8 +149,8 @@ globs: ["src/**/*.rs", "tests/**"]
 - 富图片支持：当 Winc 协议 revision ≥37 时，消息中的图片以及 ACP Agent/工具返回的图片会以真实的 Winc `image`/`svg` 节点显示（先通过 `winc/putImage` 上传，不在页面引用后用 `data: null` 释放）。支持在输入框粘贴图片、把图片拖入聊天区/输入框、一次选择多张图片、在 Winc 文件/标签右键菜单选择 **将图片附加到 Winc Complete 对话**，或使用 `@image:路径`。粘贴和 Agent 图片会缓存到磁盘并跨重启保留；只发图片不带文字也可以发送。
 - MCP 管理与内置 `winc` 服务器：ACP 会话会自动获得内置只读 `winc` MCP 服务器（`--mcp-workspace`，提供 `read_file`、`list_directory`、`search_files`、`list_workspace_folders`，受工作区边界与敏感文件规则限制）以及工作区 MCP 服务器。**设置 → Agent 与上下文 → MCP 服务器** 会列出所有服务器，提供启用开关、状态、工具/提示词数量、传输方式与端点、**刷新 MCP**、**编辑 mcp.json**（打开或创建 `.winc-complete/mcp.json`）；失败服务器会内联显示错误，开关以 `mcp_disabled` 持久化，同时作用于默认 Agent 工具与 ACP 转发。MCP 配置还会合并用户级 `winc-complete/mcp.json`（工作区同名项覆盖）、跳过 `disabled: true` 项，并展开 `${NAME}`、`${NAME:-fallback}` 和 `${file:路径}` 引用。
 - ACP 配置项按 Agent 预设记忆：模型、思考档位、详细程度与 fast 模式会在新会话、重开（`session/load`、`session/resume`、`session/fork`）会话及首条消息发送前自动恢复；旧式会话模式只保留在当前对话。**简洁对话**（`set_concise_chat`）可在主消息流中隐藏思考、工具调用与工具结果，不影响审批卡片和子代理卡片。
-- ACP 路由与委派任务：**设置 → Agent 与上下文** 可配置 `acp_routing`（路由模式 `manual`/`suggest`/`auto`、可选决策模型 `active` 或已有模型 profile id，以及 ACP Agent 列表：预设/标签/角色/可选命令/启动前命令/模型/模式/额外配置项/默认/启用）。路由项的命令覆盖现在对任意预设生效（内部经 `custom` 启动）；模型/模式/额外配置项会在发送提示词前通过 `session/set_config_option` 应用到委派会话（回退 `session/set_model`/`session/set_mode`）。配置了路由 Agent 时，默认 Agent 会获得 `delegate_to_acp` 工具：审批通过后在独立 ACP 连接/会话中执行任务（支持 MCP 服务器与附加目录，Agent 拒绝 MCP 时自动无 MCP 重试），把思考、工具步骤、计划/提示/压缩/图片更新与最终文本流式写入可展开的 `delegation_card`（Prompt/Thought/Steps/Output），带单个任务取消按钮；权限请求按连接进入审批卡片，文件写入走暂存审阅，终端按连接隔离，Stop/关闭标签会取消进程并清理挂起权限，最终回复作为工具结果返回。同一模型批次中的多个 `delegate_to_acp` 调用可并行执行；委派任务卡片随对话持久化，切换标签/重启后恢复（过期的运行中任务显示为已取消）。`suggest` 模式下匹配的回合显示 `route_suggest_card`，可选 **使用该 Agent** / **使用默认 Agent**；`auto` 模式则直接自动委派（配置决策模型时非阻塞评估后再自动委派），`manual` 关闭路由。每个标签/会话显式切换 ACP 的既有方式保持不变。
-- ACP 健壮性：MCP 服务器的 `env`/`headers` 使用 ACP 的 `[{name,value}]` 格式，Agent 拒绝 MCP 时会自动改用空列表重试；fs/终端请求按 session 隔离（支持子代理 cwd）；权限请求去重、取消、结束/断线清理与 Stop 均按连接隔离（主连接与委派连接不再因 JSON-RPC id 相同而冲突）；已执行过工具的轮次遇到认证错误不再自动重放；并发 `session/request_permission` 请求按队列依次等待审批（审批卡片显示剩余数量），不会取消先前的请求；Stop 带 4 秒 watchdog，超时会强制重启 Agent 并恢复会话；排队消息的 **停止并发送** 走完整取消/watchdog 路径，无论取消被确认、超时重启还是报错都会保留并发送该消息。延迟 `session/load` 在存在排队消息时仍会执行；会话选择器同时支持 resume/load 时优先 `session/resume`；手动加载/恢复失败会从备份恢复消息、摘要、会话 ID 以及全部子代理/待办/计划/压缩卡片；Fork 会清理继承的会话卡片；ACP 可执行文件缺失时会立即报错并给出预设、命令与配置提示。
+- ACP 路由与委派任务：**设置 → Agent 与上下文** 可配置 `acp_routing`（模式 `manual`/`suggest`/`auto`、可选决策模型、以及 ACP Agent 列表：预设/标签/角色/可选命令/启动前命令/模型/模式/额外配置项/默认/启用）。路由项的命令覆盖对任意预设生效；模型/模式/额外配置项在发送提示词前应用到委派会话。配置路由后默认 Agent 获得 `delegate_to_acp` 工具：在独立 ACP 连接/会话中执行（支持 MCP 服务器与附加目录；Agent 声明 `mcpCapabilities.acp` 时内置 `winc` 服务器通过 ACP 通道提供；支持 `systemPrompt`），把思考、工具步骤、计划/通知/图片与最终文本流式写入可展开的 `delegation_card`（Prompt/Thought/Steps/Output + 图片预览），支持单任务取消、重试/续接（`deleg_retry:<id>`、使用已保存 ACP 会话 ID 的 `deleg_resume:<id>`）、**在标签页打开** 快照、按连接路由权限、暂存审阅与连接隔离终端，并把最终回复作为工具结果返回。委派卡片随对话持久化，切换标签/重启后恢复（过期运行中任务变为已取消但保留重试/续接）。同一模型批次中的多个 `delegate_to_acp` 调用可并行执行。`suggest` 显示建议卡片，`auto` 直接自动委派（配置决策模型时非阻塞评估后自动委派），`manual` 关闭路由。显式标签/会话 ACP 切换保持不变。
+- ACP 健壮性：MCP 服务器 `env`/`headers` 使用 ACP 的 `[{name,value}]` 格式，Agent 拒绝 MCP 时自动改用空列表重试；fs/终端请求按 session 隔离（支持子代理 cwd）；权限请求去重/取消/清理与 Stop 按连接隔离；已执行过工具的轮次遇到认证错误不自动重放；并发 `session/request_permission` 按队列依次等待审批；Stop 带 4 秒 watchdog，排队消息的 **停止并发送** 走同一取消/watchdog 路径并保留消息；延迟 `session/load` 支持排队消息；会话选择器优先 `session/resume`；手动加载/恢复失败恢复消息、摘要、会话 ID 与全部子代理/待办/计划/压缩卡片；Fork 清理继承卡片；ACP 可执行文件缺失时立即清晰报错。新增协议能力：`mcpCapabilities.acp` 通过 `mcp/message` 提供内置 `winc` 工作区 MCP 服务器；`sessionCapabilities.systemPrompt` 发送 `acpSystemPrompt`/`acpSystemPromptMode`；`sessionCapabilities.status` 在 resume/load 前预检已存会话；`sessionCapabilities.title` 把手动重命名同步为 `session/set_title`。
 - 范围说明：ACP 注册表/安装管理与自定义 Agent CRUD 界面因投入产出比低已移除；全部内置 ACP 预设保留，自定义 ACP 通过 `custom` 预设配合 `acpCommand` 使用，旧的已保存 `custom:<后缀>` 值会回退到 `custom` + `acpCommand`。
 - ACP 会话会预热：通过 `+` 菜单选择 ACP Agent、进入 Agent 模式、新建/清空对话或保存设置时会先在后台连接并创建会话。底部输入框工具栏会立即显示该 Agent 的 `configOptions`（模型、思考强度、模式等下拉与布尔项）以及会话模式，切换时发送 `session/set_config_option` / `session/set_mode`（失败时保留旧值并显示错误）；ACP Agent 模式下隐藏内置提供方的模型快速切换与推理等级下拉。预热期间发送消息会等待会话就绪后再发送，不会重复创建会话。选项超过 12 个的 ACP 选择类配置项会以紧凑的当前值按钮展示（而不是很长的原生长下拉框）；点击后在输入框上方弹出可搜索选择面板（可按显示名称、原始值或描述筛选，当前值高亮），选择后发送 `session/set_config_option`。
 - `session/request_permission` 会显示为同一套审批卡片；**允许一次** / **总是允许** / **拒绝** 分别选择对应的 `allow_once` / `allow_always` / `reject_*` 选项（无匹配选项时回 `cancelled`）。
@@ -197,11 +198,15 @@ globs: ["src/**/*.rs", "tests/**"]
 | `autoContext` | `true` | 发送消息且未手动附加上下文时，自动附带当前编辑器选区（或当前文件） |
 | `autoTitle` | `true` | 首条助手回复后用对话模型自动生成简短会话标题（一次很小的额外请求；保留手动重命名；ACP 对话保持原行为） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
-| `promptCaching` | `false` | 使用 Anthropic Claude 时添加显式 `cache_control: ephemeral` 缓存断点（系统提示词 + 最后一条消息）；其他提供方自动管理缓存。Anthropic 缓存读取/写入 token 会计入缓存命中/未命中用量统计 |
+| `promptCaching` | `false` | 使用 Anthropic Claude 时添加显式 `cache_control: ephemeral` 缓存断点（系统提示词 + 最后一条消息）；其他提供方自动管理缓存。Anthropic 缓存读取/写入 token 会计入命中/未命中/写入用量，并按 `cache_read_per_million` / `cache_write_per_million` 计费 |
 | `agentBackend` | `rig` | Agent 后端：`rig`（默认 rig-agent 循环；兼容旧值 `builtin`）、`acp` 外部 ACP Agent |
 | `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`、`mi`、`custom`（兼容别名；`custom` 使用 `acpCommand`） |
 | `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 | `acpInitCommand` | `""` | 启动任意 ACP Agent 前执行的 Shell 指令（如 `fnm use 26`、`source ~/.nvm/nvm.sh && nvm use 22`）；支持 `{command}` 占位，`fnm use …` 会自动加载 fnm 环境 |
+| `acpSystemPrompt` | `""` | 可选的 ACP 客户端系统提示词，仅在 Agent 声明 `sessionCapabilities.systemPrompt` 时随会话生命周期请求发送（委派会话同样生效） |
+| `acpSystemPromptMode` | `append` | `append`（默认）或 `override`（仅当 Agent 声明支持覆盖模式，否则回退为 append） |
+| `promptCacheKey` | `""` | 可选的 OpenAI 兼容 `prompt_cache_key`，非空时转发给 Custom/DeepSeek 对话请求 |
+| `promptCacheRetention` | `""` | 可选提示词缓存保留策略（`in_memory` 或 `24h`），未配置时不发送 |
 
 ### 多会话标签页
 

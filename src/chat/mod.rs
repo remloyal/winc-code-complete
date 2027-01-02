@@ -19,6 +19,7 @@ pub mod pictures;
 pub mod rules;
 pub mod routing;
 pub mod session;
+pub mod subagent;
 pub mod title;
 pub mod tools;
 
@@ -31,6 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use session::{ApplyTarget, ChatSession, ContextItem, ToolCall};
+pub use subagent::{SubagentHandle, SubagentSession, SubagentTask};
 
 /// Tool call waiting for the user's allow/deny decision.
 #[derive(Debug, Clone)]
@@ -540,6 +542,18 @@ pub struct DelegatedAcpTask {
     /// Whether the task detail section is expanded.
     #[serde(default)]
     pub expanded: bool,
+    /// ACP preset used for this delegated task (for resume/retry after restart).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// External ACP session id created for this task (for resume after restart).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Original full task prompt used to retry/resume a delegated task.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Images produced by the delegated agent during the task.
+    #[serde(default)]
+    pub images: Vec<crate::chat::image::ImageAttachment>,
 }
 
 /// Prepared default-agent turn waiting for a routing suggestion decision.
@@ -675,6 +689,14 @@ pub struct TabState {
     pub delegated_acp: Vec<DelegatedAcpTask>,
     /// Runtime handles for in-flight delegated ACP tasks.
     pub delegated_acp_handles: Vec<DelegatedAcpHandle>,
+    /// All connected MCP tools before per-tool filtering (for settings UI).
+    pub mcp_all_tools: Vec<crate::mcp::McpTool>,
+    /// Default-agent subagent task cards for this tab.
+    pub subagent_tasks: Vec<SubagentTask>,
+    /// Runtime handles for in-flight default-agent subagent tasks.
+    pub subagent_handles: Vec<SubagentHandle>,
+    /// Monotonic id for default-agent subagent task cards.
+    pub next_subagent_id: u64,
     /// Default-agent turn paused for a routing suggestion card.
     pub pending_route: Option<PendingRoute>,
     /// Generation for asynchronous routing decisions.
@@ -740,6 +762,10 @@ impl Default for TabState {
             acp_subagent_open: None,
             delegated_acp: Vec::new(),
             delegated_acp_handles: Vec::new(),
+            mcp_all_tools: Vec::new(),
+            subagent_tasks: Vec::new(),
+            subagent_handles: Vec::new(),
+            next_subagent_id: 0,
             pending_route: None,
             route_seq: 0,
         }
@@ -760,6 +786,7 @@ impl TabState {
         self.pending_tool_calls.clear();
         self.agent_in_flight.clear();
         self.abort_detached_tools();
+        self.subagent_handles.clear();
         self.pending_approval = None;
         self.rig_turn = None;
         self.acp_permissions.clear();

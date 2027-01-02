@@ -1,4 +1,6 @@
-use serde_json::Value;
+use std::time::Duration;
+
+use serde_json::{json, Value};
 
 use crate::acp::{auth_error, AcpError, AcpEvent, Incoming};
 use crate::autocomplete::WorkerEvent;
@@ -9,6 +11,27 @@ use crate::{log_debug, log_warn};
 use super::{cleanup_terminals, Engine};
 
 use super::permissions::cancel_permissions_for_conn;
+use super::session_setup::{
+    acp_session_error_unavailable, acp_session_status_unavailable, ACP_SESSION_NOT_FOUND_CODE,
+};
+
+/// Builds the `session/set_title` request params when the agent advertises the capability and
+/// both the active session id and title are non-empty.
+fn acp_session_set_title_request(
+    capabilities: &crate::acp::Capabilities,
+    session_id: Option<&str>,
+    title: &str,
+) -> Option<(&'static str, Value)> {
+    let session_id = session_id?.trim();
+    let title = title.trim();
+    if session_id.is_empty() || title.is_empty() || !capabilities.title {
+        return None;
+    }
+    Some((
+        "session/set_title",
+        json!({ "sessionId": session_id, "title": title }),
+    ))
+}
 
 fn turn_has_tool_messages(messages: &[crate::chat::session::ChatMessage]) -> bool {
     messages
@@ -48,6 +71,7 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let system_prompt = self.acp_system_prompt_settings();
         let backup = crate::chat::AcpSessionBackup {
             session_id: self.chat.acp.as_ref().and_then(|rt| rt.session_id.clone()),
             conv_acp_session_id: self.chat.session.current().acp_session_id.clone(),
@@ -116,13 +140,29 @@ impl Engine {
             cwd: cwd.clone(),
         };
         std::thread::spawn(move || {
-            let result = crate::acp::session_load_with_dirs(
-                &conn,
-                &session_id,
-                &cwd,
-                &mcp_servers,
-                &additional_directories,
-            );
+            let result = if acp_session_status_unavailable(&conn, &session_id, &capabilities) {
+                log_debug!(
+                    "acp session/status reports stored session {} unavailable; starting a new session",
+                    session_id
+                );
+                Err(AcpError::new(
+                    ACP_SESSION_NOT_FOUND_CODE,
+                    "The stored ACP session is no longer available.",
+                ))
+            } else {
+                let params = crate::acp::with_system_prompt(
+                    crate::acp::session_load_params_with_dirs(
+                        &session_id,
+                        &cwd,
+                        &mcp_servers,
+                        &additional_directories,
+                    ),
+                    &capabilities,
+                    &system_prompt.0,
+                    &system_prompt.1,
+                );
+                conn.request("session/load", params)
+            };
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
                 event: AcpEvent::ControlDone { kind, result },
@@ -701,7 +741,12 @@ impl Engine {
                     None
                 };
                 let ok = result.is_ok();
-                self.acp_reopen_done(session_id, result, true);
+                let quiet_unavailable = deferred_seq.is_some()
+                    && result
+                        .as_ref()
+                        .err()
+                        .is_some_and(acp_session_error_unavailable);
+                self.acp_reopen_done(session_id, result, true, quiet_unavailable);
                 if let Some(seq) = deferred_seq {
                     if ok {
                         if self.chat.session.current().messages.is_empty() {
@@ -802,7 +847,7 @@ impl Engine {
                 }
             }
             ControlKind::Resume { session_id, .. } => {
-                self.acp_reopen_done(session_id, result, false);
+                self.acp_reopen_done(session_id, result, false, false);
             }
             ControlKind::Close(session_id) => match result {
                 Ok(_) => {
@@ -932,7 +977,13 @@ impl Engine {
     }
 
     /// Applies a `session/load`/`session/resume` result, rolling back on failure.
-    fn acp_reopen_done(&mut self, session_id: String, result: Result<Value, AcpError>, load: bool) {
+    fn acp_reopen_done(
+        &mut self,
+        session_id: String,
+        result: Result<Value, AcpError>,
+        load: bool,
+        quiet_unavailable: bool,
+    ) {
         match result {
             Ok(value) => {
                 let resolved = value["sessionId"]
@@ -1004,7 +1055,16 @@ impl Engine {
                     conv.acp_session_id = backup.conv_acp_session_id;
                     self.chat.session.save();
                 }
-                self.acp_control_failed(if load { "load" } else { "resume" }, &err);
+                if quiet_unavailable && acp_session_error_unavailable(&err) {
+                    log_debug!(
+                        "acp session {} skipped for unavailable stored session {}: {}",
+                        if load { "load" } else { "resume" },
+                        session_id,
+                        err.message
+                    );
+                } else {
+                    self.acp_control_failed(if load { "load" } else { "resume" }, &err);
+                }
             }
         }
     }
@@ -1160,6 +1220,43 @@ impl Engine {
         }
     }
 
+    /// Sends `session/set_title` for the active ACP session on a background thread when the
+    /// agent advertises `sessionCapabilities.title`. No-op without an active session or title.
+    #[allow(dead_code)]
+    pub(in crate::host) fn acp_sync_session_title(&mut self, title: &str) {
+        let Some((conn, session_id, capabilities)) = self.chat.acp.as_ref().and_then(|rt| {
+            rt.session_id.as_ref().map(|session_id| {
+                (
+                    rt.conn.clone(),
+                    session_id.clone(),
+                    rt.capabilities.clone(),
+                )
+            })
+        }) else {
+            return;
+        };
+        let Some((method, params)) =
+            acp_session_set_title_request(&capabilities, Some(&session_id), title)
+        else {
+            return;
+        };
+        log_debug!(
+            "acp session/set_title start session={} title_chars={}",
+            session_id,
+            title.trim().chars().count()
+        );
+        std::thread::spawn(move || {
+            match conn.request_timeout(method, params, Duration::from_secs(10)) {
+                Ok(_) => log_debug!("acp session/set_title ok session={}", session_id),
+                Err(err) => log_warn!(
+                    "acp session/set_title failed ({}): {}",
+                    err.code,
+                    err.message
+                ),
+            }
+        });
+    }
+
     /// Handles `winc/terminalExited` for the terminal opened by terminal-based ACP sign-in.
     /// A zero exit code retries the prompt that previously failed with an auth error.
     pub(in crate::host) fn acp_terminal_exited(
@@ -1279,8 +1376,27 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::turn_has_tool_messages;
+    use super::{acp_session_set_title_request, turn_has_tool_messages};
+    use crate::acp::Capabilities;
     use crate::chat::session::{ChatMessage, ToolCall};
+    use serde_json::json;
+
+    #[test]
+    fn set_title_request_requires_capability_session_and_title() {
+        let no_capability = Capabilities::default();
+        assert!(acp_session_set_title_request(&no_capability, Some("s1"), "Title").is_none());
+        let titled = Capabilities {
+            title: true,
+            ..Default::default()
+        };
+        assert!(acp_session_set_title_request(&titled, None, "Title").is_none());
+        assert!(acp_session_set_title_request(&titled, Some(" "), "Title").is_none());
+        assert!(acp_session_set_title_request(&titled, Some("s1"), "  ").is_none());
+        let (method, params) =
+            acp_session_set_title_request(&titled, Some(" s1 "), " Renamed ").unwrap();
+        assert_eq!(method, "session/set_title");
+        assert_eq!(params, json!({ "sessionId": "s1", "title": "Renamed" }));
+    }
 
     #[test]
     fn detects_tool_activity_in_the_current_turn_only() {

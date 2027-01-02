@@ -1097,7 +1097,11 @@ pub fn chat_root_node(
 
 
 fn has_usage(usage: &TokenUsage) -> bool {
-    usage.prompt_tokens + usage.completion_tokens + usage.cache_hit_tokens + usage.cache_miss_tokens
+    usage.prompt_tokens
+        + usage.completion_tokens
+        + usage.cache_hit_tokens
+        + usage.cache_miss_tokens
+        + usage.cache_write_tokens
         > 0
 }
 
@@ -1113,18 +1117,34 @@ fn usage_label(usage: &TokenUsage, locale: UiLocale) -> String {
             usage.prompt_tokens, usage.completion_tokens
         ),
     };
-    if usage.cache_hit_tokens + usage.cache_miss_tokens == 0 {
+    let has_cache = usage.cache_hit_tokens
+        + usage.cache_miss_tokens
+        + usage.cache_write_tokens
+        > 0;
+    if !has_cache {
         return base;
     }
     match locale {
-        UiLocale::En => format!(
-            "{base} · cache {} hit / {} miss",
-            usage.cache_hit_tokens, usage.cache_miss_tokens
-        ),
-        UiLocale::Zh => format!(
-            "{base} · 缓存命中 {} / 未命中 {}",
-            usage.cache_hit_tokens, usage.cache_miss_tokens
-        ),
+        UiLocale::En => {
+            let mut line = format!(
+                "{base} · cache {} hit / {} miss",
+                usage.cache_hit_tokens, usage.cache_miss_tokens
+            );
+            if usage.cache_write_tokens > 0 {
+                line.push_str(&format!(" / {} write", usage.cache_write_tokens));
+            }
+            line
+        }
+        UiLocale::Zh => {
+            let mut line = format!(
+                "{base} · 缓存命中 {} / 未命中 {}",
+                usage.cache_hit_tokens, usage.cache_miss_tokens
+            );
+            if usage.cache_write_tokens > 0 {
+                line.push_str(&format!(" / 写入 {}", usage.cache_write_tokens));
+            }
+            line
+        }
     }
 }
 

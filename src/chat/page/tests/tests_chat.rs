@@ -57,6 +57,7 @@ fn builds_tree_with_messages_attachments_and_buttons() {
 fn shows_per_message_usage_details() {
     let mut s = sample_session();
     s.current_mut().messages.last_mut().unwrap().usage = Some(TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens: 34,
         completion_tokens: 9,
         cache_hit_tokens: 16,
@@ -73,6 +74,7 @@ fn shows_per_message_usage_details() {
         "{text}"
     );
     s.current_mut().messages.last_mut().unwrap().usage = Some(TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens: 10,
         completion_tokens: 4,
         ..TokenUsage::default()
@@ -80,6 +82,25 @@ fn shows_per_message_usage_details() {
     let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::En))).unwrap();
     assert!(text.contains("Tokens: 10 in / 4 out"), "{text}");
     assert!(!text.contains("cache 0 hit"), "{text}");
+
+    // Cache writes append a write bucket to the cache summary.
+    s.current_mut().messages.last_mut().unwrap().usage = Some(TokenUsage {
+        cache_write_tokens: 12,
+        prompt_tokens: 34,
+        completion_tokens: 9,
+        cache_hit_tokens: 16,
+        cache_miss_tokens: 18,
+    });
+    let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::En))).unwrap();
+    assert!(
+        text.contains("Tokens: 34 in / 9 out · cache 16 hit / 18 miss / 12 write"),
+        "{text}"
+    );
+    let text = serde_json::to_string(&build_nodes(&s, &base_opts("m", UiLocale::Zh))).unwrap();
+    assert!(
+        text.contains("Token：输入 34 / 输出 9 · 缓存命中 16 / 未命中 18 / 写入 12"),
+        "{text}"
+    );
 }
 
 

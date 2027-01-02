@@ -85,6 +85,13 @@ pub enum WorkerEvent {
         call_id: String,
         result: Result<String, String>,
     },
+    /// Default-agent subagent progress step.
+    AgentSubagentProgress {
+        tab_id: u64,
+        seq: u64,
+        call_id: String,
+        step: String,
+    },
     McpReady {
         generation: u64,
         configs: Vec<crate::mcp::McpServerConfig>,

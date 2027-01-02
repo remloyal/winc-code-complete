@@ -249,6 +249,61 @@ fn parse_mcp_prompt_arguments(rest: &str, prompt: &crate::mcp::McpPrompt) -> Mcp
     }
 }
 
+struct SubagentProgress {
+    tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
+    tab_id: u64,
+    seq: u64,
+    call_id: String,
+}
+
+impl SubagentProgress {
+    fn step(&self, step: &str) {
+        let step = crate::chat::subagent::clip_chars(step.trim(), 300);
+        if step.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(WorkerEvent::AgentSubagentProgress {
+            tab_id: self.tab_id,
+            seq: self.seq,
+            call_id: self.call_id.clone(),
+            step,
+        });
+    }
+}
+
+struct SubagentLoopOutcome {
+    result: Result<String, String>,
+    /// Updated conversation history excluding the system message.
+    messages: Vec<ChatMessage>,
+}
+
+fn subagent_tool_step(name: &str, arguments: &str) -> String {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let detail = match name {
+        "read_file" | "list_dir" | "grep_search" | "file_glob" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("pattern").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim(),
+        _ => "",
+    };
+    let detail = crate::chat::subagent::clip_chars(detail, 180);
+    if detail.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} {detail}")
+    }
+}
+
+fn subagent_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != "system")
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent_loop(
     client: crate::chat::llm::ChatClient,
     cfg: ChatModelConfig,
@@ -257,21 +312,33 @@ async fn run_subagent_loop(
     max_steps: usize,
     reasoning_effort: Option<String>,
     workspace_root: Option<std::path::PathBuf>,
-) -> Result<String, String> {
+    history: Vec<ChatMessage>,
+    progress: &SubagentProgress,
+) -> SubagentLoopOutcome {
     let Some(root) = workspace_root else {
-        return Err("no workspace folder is open.".to_owned());
+        return SubagentLoopOutcome {
+            result: Err("no workspace folder is open.".to_owned()),
+            messages: crate::chat::subagent::bound_subagent_history(history),
+        };
     };
     let system = tools::subagent_system_prompt(Some(&root));
-    let mut messages = vec![
-        ChatMessage::new("system", system),
-        ChatMessage::new("user", task),
-    ];
+    let mut messages = vec![ChatMessage::new("system", system)];
+    messages.extend(
+        history
+            .into_iter()
+            .filter(|message| message.role != "system"),
+    );
+    messages.push(ChatMessage::new("user", task));
     let schemas = tools::read_only_tool_schemas();
     let mut sensitive = crate::privacy::SensitiveMatcher::new();
     sensitive.set_workspace_root(Some(root.clone()));
     let docs = crate::host::documents::DocumentStore::default();
+    let max_steps = max_steps.clamp(1, 8);
+    let mut step_no = 0usize;
     for _ in 0..max_steps {
-        let turn = client
+        step_no += 1;
+        progress.step(&format!("step {step_no}: model call"));
+        let turn = match client
             .chat_stream(
                 &cfg,
                 &key,
@@ -281,20 +348,40 @@ async fn run_subagent_loop(
                 |_| {},
             )
             .await
-            .map_err(|err| format!("{}: {}", err.short_label(), err.detail()))?;
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                progress.step("error: model request failed");
+                return SubagentLoopOutcome {
+                    result: Err(format!("{}: {}", err.short_label(), err.detail())),
+                    messages: subagent_history(messages),
+                };
+            }
+        };
         if turn.tool_calls.is_empty() {
             let text = turn.content.trim();
-            return Ok(if text.is_empty() {
+            let text = if text.is_empty() {
                 "(subagent returned an empty response)".to_owned()
             } else {
                 text.to_owned()
-            });
+            };
+            messages.push(ChatMessage::new("assistant", text.clone()));
+            progress.step("done");
+            return SubagentLoopOutcome {
+                result: Ok(text),
+                messages: subagent_history(messages),
+            };
         }
         messages.push(ChatMessage::assistant_tool_calls(
             turn.content,
             turn.tool_calls.clone(),
         ));
         for call in turn.tool_calls {
+            step_no += 1;
+            progress.step(&format!(
+                "step {step_no}: {}",
+                subagent_tool_step(&call.name, &call.arguments)
+            ));
             let result = if !matches!(
                 call.name.as_str(),
                 "read_file" | "list_dir" | "grep_search" | "file_glob"
@@ -315,10 +402,21 @@ async fn run_subagent_loop(
                 }
             };
             let clipped = tools::truncate_output(&result, tools::MAX_TOOL_RESULT_CHARS);
+            if clipped.starts_with("Error:") {
+                progress.step(&format!(
+                    "tool {} error: {}",
+                    call.name,
+                    crate::chat::subagent::clip_chars(clipped.trim(), 200)
+                ));
+            }
             messages.push(ChatMessage::tool_result(&call.id, &clipped));
         }
     }
-    Ok(format!(
-        "Stopped: reached the maximum of {max_steps} subagent steps."
-    ))
+    let text = format!("Stopped: reached the maximum of {max_steps} subagent steps.");
+    messages.push(ChatMessage::new("assistant", text.clone()));
+    progress.step("done");
+    SubagentLoopOutcome {
+        result: Ok(text),
+        messages: subagent_history(messages),
+    }
 }

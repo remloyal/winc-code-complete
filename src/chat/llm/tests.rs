@@ -5,7 +5,7 @@ use super::*;
 use crate::chat::panel_settings::ReasoningLevel;
 use crate::config::{CODESTRAL_DEFAULT_BASE, PluginConfig, Provider};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
@@ -456,7 +456,9 @@ async fn anthropic_chat_stream_respects_prompt_caching_flag() {
         "provider": "anthropic",
         "baseUrl": format!("http://{addr}"),
         "chatModel": "claude-sonnet-4",
-        "promptCaching": true
+        "promptCaching": true,
+        "promptCacheKey": "ignored-for-anthropic",
+        "promptCacheRetention": "24h"
     }));
     let cfg = ChatModelConfig::resolve(&base);
     assert!(cfg.prompt_caching);
@@ -482,6 +484,9 @@ async fn anthropic_chat_stream_respects_prompt_caching_flag() {
         request.matches("\"cache_control\":{\"type\":\"ephemeral\"}").count() >= 2,
         "expected system + last-message cache breakpoints: {request}"
     );
+    // OpenAI-only prompt cache hints never leak into Anthropic requests.
+    assert!(!request.contains("prompt_cache_key"), "{request}");
+    assert!(!request.contains("prompt_cache_retention"), "{request}");
     assert_eq!(turn.content, "Hi");
     assert_eq!(deltas, "");
     let usage = turn.usage.unwrap();
@@ -489,6 +494,134 @@ async fn anthropic_chat_stream_respects_prompt_caching_flag() {
     assert_eq!(usage.completion_tokens, 4);
     assert_eq!(usage.cache_hit_tokens, 6);
     assert_eq!(usage.cache_miss_tokens, 12);
+    assert_eq!(usage.cache_write_tokens, 2);
+}
+
+async fn spawn_chat_json_server() -> (String, tokio::task::JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let body = json!({
+            "choices": [{ "message": { "content": "Hi" } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(response.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+        request
+    });
+    (format!("http://{addr}"), handle)
+}
+
+async fn chat_request_body(provider: &str, extra: &Value) -> (Value, String) {
+    let (base, handle) = spawn_chat_json_server().await;
+    let mut settings = json!({
+        "provider": provider,
+        "chatModel": "mock-chat"
+    });
+    if let (Some(target), Some(extra)) = (settings.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    let mut cfg = ChatModelConfig::resolve(&PluginConfig::from_settings(&settings));
+    // DeepSeek/Codestral ignore settings baseUrl, so point every provider at the mock server.
+    cfg.base_url = format!("{base}/v1");
+    let client = ChatClient::new().unwrap();
+    let messages = vec![crate::chat::session::ChatMessage::new("user", "hi")];
+    let turn = client
+        .chat_stream(&cfg, "test-key", &messages, None, None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(turn.content, "Hi");
+    let request = handle.await.unwrap();
+    let body = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    (body, request)
+}
+
+#[tokio::test]
+async fn prompt_cache_fields_are_sent_for_custom_and_deepseek() {
+    for provider in ["custom", "deepseek"] {
+        let (body, request) = chat_request_body(
+            provider,
+            &json!({ "promptCacheKey": "session-abc", "promptCacheRetention": "24h" }),
+        )
+        .await;
+        assert_eq!(
+            body["prompt_cache_key"], "session-abc",
+            "{provider}: {request}"
+        );
+        assert_eq!(
+            body["prompt_cache_retention"], "24h",
+            "{provider}: {request}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_cache_fields_are_omitted_by_default_and_outside_supported_providers() {
+    // Default settings keep the request body unchanged.
+    for provider in ["custom", "deepseek"] {
+        let (body, request) = chat_request_body(provider, &json!({})).await;
+        assert!(
+            body.get("prompt_cache_key").is_none(),
+            "{provider}: {request}"
+        );
+        assert!(
+            body.get("prompt_cache_retention").is_none(),
+            "{provider}: {request}"
+        );
+    }
+    // Codestral (Mistral) and Ollama native requests never carry the fields.
+    for provider in ["codestral", "ollama"] {
+        let (body, request) = chat_request_body(
+            provider,
+            &json!({ "promptCacheKey": "session-abc", "promptCacheRetention": "in_memory" }),
+        )
+        .await;
+        assert!(
+            body.get("prompt_cache_key").is_none(),
+            "{provider}: {request}"
+        );
+        assert!(
+            body.get("prompt_cache_retention").is_none(),
+            "{provider}: {request}"
+        );
+    }
+}
+
+#[test]
+fn prompt_cache_fields_are_opt_in_and_validated() {
+    let mut body = openai::chat_body(
+        "m",
+        vec![json!({ "role": "user", "content": "hi" })],
+        None,
+        None,
+        0,
+    );
+    openai::apply_prompt_cache_fields(&mut body, "  ", "  ");
+    assert!(body.get("prompt_cache_key").is_none());
+    assert!(body.get("prompt_cache_retention").is_none());
+
+    openai::apply_prompt_cache_fields(&mut body, " winc-chat ", "24h");
+    assert_eq!(body["prompt_cache_key"], "winc-chat");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+
+    let mut body = json!({});
+    openai::apply_prompt_cache_fields(&mut body, "", "bogus");
+    assert!(body.get("prompt_cache_key").is_none());
+    assert!(body.get("prompt_cache_retention").is_none());
+
+    let mut body = json!({});
+    openai::apply_prompt_cache_fields(&mut body, "", "IN_MEMORY");
+    assert_eq!(body["prompt_cache_retention"], "in_memory");
 }
 
 #[test]

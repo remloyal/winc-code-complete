@@ -150,19 +150,37 @@ pub fn price_for(model: &str, overrides: &HashMap<String, ModelPrice>) -> Option
 
 /// Estimates USD cost for one usage record.
 /// When `prompt_tokens` is non-zero it is treated as total input, with cache hits
-/// billed at cache-read price and the remainder at input price (no double billing).
+/// billed at cache-read price, cache writes at cache-write price and the remainder
+/// at input price (no double billing). Missing/zero cache prices fall back to input.
 pub fn estimate_cost_usd(price: &ModelPrice, usage: &TokenUsage) -> f64 {
     let prompt = usage.prompt_tokens as f64;
     let cache_hit = usage.cache_hit_tokens as f64;
     let cache_miss = usage.cache_miss_tokens as f64;
+    let cache_write = usage.cache_write_tokens as f64;
     let completion = usage.completion_tokens as f64;
+
+    let cache_read_price = if price.cache_read_per_million > 0.0 {
+        price.cache_read_per_million
+    } else {
+        price.input_per_million
+    };
+    let cache_write_price = if price.cache_write_per_million > 0.0 {
+        price.cache_write_per_million
+    } else {
+        price.input_per_million
+    };
 
     let input_cost = if prompt > 0.0 {
         let hit = cache_hit.min(prompt).max(0.0);
-        let uncached = (prompt - hit).max(0.0);
-        hit * price.cache_read_per_million + uncached * price.input_per_million
-    } else if cache_hit > 0.0 || cache_miss > 0.0 {
-        cache_hit * price.cache_read_per_million + cache_miss * price.input_per_million
+        let write = cache_write.min((prompt - hit).max(0.0)).max(0.0);
+        let uncached = (prompt - hit - write).max(0.0);
+        hit * cache_read_price + write * cache_write_price + uncached * price.input_per_million
+    } else if cache_hit > 0.0 || cache_miss > 0.0 || cache_write > 0.0 {
+        let write = cache_write.min(cache_miss.max(0.0)).max(0.0);
+        let uncached_miss = (cache_miss - write).max(0.0);
+        cache_hit * cache_read_price
+            + write * cache_write_price
+            + uncached_miss * price.input_per_million
     } else {
         0.0
     };
@@ -410,6 +428,7 @@ mod tests {
     fn cost_does_not_double_bill_cache() {
         let p = price(3.0, 15.0, 0.3, 3.75);
         let usage = TokenUsage {
+            cache_write_tokens: 0,
             prompt_tokens: 1_000_000,
             completion_tokens: 500_000,
             cache_hit_tokens: 200_000,
@@ -421,6 +440,7 @@ mod tests {
 
         // With prompt_tokens == 0, cache buckets are billed directly.
         let cache_only = TokenUsage {
+            cache_write_tokens: 0,
             prompt_tokens: 0,
             completion_tokens: 0,
             cache_hit_tokens: 100_000,
@@ -431,6 +451,80 @@ mod tests {
 
         let empty = TokenUsage::default();
         assert_eq!(estimate_cost_usd(&p, &empty), 0.0);
+    }
+
+    #[test]
+    fn bills_cache_writes_and_falls_back_to_input_price() {
+        let p = price(3.0, 15.0, 0.3, 3.75);
+        let usage = TokenUsage {
+            cache_write_tokens: 100_000,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 500_000,
+            cache_hit_tokens: 200_000,
+            cache_miss_tokens: 800_000,
+        };
+        // 0.2M cache read * 0.3 + 0.1M cache write * 3.75 + 0.7M input * 3 + 0.5M output * 15
+        let expected = 0.06 + 0.375 + 2.1 + 7.5;
+        assert!((estimate_cost_usd(&p, &usage) - expected).abs() < 1e-9);
+
+        // Write tokens clamp to the remaining prompt tokens (input never negative).
+        let clamped = TokenUsage {
+            cache_write_tokens: 2_000_000,
+            prompt_tokens: 500_000,
+            completion_tokens: 0,
+            cache_hit_tokens: 100_000,
+            cache_miss_tokens: 0,
+        };
+        let expected = 0.1 * 0.3 + 0.4 * 3.75;
+        assert!((estimate_cost_usd(&p, &clamped) - expected).abs() < 1e-9);
+
+        // Zero/absent cache prices fall back to the input price.
+        let no_cache_prices = price(2.0, 8.0, 0.0, 0.0);
+        let usage = TokenUsage {
+            cache_write_tokens: 100_000,
+            prompt_tokens: 500_000,
+            completion_tokens: 0,
+            cache_hit_tokens: 200_000,
+            cache_miss_tokens: 300_000,
+        };
+        let expected = 0.5 * 2.0;
+        assert!((estimate_cost_usd(&no_cache_prices, &usage) - expected).abs() < 1e-9);
+
+        // Without prompt_tokens, write tokens are carved out of cache_miss.
+        let write_only = TokenUsage {
+            cache_write_tokens: 50_000,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_hit_tokens: 20_000,
+            cache_miss_tokens: 100_000,
+        };
+        let expected = 0.02 * 0.3 + 0.05 * 3.75 + 0.05 * 3.0;
+        assert!((estimate_cost_usd(&p, &write_only) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pricing_override_applies_to_cache_write_bills() {
+        let root = temp_root("cache_write_override");
+        fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        fs::write(
+            root.join(".winc-complete/pricing.json"),
+            r#"{"models": {"claude-x": {"input": 2.0, "output": 4.0, "cache_read": 0.2, "cache_write": 5.0}}}"#,
+        )
+        .unwrap();
+        let overrides = load_pricing_overrides(&root);
+        let p = price_for("claude-x", &overrides).unwrap();
+        assert_eq!(p.cache_write_per_million, 5.0);
+        let usage = TokenUsage {
+            cache_write_tokens: 200_000,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            cache_hit_tokens: 300_000,
+            cache_miss_tokens: 700_000,
+        };
+        // 0.3M cache read * 0.2 + 0.2M cache write * 5 + 0.5M input * 2
+        let expected = 0.06 + 1.0 + 1.0;
+        assert!((estimate_cost_usd(&p, &usage) - expected).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

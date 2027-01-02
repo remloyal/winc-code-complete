@@ -59,13 +59,74 @@ pub struct McpResource {
     pub mime_type: String,
 }
 
+/// One MCP resource template entry advertised by `resources/templates/list`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpResourceTemplate {
+    #[serde(rename = "uriTemplate")]
+    pub uri_template: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: String,
+}
+
+/// Structured result of reading an MCP resource: display text plus decoded image blobs.
+#[derive(Debug, Clone, Default)]
+pub struct McpResourceContent {
+    pub text: String,
+    /// `(mime_type, decoded bytes)` for image `blob` contents.
+    pub images: Vec<(String, Vec<u8>)>,
+}
+
+impl McpResourceContent {
+    /// Caches decoded images in the plugin image cache so they can be attached to chat.
+    pub fn image_attachments(&self) -> Vec<crate::chat::image::ImageAttachment> {
+        self.images
+            .iter()
+            .filter_map(|(mime, bytes)| {
+                let encoded = crate::chat::image::base64_encode(bytes);
+                match crate::chat::image::ImageAttachment::from_base64(mime, &encoded, None) {
+                    Ok(attachment) => Some(attachment),
+                    Err(err) => {
+                        crate::log_debug!("mcp resource image cache failed: {err}");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" | "image/svg+xml"
+    )
+}
+
 /// Maximum bytes of text returned by [`McpConnection::read_resource`].
 const MAX_RESOURCE_TEXT_BYTES: usize = 128 * 1024;
 
-fn format_resource_read_for_display(result: &Value) -> String {
+fn clip_resource_text(mut text: String) -> String {
+    if text.len() > MAX_RESOURCE_TEXT_BYTES {
+        let notice = "\n\n[truncated: resource exceeded 128 KiB]";
+        let mut end = MAX_RESOURCE_TEXT_BYTES.saturating_sub(notice.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(notice);
+    }
+    text
+}
+
+fn format_resource_content(result: &Value) -> McpResourceContent {
     let contents = result.get("contents").and_then(Value::as_array);
     let count = contents.map(Vec::len).unwrap_or(0);
     let mut parts = Vec::new();
+    let mut images = Vec::new();
     if let Some(items) = contents {
         for item in items {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -80,32 +141,40 @@ fn format_resource_read_for_display(result: &Value) -> String {
                     .get("mimeType")
                     .and_then(Value::as_str)
                     .unwrap_or("application/octet-stream");
-                parts.push(format!(
-                    "[binary blob mimeType={mime}, {} base64 chars]",
-                    blob.len()
-                ));
+                if is_image_mime(mime) {
+                    match crate::chat::image::base64_decode(blob) {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            images.push((mime.split(';').next().unwrap_or(mime).to_owned(), bytes));
+                        }
+                        _ => parts.push(format!(
+                            "[binary blob mimeType={mime}, {} base64 chars]",
+                            blob.len()
+                        )),
+                    }
+                } else {
+                    parts.push(format!(
+                        "[binary blob mimeType={mime}, {} base64 chars]",
+                        blob.len()
+                    ));
+                }
             }
         }
     }
-    let mut text = if parts.is_empty() {
+    let text = if parts.is_empty() {
         if contents.is_some_and(Vec::is_empty) {
             "(empty resource)".to_owned()
-        } else {
+        } else if images.is_empty() {
             pretty_json(result)
+        } else {
+            String::new()
         }
     } else {
         parts.join("\n\n")
     };
-    if text.len() > MAX_RESOURCE_TEXT_BYTES {
-        let notice = "\n\n[truncated: resource exceeded 128 KiB]";
-        let mut end = MAX_RESOURCE_TEXT_BYTES.saturating_sub(notice.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text.push_str(notice);
+    McpResourceContent {
+        text: clip_resource_text(text),
+        images,
     }
-    text
 }
 
 pub type McpConnections = Vec<(String, Arc<McpConnection>)>;
@@ -374,16 +443,113 @@ impl McpConnection {
         Ok(resources)
     }
 
+    /// Fetches resource templates advertised by this server (`resources/templates/list`),
+    /// following `nextCursor` pagination for at most 5 pages.
+    pub fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplate>, String> {
+        let mut templates = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| json!({ "cursor": cursor }))
+                .unwrap_or_else(|| json!({}));
+            let result = self.request("resources/templates/list", params, CALL_TIMEOUT)?;
+            if let Some(items) = result.get("resourceTemplates").and_then(Value::as_array) {
+                for item in items {
+                    let Some(uri_template) = item
+                        .get("uriTemplate")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|uri| !uri.is_empty())
+                    else {
+                        continue;
+                    };
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(uri_template);
+                    templates.push(McpResourceTemplate {
+                        uri_template: uri_template.to_owned(),
+                        name: name.to_owned(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        mime_type: item
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    });
+                }
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(templates)
+    }
+
     /// Reads an MCP resource (`resources/read`) and formats its text contents for display.
     /// Binary `blob` items are summarized by MIME type and base64 length; output is capped
     /// at 128 KiB.
+    #[allow(dead_code)]
     pub fn read_resource(&self, uri: &str) -> Result<String, String> {
         let uri = uri.trim();
         if uri.is_empty() {
             return Err("resource uri is required".to_owned());
         }
         let result = self.request("resources/read", json!({ "uri": uri }), CALL_TIMEOUT)?;
-        Ok(format_resource_read_for_display(&result))
+        Ok(format_resource_content(&result).text)
+    }
+
+    /// Reads an MCP resource and decodes image `blob` contents for preview and chat attachment.
+    /// Non-image blobs remain descriptive summaries in `text`.
+    pub fn read_resource_content(&self, uri: &str) -> Result<McpResourceContent, String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("resource uri is required".to_owned());
+        }
+        let result = self.request("resources/read", json!({ "uri": uri }), CALL_TIMEOUT)?;
+        Ok(format_resource_content(&result))
+    }
+
+    /// Best-effort subscription to `notifications/resources/updated` for `uri`.
+    pub fn subscribe_resource(&self, uri: &str) -> Result<(), String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("resource uri is required".to_owned());
+        }
+        self.request("resources/subscribe", json!({ "uri": uri }), CALL_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Best-effort cancellation of a resource subscription.
+    #[allow(dead_code)]
+    pub fn unsubscribe_resource(&self, uri: &str) -> Result<(), String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("resource uri is required".to_owned());
+        }
+        self.request("resources/unsubscribe", json!({ "uri": uri }), CALL_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Returns and clears URIs reported by `notifications/resources/updated`.
+    pub fn take_updated_resources(&self) -> Vec<String> {
+        match self {
+            Self::Stdio(conn) => conn.changes.take_updated(),
+            Self::Http(conn) => conn.changes.take_updated(),
+            Self::Sse(conn) => conn.changes.take_updated(),
+        }
     }
 
     pub fn stop(&self) {
@@ -404,7 +570,6 @@ impl McpConnection {
 
     /// Returns true (and resets the flag) when the server sent
     /// `notifications/tools/list_changed` since the last check.
-    #[allow(dead_code)]
     pub fn take_tools_changed(&self) -> bool {
         match self {
             Self::Stdio(conn) => conn.changes.take_tools(),
@@ -415,7 +580,6 @@ impl McpConnection {
 
     /// Returns true (and resets the flag) when the server sent
     /// `notifications/resources/list_changed` since the last check.
-    #[allow(dead_code)]
     pub fn take_resources_changed(&self) -> bool {
         match self {
             Self::Stdio(conn) => conn.changes.take_resources(),
@@ -438,7 +602,6 @@ impl McpConnection {
         }
     }
 
-    #[allow(dead_code)]
     fn mark_tools_changed(&self) {
         match self {
             Self::Stdio(conn) => conn.changes.tools.store(true, Ordering::Release),
@@ -447,7 +610,6 @@ impl McpConnection {
         }
     }
 
-    #[allow(dead_code)]
     fn capabilities(&self) -> Value {
         match self {
             Self::Stdio(conn) => conn

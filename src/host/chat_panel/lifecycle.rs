@@ -408,6 +408,7 @@ impl Engine {
             context_window_override: self.config.context_window,
             tool_details_open: &self.chat.tool_details_open,
             mcp_browser: &self.mcp_browser,
+            agent_subagent_tasks: &self.chat.subagent_tasks,
         };
         let nodes = page::build_nodes(&self.chat.session, &opts);
         self.sync_pictures_before_render();
@@ -574,6 +575,8 @@ impl Engine {
             ("set_rules_file", draft.rules_file.as_str()),
             ("set_acp_command", draft.acp_command.as_str()),
             ("set_acp_init_command", draft.acp_init_command.as_str()),
+            ("set_acp_system_prompt", draft.acp_system_prompt.as_str()),
+            ("set_prompt_cache_key", draft.prompt_cache_key.as_str()),
             ("set_embedding_model", draft.embedding_model.as_str()),
             ("set_embedding_base_url", draft.embedding_base_url.as_str()),
             ("set_config_file", draft.config_file.as_str()),

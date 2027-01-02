@@ -13,15 +13,16 @@ pub(super) const MAX_STDERR_TAIL: usize = 8 * 1024;
 
 pub(super) type RawTool = (String, String, Value);
 
-/// Per-connection flags set by server notifications for hot refresh polling.
+/// Per-connection flags and updated URIs set by server notifications for hot refresh polling.
 #[derive(Clone, Default)]
 pub(super) struct ChangeFlags {
     pub(super) tools: Arc<AtomicBool>,
     pub(super) resources: Arc<AtomicBool>,
+    pub(super) updated: Arc<Mutex<Vec<String>>>,
 }
 
 impl ChangeFlags {
-    pub(super) fn note(&self, method: &str) {
+    pub(super) fn note(&self, method: &str, params: &Value) {
         match method {
             "notifications/tools/list_changed" => self.tools.store(true, Ordering::Release),
             "notifications/resources/list_changed" => {
@@ -29,18 +30,30 @@ impl ChangeFlags {
                 // Resource changes affect the exposed synthetic tools too.
                 self.tools.store(true, Ordering::Release);
             }
+            "notifications/resources/updated" => {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    if !uri.is_empty() {
+                        let mut guard = self.updated.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.iter().any(|existing| existing == uri) {
+                            guard.push(uri.to_owned());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn take_tools(&self) -> bool {
         self.tools.swap(false, Ordering::AcqRel)
     }
 
-    #[allow(dead_code)]
     pub(super) fn take_resources(&self) -> bool {
         self.resources.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn take_updated(&self) -> Vec<String> {
+        std::mem::take(&mut *self.updated.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

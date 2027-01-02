@@ -363,10 +363,12 @@ impl StreamState {
 
     /// Recomputes `TokenUsage` from Anthropic's separate input buckets: `input_tokens`
     /// (uncached, non-cache-creation) + `cache_creation_input_tokens` are cache misses,
-    /// `cache_read_input_tokens` are cache hits, and `prompt_tokens` is their total so
-    /// cache hits are never double-counted.
+    /// `cache_read_input_tokens` are cache hits, `cache_creation_input_tokens` are also
+    /// tracked as cache writes, and `prompt_tokens` is the total so cache hits are never
+    /// double-counted.
     fn sync_usage(&mut self) {
         self.usage.cache_hit_tokens = self.cache_read_tokens;
+        self.usage.cache_write_tokens = self.cache_creation_tokens;
         self.usage.cache_miss_tokens = self
             .input_tokens
             .saturating_add(self.cache_creation_tokens);
@@ -434,7 +436,8 @@ impl StreamState {
         let has_usage = self.usage.prompt_tokens > 0
             || self.usage.completion_tokens > 0
             || self.usage.cache_hit_tokens > 0
-            || self.usage.cache_miss_tokens > 0;
+            || self.usage.cache_miss_tokens > 0
+            || self.usage.cache_write_tokens > 0;
         ChatTurnResult {
             content: self.acc,
             tool_calls,
@@ -466,6 +469,7 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
         return None;
     }
     Some(TokenUsage {
+        cache_write_tokens: cache_creation,
         prompt_tokens,
         completion_tokens: output,
         cache_hit_tokens: cache_hit,
@@ -1000,6 +1004,7 @@ mod tests {
         assert_eq!(usage.completion_tokens, 25);
         assert_eq!(usage.cache_hit_tokens, 40);
         assert_eq!(usage.cache_miss_tokens, 110);
+        assert_eq!(usage.cache_write_tokens, 10);
         assert_eq!(
             usage.cache_hit_tokens + usage.cache_miss_tokens,
             usage.prompt_tokens
@@ -1064,6 +1069,7 @@ mod tests {
         assert_eq!(usage.completion_tokens, 7);
         assert_eq!(usage.cache_hit_tokens, 10);
         assert_eq!(usage.cache_miss_tokens, 55);
+        assert_eq!(usage.cache_write_tokens, 5);
     }
 
     #[tokio::test]
@@ -1233,6 +1239,7 @@ mod tests {
         assert_eq!(state.usage.prompt_tokens, 130);
         assert_eq!(state.usage.cache_hit_tokens, 80);
         assert_eq!(state.usage.cache_miss_tokens, 50);
+        assert_eq!(state.usage.cache_write_tokens, 30);
 
         // message_delta typically only reports cumulative output_tokens.
         state.apply_delta_usage(&json!({ "output_tokens": 25 }));
@@ -1240,6 +1247,7 @@ mod tests {
         assert_eq!(state.usage.prompt_tokens, 130);
         assert_eq!(state.usage.cache_hit_tokens, 80);
         assert_eq!(state.usage.cache_miss_tokens, 50);
+        assert_eq!(state.usage.cache_write_tokens, 30);
 
         // If message_delta repeats cache_read/input buckets, keep the totals consistent.
         state.apply_delta_usage(&json!({
@@ -1250,6 +1258,7 @@ mod tests {
         assert_eq!(state.usage.prompt_tokens, 150);
         assert_eq!(state.usage.cache_hit_tokens, 100);
         assert_eq!(state.usage.cache_miss_tokens, 50);
+        assert_eq!(state.usage.cache_write_tokens, 30);
         assert_eq!(state.usage.completion_tokens, 30);
 
         // parse_usage (non-streaming JSON) maps the same buckets.
@@ -1263,6 +1272,7 @@ mod tests {
         assert_eq!(parsed.prompt_tokens, 100);
         assert_eq!(parsed.cache_hit_tokens, 64);
         assert_eq!(parsed.cache_miss_tokens, 36);
+        assert_eq!(parsed.cache_write_tokens, 24);
         assert_eq!(parsed.cache_hit_tokens + parsed.cache_miss_tokens, parsed.prompt_tokens);
         // Cache-only replies still produce usage.
         let cached_only = parse_usage(&json!({
@@ -1274,5 +1284,6 @@ mod tests {
         assert_eq!(cached_only.prompt_tokens, 50);
         assert_eq!(cached_only.cache_hit_tokens, 50);
         assert_eq!(cached_only.cache_miss_tokens, 0);
+        assert_eq!(cached_only.cache_write_tokens, 0);
     }
 }

@@ -423,7 +423,7 @@ async fn e2e_auto_routing_applies_command_and_option_overrides_without_card() {
         .await;
     assert!(find_node(&expanded["params"]["nodes"], "deleg_prompt:1").is_some());
     assert!(find_node(&expanded["params"]["nodes"], "deleg_answer:1").is_some());
-    assert!(expanded.to_string().contains("Collapse"));
+    assert!(expanded.to_string().contains("Hide"));
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
@@ -625,5 +625,128 @@ async fn e2e_parallel_delegate_to_acp_tools_and_individual_cancel() {
         .await;
     let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn find_node_by_type<'a>(value: &'a Value, kind: &str) -> Option<&'a Value> {
+    match value {
+        Value::Array(items) => items.iter().find_map(|item| find_node_by_type(item, kind)),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some(kind) {
+                return Some(value);
+            }
+            map.get("children")
+                .and_then(|children| find_node_by_type(children, kind))
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn e2e_delegated_task_captures_images_and_renders_them_in_card() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_deleg_images_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let history_path = root.join("chat-history.json");
+    let mock_log = root.join("mock-acp.log");
+    let command = format!("\"{}\" --acp-mock", env!("CARGO_BIN_EXE_winc-complete"));
+    let panel_settings = json!({
+        "acp_routing": {
+            "mode": "auto",
+            "agents": [{
+                "preset": "custom",
+                "label": "Mock Route",
+                "roles": ["review"],
+                "command": command,
+                "enabled": true,
+                "is_default": true
+            }]
+        }
+    });
+    let mut host = HostClient::spawn_with_panel_settings(
+        &history_path,
+        &panel_settings,
+        &mock_log,
+        &[],
+    )
+    .await;
+    host.send(base_initialize(None, &root)).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/pageOpened",
+        "params": { "page": "chat", "tab": 42, "width": 360, "height": 800 }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg["params"]["page"] == "chat"
+    })
+    .await;
+    enter_agent_mode(&mut host, 42).await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": {
+            "page": "chat",
+            "tab": 42,
+            "id": "input",
+            "value": "Please review ACP_IMAGE screenshot task"
+        }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Done · Mock Route")
+            && text.contains("Hello from ACP.")
+            && find_node(&msg["params"]["nodes"], "deleg_open_tab:1").is_some()
+    })
+    .await;
+
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "deleg_detail:1" }
+    }))
+    .await;
+    let expanded = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && find_node(&msg["params"]["nodes"], "deleg_answer:1").is_some()
+                && msg.to_string().contains("Images")
+        })
+        .await;
+    let image_node = find_node_by_type(&expanded["params"]["nodes"], "image")
+        .unwrap_or_else(|| panic!("missing rendered image node: {expanded}"));
+    assert_eq!(image_node["alt"], "agent image");
+    assert!(
+        image_node["key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty()),
+        "{image_node}"
+    );
+
+    let history: Value = serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+    let task = history["conversations"][0]["delegated_tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"] == 1))
+        .expect("persisted delegated task");
+    let images = task["images"].as_array().expect("persisted task images");
+    assert_eq!(images.len(), 1, "chunk and tool copies dedupe: {task}");
+    assert_eq!(images[0]["name"], "agent image");
+    let path = images[0]["path"].as_str().expect("image path");
+    assert!(
+        Path::new(path).is_file(),
+        "cached image file missing: {path}"
+    );
+    assert_eq!(task["prompt"], "Please review ACP_IMAGE screenshot task");
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let _ = timeout(Duration::from_secs(5), host.child.wait()).await;
     let _ = fs::remove_dir_all(&root);
 }

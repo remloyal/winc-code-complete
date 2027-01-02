@@ -32,7 +32,8 @@ pub use crate::mcp_oauth::McpOAuthConfig;
 #[allow(unused_imports)]
 pub use client::{
     check_server, connect_servers_report, reconnect, refresh_server_tools, McpConnection,
-    McpConnections, McpPrompt, McpPromptArg, McpResource, McpTool,
+    McpConnections, McpPrompt, McpPromptArg, McpResource, McpResourceContent, McpResourceTemplate,
+    McpTool,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

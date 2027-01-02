@@ -65,6 +65,7 @@ impl ChatSession {
         self.usage.completion_tokens += usage.completion_tokens;
         self.usage.cache_hit_tokens += usage.cache_hit_tokens;
         self.usage.cache_miss_tokens += usage.cache_miss_tokens;
+        self.usage.cache_write_tokens += usage.cache_write_tokens;
     }
 
     pub fn attach_context(&mut self, item: ContextItem) {

@@ -31,6 +31,10 @@ pub struct ChatModelConfig {
     pub supported_parameters: Vec<String>,
     /// Enable explicit provider prompt caching breakpoints.
     pub prompt_caching: bool,
+    /// Optional OpenAI-compatible `prompt_cache_key`.
+    pub prompt_cache_key: String,
+    /// Optional prompt cache retention (`in_memory` / `24h` / empty).
+    pub prompt_cache_retention: String,
 }
 
 impl ChatModelConfig {
@@ -90,6 +94,8 @@ impl ChatModelConfig {
             max_output_tokens: cfg.max_output_tokens,
             supported_parameters: cfg.supported_parameters.clone(),
             prompt_caching: cfg.prompt_caching,
+            prompt_cache_key: cfg.prompt_cache_key.trim().to_owned(),
+            prompt_cache_retention: cfg.prompt_cache_retention.trim().to_owned(),
         }
     }
 }

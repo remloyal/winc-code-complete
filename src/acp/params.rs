@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::types::Capabilities;
+
 /// Params of `session/list`: `{ cwd, cursor? }`.
 pub fn session_list_params(cwd: &str, cursor: Option<&str>) -> Value {
     let mut params = json!({ "cwd": cwd });
@@ -29,6 +31,31 @@ pub fn session_resume_params(session_id: &str, cwd: &str, mcp_servers: &[Value])
 /// Params of experimental `session/fork`: `{ sessionId, cwd, mcpServers }`.
 pub fn session_fork_params(session_id: &str, cwd: &str, mcp_servers: &[Value]) -> Value {
     json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers })
+}
+
+/// Adds `systemPrompt` to a session lifecycle request when the agent advertises
+/// `sessionCapabilities.systemPrompt`. `"override"` is only sent when the agent also advertises
+/// `sessionCapabilities.systemPrompt.mode.override`; otherwise it falls back to `"append"`.
+pub fn with_system_prompt(
+    mut params: Value,
+    capabilities: &Capabilities,
+    text: &str,
+    mode: &str,
+) -> Value {
+    if text.trim().is_empty() || !capabilities.system_prompt {
+        return params;
+    }
+    let mode = if mode.trim().eq_ignore_ascii_case("override") && capabilities.system_prompt_override
+    {
+        "override"
+    } else {
+        "append"
+    };
+    params["systemPrompt"] = json!({
+        "mode": mode,
+        "content": [{ "type": "text", "text": text }]
+    });
+    params
 }
 
 /// Adds `additionalDirectories` when the caller has extra workspace roots supported by the agent.

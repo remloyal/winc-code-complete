@@ -2,9 +2,11 @@ use std::thread;
 
 use serde_json::Value;
 
-use crate::acp::AcpEvent;
+use crate::acp::{AcpError, AcpEvent};
 use crate::autocomplete::WorkerEvent;
+use crate::log_debug;
 
+use super::session_setup::{acp_session_status_unavailable, ACP_SESSION_NOT_FOUND_CODE};
 use super::Engine;
 
 fn select_index(value: &Value) -> Option<usize> {
@@ -203,6 +205,32 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let system_prompt = self.acp_system_prompt_settings();
+        let params = if load {
+            crate::acp::with_system_prompt(
+                crate::acp::session_load_params_with_dirs(
+                    &session_id,
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                ),
+                &capabilities,
+                &system_prompt.0,
+                &system_prompt.1,
+            )
+        } else {
+            crate::acp::with_system_prompt(
+                crate::acp::session_resume_params_with_dirs(
+                    &session_id,
+                    &cwd,
+                    &mcp_servers,
+                    &additional_directories,
+                ),
+                &capabilities,
+                &system_prompt.0,
+                &system_prompt.1,
+            )
+        };
         let backup = self.chat.acp.as_ref().map(|rt| crate::chat::AcpSessionBackup {
             session_id: rt.session_id.clone(),
             conv_acp_session_id: self.chat.session.current().acp_session_id.clone(),
@@ -251,27 +279,24 @@ impl Engine {
         let can_close = capabilities.close;
         let switching_session = old_session;
         thread::spawn(move || {
-            if can_close {
-                if let Some(old) = switching_session {
-                    let _ = crate::acp::session_close(&conn, &old);
-                }
-            }
-            let result = if load {
-                crate::acp::session_load_with_dirs(
-                    &conn,
-                    &session_id,
-                    &cwd,
-                    &mcp_servers,
-                    &additional_directories,
-                )
+            let method = if load { "session/load" } else { "session/resume" };
+            let result = if acp_session_status_unavailable(&conn, &session_id, &capabilities) {
+                log_debug!(
+                    "acp session/status reports session {} unavailable; skipping {}",
+                    session_id,
+                    method
+                );
+                Err(AcpError::new(
+                    ACP_SESSION_NOT_FOUND_CODE,
+                    "The ACP session is no longer available.",
+                ))
             } else {
-                crate::acp::session_resume_with_dirs(
-                    &conn,
-                    &session_id,
-                    &cwd,
-                    &mcp_servers,
-                    &additional_directories,
-                )
+                if can_close {
+                    if let Some(old) = switching_session {
+                        let _ = crate::acp::session_close(&conn, &old);
+                    }
+                }
+                conn.request(method, params)
             };
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
@@ -363,6 +388,18 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let system_prompt = self.acp_system_prompt_settings();
+        let params = crate::acp::with_system_prompt(
+            crate::acp::session_fork_params_with_dirs(
+                &session_id,
+                &cwd,
+                &mcp_servers,
+                &additional_directories,
+            ),
+            &capabilities,
+            &system_prompt.0,
+            &system_prompt.1,
+        );
         let worker_tx = self.worker_tx.clone();
         let tab_id = self.active_tab_id;
         let kind = crate::acp::ControlKind::Fork {
@@ -370,13 +407,7 @@ impl Engine {
             cwd: cwd.clone(),
         };
         thread::spawn(move || {
-            let result = crate::acp::session_fork_with_dirs(
-                &conn,
-                &session_id,
-                &cwd,
-                &mcp_servers,
-                &additional_directories,
-            );
+            let result = conn.request("session/fork", params);
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
                 event: AcpEvent::ControlDone { kind, result },

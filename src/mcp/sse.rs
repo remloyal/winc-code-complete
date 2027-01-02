@@ -793,7 +793,7 @@ fn route_sse_message(
         if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
             target.spawn_reply(server_request_reply(method, id));
         } else {
-            changes.note(method);
+            changes.note(method, value.get("params").unwrap_or(&Value::Null));
         }
         return;
     }

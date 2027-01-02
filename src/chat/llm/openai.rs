@@ -35,6 +35,19 @@ pub(super) fn chat_body(
     body
 }
 
+/// Adds explicit prompt-cache hints for OpenAI-compatible providers that support them
+/// (Custom and DeepSeek). Empty key or unsupported retention leaves the body unchanged.
+pub(super) fn apply_prompt_cache_fields(body: &mut Value, key: &str, retention: &str) {
+    let key = key.trim();
+    if !key.is_empty() {
+        body["prompt_cache_key"] = json!(key);
+    }
+    let retention = retention.trim().to_ascii_lowercase();
+    if matches!(retention.as_str(), "in_memory" | "24h") {
+        body["prompt_cache_retention"] = json!(retention);
+    }
+}
+
 pub(super) fn parse_stream_line(line: &str) -> ChatStreamEvent {
     let Some(payload) = line.strip_prefix("data:") else {
         return ChatStreamEvent::Ignore;

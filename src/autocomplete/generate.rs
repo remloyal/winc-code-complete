@@ -44,6 +44,8 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
     pub cache_hit_tokens: u64,
     pub cache_miss_tokens: u64,
+    /// Prompt-cache write/creation tokens (e.g. Anthropic `cache_creation_input_tokens`).
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -762,6 +764,7 @@ fn parse_openai_usage(usage: Option<&Value>) -> Option<TokenUsage> {
         .and_then(Value::as_u64)
         .unwrap_or_else(|| prompt_tokens.saturating_sub(cache_hit_tokens));
     Some(TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens,
         completion_tokens,
         cache_hit_tokens,
@@ -779,6 +782,7 @@ fn parse_ollama_usage(val: &Value) -> Option<TokenUsage> {
         return None;
     }
     Some(TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens,
         completion_tokens,
         cache_hit_tokens: 0,

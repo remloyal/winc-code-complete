@@ -1,5 +1,12 @@
 use super::*;
 
+mod mcp_browser;
+mod mcp_controls;
+
+fn mcp_disabled_tool_key(server: &str, tool: &str) -> String {
+    format!("{server}::{tool}")
+}
+
 impl Engine {
     pub(super) fn start_mcp_prompt_turn(&mut self, input: &str) {
         if let Some(pending) = &self.chat.mcp_prompt_lookup {
@@ -223,10 +230,16 @@ impl Engine {
         self.mcp_browser.pending_servers.clear();
         self.mcp_browser.loading = false;
         self.mcp_browser.resources.clear();
+        self.mcp_browser.resource_templates.clear();
         self.mcp_browser.prompts.clear();
         self.mcp_browser.detail_title = None;
         self.mcp_browser.detail_text = None;
         self.mcp_browser.detail_uri = None;
+        self.mcp_browser.detail_images.clear();
+        self.mcp_browser.prompt_draft = None;
+        self.mcp_browser.prompt_error = None;
+        self.mcp_browser.subscribed.clear();
+        self.chat.mcp_all_tools.clear();
         self.mcp_browser.error = None;
         page::set_mcp_prompts(Vec::new());
         for (_, connection) in self.chat.mcp_connections.drain(..) {
@@ -264,6 +277,10 @@ impl Engine {
 
     pub(super) fn mcp_server_views(&self) -> Vec<page::McpServerView> {
         let entries = self.mcp_entries();
+        let disabled_tools = self
+            .panel_settings
+            .as_ref()
+            .and_then(|saved| saved.mcp_disabled_tools.as_ref());
         entries
             .into_iter()
             .map(|(name, config)| {
@@ -273,12 +290,21 @@ impl Engine {
                     .mcp_connections
                     .iter()
                     .any(|(server, _)| server == &name);
-                let tools = self
+                // Stable order: mcp_all_tools order for this server.
+                let tool_names: Vec<(String, bool)> = self
                     .chat
-                    .mcp_tools
+                    .mcp_all_tools
                     .iter()
                     .filter(|tool| tool.server == name)
-                    .count();
+                    .map(|tool| {
+                        let key = mcp_disabled_tool_key(&tool.server, &tool.original_name);
+                        (
+                            tool.original_name.clone(),
+                            !disabled_tools.is_some_and(|off| off.iter().any(|k| k == &key)),
+                        )
+                    })
+                    .collect();
+                let tools = tool_names.iter().filter(|(_, on)| *on).count();
                 let prompts = self
                     .chat
                     .mcp_prompts
@@ -312,6 +338,12 @@ impl Engine {
                     .as_ref()
                     .map(|config| config.endpoint_label().to_owned())
                     .unwrap_or_default();
+                let oauth = config.as_ref().is_some_and(|c| c.oauth.is_some());
+                let authorized = config
+                    .as_ref()
+                    .filter(|c| c.oauth.is_some())
+                    .and_then(|c| c.url.as_deref())
+                    .is_some_and(|url| crate::mcp_oauth::has_token(&name, url));
                 page::McpServerView {
                     name: name.clone(),
                     tools,
@@ -321,6 +353,9 @@ impl Engine {
                     enabled,
                     status,
                     detail,
+                    tool_names,
+                    oauth,
+                    authorized,
                 }
             })
             .collect()
@@ -342,6 +377,7 @@ impl Engine {
             }
         }
     }
+
 
     pub(super) fn mcp_toggle_server(&mut self, index: usize, enabled: bool) {
         let entries = self.mcp_entries();
@@ -417,13 +453,49 @@ impl Engine {
     }
 
     pub(in crate::host) fn poll_mcp_changes(&mut self) {
+        let mut updated = Vec::new();
         let changed = self.chat.mcp_connections.iter().any(|(_, connection)| {
+            updated.extend(connection.take_updated_resources());
             connection.take_tools_changed() || connection.take_resources_changed()
         });
         if changed {
             log_debug!("mcp list_changed notification; reconnecting servers");
             self.refresh_mcp();
             return;
+        }
+        if !updated.is_empty() && self.mcp_browser.open && self.chat.settings_mode {
+            let targets: Vec<(String, String)> = updated
+                .iter()
+                .filter_map(|uri| {
+                    self.mcp_browser
+                        .resources
+                        .iter()
+                        .find(|item| item.uri == *uri)
+                        .map(|item| (item.server.clone(), item.uri.clone()))
+                })
+                .collect();
+            if let Some((server, uri)) = targets.first() {
+                log_debug!("mcp resources/updated: re-reading {server} {uri}");
+                self.read_mcp_browser_uri(server, uri);
+                self.render_chat_full();
+            } else if self
+                .mcp_browser
+                .detail_uri
+                .as_deref()
+                .is_some_and(|uri| updated.iter().any(|u| u == uri))
+            {
+                if let Some(server) = self.mcp_browser.server.clone().or_else(|| {
+                    self.chat
+                        .mcp_connections
+                        .iter()
+                        .find(|(_, conn)| conn.has_capability("resources"))
+                        .map(|(name, _)| name.clone())
+                }) {
+                    let uri = self.mcp_browser.detail_uri.clone().unwrap_or_default();
+                    self.read_mcp_browser_uri(&server, &uri);
+                    self.render_chat_full();
+                }
+            }
         }
         if !self.chat.mcp_connections.is_empty() {
             self.mcp_poll_at = Some(Instant::now() + Duration::from_secs(2));
@@ -446,12 +518,13 @@ impl Engine {
             return;
         }
         let servers = connections.len();
-        let tool_count = tools.len();
         let prompt_count = prompts.len();
         self.chat.mcp_configs = configs;
         self.chat.mcp_failed = failed;
         self.chat.mcp_connections = connections;
-        self.chat.mcp_tools = tools;
+        self.chat.mcp_all_tools = tools;
+        self.apply_mcp_tool_filters();
+        let tool_count = self.chat.mcp_tools.len();
         self.chat.mcp_prompts = prompts;
         page::set_mcp_prompts(self.chat.mcp_prompts.clone());
         self.mcp_poll_at = (!self.chat.mcp_connections.is_empty())
@@ -554,389 +627,9 @@ impl Engine {
     }
 }
 
-/// Matches `session::MAX_CONTEXT_CHARS` used when building `<code>` context blocks.
-const MAX_MCP_CONTEXT_CHARS: usize = 12_000;
-
-fn fetch_mcp_browser_list(
-    connection: &crate::mcp::McpConnection,
-) -> Result<serde_json::Value, String> {
-    let resources = if connection.has_capability("resources") {
-        connection.list_resources()?
-    } else {
-        Vec::new()
-    };
-    let prompts = if connection.has_capability("prompts") {
-        connection.list_prompts()?
-    } else {
-        Vec::new()
-    };
-    let resources_json: Vec<Value> = resources
-        .iter()
-        .map(|r| {
-            json!({
-                "uri": r.uri,
-                "name": r.name,
-                "description": r.description,
-                "mimeType": r.mime_type,
-            })
-        })
-        .collect();
-    Ok(json!({
-        "resources": resources_json,
-        "prompts": serde_json::to_value(&prompts).unwrap_or_else(|_| Value::Array(Vec::new())),
-    }))
-}
-
-impl Engine {
-    fn refresh_mcp_browser(&mut self) {
-        let servers: Vec<(String, std::sync::Arc<crate::mcp::McpConnection>)> = self
-            .chat
-            .mcp_connections
-            .iter()
-            .filter(|(name, _)| !self.chat.mcp_disabled.iter().any(|off| off == name))
-            .map(|(name, connection)| (name.clone(), connection.clone()))
-            .collect();
-        self.mcp_browser.request_seq = self.mcp_browser.request_seq.wrapping_add(1);
-        self.mcp_browser.error = None;
-        self.mcp_browser.pending_servers = servers.iter().map(|(name, _)| name.clone()).collect();
-        self.mcp_browser.loading = !servers.is_empty();
-        if servers.is_empty() {
-            return;
-        }
-        let request_id = self.mcp_browser.request_seq;
-        let tab_id = self.active_tab_id;
-        let tx = self.worker_tx.clone();
-        for (server_name, connection) in servers {
-            let tx = tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let result = fetch_mcp_browser_list(&connection);
-                let _ = tx.send(WorkerEvent::McpBrowserLoaded {
-                    tab_id,
-                    request_id,
-                    server: server_name,
-                    kind: "list".to_owned(),
-                    result,
-                });
-            });
-        }
-    }
-
-    fn read_mcp_browser_resource(&mut self, index: usize) {
-        let Some(item) = self.mcp_browser.resources.get(index).cloned() else {
-            return;
-        };
-        let Some(connection) = self
-            .chat
-            .mcp_connections
-            .iter()
-            .find(|(name, _)| name == &item.server)
-            .map(|(_, connection)| connection.clone())
-        else {
-            self.mcp_browser.error = Some(match self.locale {
-                UiLocale::En => format!("MCP server `{}` is not connected.", item.server),
-                UiLocale::Zh => format!("MCP 服务器 `{}` 未连接。", item.server),
-            });
-            return;
-        };
-        self.mcp_browser.read_seq = self.mcp_browser.read_seq.wrapping_add(1);
-        let read_id = self.mcp_browser.read_seq;
-        self.mcp_browser.error = None;
-        let tx = self.worker_tx.clone();
-        let tab_id = self.active_tab_id;
-        let server = item.server;
-        let uri = item.uri;
-        tokio::task::spawn_blocking(move || {
-            let result = connection
-                .read_resource(&uri)
-                .map(|text| json!({ "uri": uri, "text": text }));
-            let _ = tx.send(WorkerEvent::McpBrowserLoaded {
-                tab_id,
-                request_id: read_id,
-                server,
-                kind: "read".to_owned(),
-                result,
-            });
-        });
-    }
-
-    fn use_mcp_browser_prompt(&mut self, index: usize) {
-        let Some((server, prompt)) = self.mcp_browser.prompts.get(index).cloned() else {
-            return;
-        };
-        let Some(command) = crate::chat::mcp_prompt_command(&server, &prompt.name) else {
-            self.mcp_browser.error = Some(match self.locale {
-                UiLocale::En => format!(
-                    "Prompt `{server}/{}` cannot be used as a /mcp command (names with spaces or `:` are unsupported).",
-                    prompt.name
-                ),
-                UiLocale::Zh => format!(
-                    "提示词 `{server}/{}` 无法作为 /mcp 命令使用（名称含空格或 `:` 时不受支持）。",
-                    prompt.name
-                ),
-            });
-            self.render_chat_full();
-            return;
-        };
-        let input = format!("{command} ");
-        self.chat.session.draft = input.clone();
-        self.chat.session.show_help = false;
-        self.chat.session.slash_selected = 0;
-        self.chat.session.slash_closed = false;
-        self.set_chat_input(&input);
-        self.chat.settings_mode = false;
-        self.chat.history_mode = false;
-        self.chat.log_view = None;
-        self.mcp_browser.error = None;
-        self.chat.session.notice = Some(if prompt.arguments.is_empty() {
-            match self.locale {
-                UiLocale::En => {
-                    format!("{server}/{} ready — press Enter to send.", prompt.name)
-                }
-                UiLocale::Zh => format!("{server}/{} 已填入，按 Enter 发送。", prompt.name),
-            }
-        } else {
-            let args = prompt
-                .arguments
-                .iter()
-                .map(|arg| {
-                    if arg.required {
-                        format!("{}=<value>", arg.name)
-                    } else {
-                        format!("[{}=<value>]", arg.name)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            match self.locale {
-                UiLocale::En => format!(
-                    "{server}/{} arguments: {args} — fill values (or press Enter for optional-only prompts).",
-                    prompt.name
-                ),
-                UiLocale::Zh => format!(
-                    "{server}/{} 参数：{args} — 请补全参数值后按 Enter 发送。",
-                    prompt.name
-                ),
-            }
-        });
-        self.render_chat_full();
-        self.focus_chat_input();
-        self.show_chat_page(true);
-    }
-
-    pub(in crate::host) fn mcp_browser_loaded(
-        &mut self,
-        request_id: u64,
-        server: String,
-        kind: String,
-        result: Result<serde_json::Value, String>,
-    ) {
-        match kind.as_str() {
-            "list" => {
-                if request_id != self.mcp_browser.request_seq {
-                    return;
-                }
-                self.mcp_browser.pending_servers.retain(|name| name != &server);
-                self.mcp_browser.resources.retain(|item| item.server != server);
-                self.mcp_browser.prompts.retain(|(name, _)| name != &server);
-                match result {
-                    Ok(value) => {
-                        if let Some(items) = value.get("resources").and_then(Value::as_array) {
-                            for item in items {
-                                let Some(uri) = item
-                                    .get("uri")
-                                    .and_then(Value::as_str)
-                                    .filter(|uri| !uri.is_empty())
-                                else {
-                                    continue;
-                                };
-                                let name = item
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .filter(|name| !name.is_empty())
-                                    .unwrap_or(uri);
-                                self.mcp_browser.resources.push(
-                                    crate::chat::mcp_browse::McpResourceItem {
-                                        server: server.clone(),
-                                        uri: uri.to_owned(),
-                                        name: name.to_owned(),
-                                        description: item
-                                            .get("description")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                        mime_type: item
-                                            .get("mimeType")
-                                            .or_else(|| item.get("mime_type"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                    },
-                                );
-                            }
-                        }
-                        if let Some(prompts) = value.get("prompts") {
-                            if let Ok(prompts) =
-                                serde_json::from_value::<Vec<crate::mcp::McpPrompt>>(prompts.clone())
-                            {
-                                for prompt in prompts {
-                                    self.mcp_browser.prompts.push((server.clone(), prompt));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let line = format!("{server}: {err}");
-                        let error = self
-                            .mcp_browser
-                            .error
-                            .get_or_insert_with(String::new);
-                        if !error.is_empty() {
-                            error.push('\n');
-                        }
-                        error.push_str(&line);
-                    }
-                }
-                self.mcp_browser.loading = !self.mcp_browser.pending_servers.is_empty();
-                self.render_chat_full();
-            }
-            "read" => {
-                if request_id != self.mcp_browser.read_seq {
-                    return;
-                }
-                match result {
-                    Ok(value) => {
-                        let text = value
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let uri = value
-                            .get("uri")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let label = self
-                            .mcp_browser
-                            .resources
-                            .iter()
-                            .find(|item| {
-                                item.server == server && (item.uri == uri || uri.is_empty())
-                            })
-                            .map(|item| {
-                                if item.name.is_empty() {
-                                    item.uri.clone()
-                                } else {
-                                    item.name.clone()
-                                }
-                            })
-                            .unwrap_or_else(|| uri.clone());
-                        self.mcp_browser.detail_title = Some(if label.is_empty() {
-                            server.clone()
-                        } else {
-                            format!("{server} · {label}")
-                        });
-                        self.mcp_browser.detail_text = Some(text);
-                        self.mcp_browser.detail_uri =
-                            (!uri.is_empty()).then_some(uri);
-                        self.mcp_browser.error = None;
-                    }
-                    Err(err) => {
-                        self.mcp_browser.error = Some(err);
-                    }
-                }
-                self.render_chat_full();
-            }
-            _ => {}
-        }
-    }
-
-    pub(in crate::host) fn handle_mcp_browser_action(&mut self, id: &str) -> bool {
-        match id {
-            "mcp_browse_toggle" => {
-                self.mcp_browser.open = !self.mcp_browser.open;
-                if self.mcp_browser.open
-                    && !self.mcp_browser.loading
-                    && self.mcp_browser.resources.is_empty()
-                    && self.mcp_browser.prompts.is_empty()
-                {
-                    self.refresh_mcp_browser();
-                    self.render_chat_full();
-                    return true;
-                }
-                self.render_chat_full();
-                true
-            }
-            "mcp_browse_refresh" => {
-                self.refresh_mcp_browser();
-                self.render_chat_full();
-                true
-            }
-            "mcp_browse_attach" => {
-                let text = self
-                    .mcp_browser
-                    .detail_text
-                    .clone()
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty());
-                if let Some(text) = text {
-                    let code: String = text.chars().take(MAX_MCP_CONTEXT_CHARS).collect();
-                    let label = self
-                        .mcp_browser
-                        .detail_uri
-                        .clone()
-                        .filter(|uri| !uri.trim().is_empty())
-                        .unwrap_or_else(|| "mcp-resource".to_owned());
-                    self.chat.session.attach_context(ContextItem {
-                        label,
-                        code,
-                        target: None,
-                    });
-                    self.chat.settings_mode = false;
-                    self.chat.history_mode = false;
-                    self.chat.log_view = None;
-                    self.chat.session.notice = Some(match self.locale {
-                        UiLocale::En => "Attached MCP resource to chat context.".to_owned(),
-                        UiLocale::Zh => "已将 MCP 资源附加到对话上下文。".to_owned(),
-                    });
-                    self.render_chat_full();
-                }
-                true
-            }
-            "mcp_browse_server_all" => {
-                self.mcp_browser.server = None;
-                self.render_chat_full();
-                true
-            }
-            _ => {
-                if let Some(server) = id.strip_prefix("mcp_browse_server:") {
-                    self.mcp_browser.server =
-                        (!server.is_empty()).then(|| server.to_owned());
-                    self.render_chat_full();
-                    return true;
-                }
-                if let Some(index) = id
-                    .strip_prefix("mcp_browse_res:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    self.read_mcp_browser_resource(index);
-                    self.render_chat_full();
-                    return true;
-                }
-                if let Some(index) = id
-                    .strip_prefix("mcp_browse_prompt:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    self.use_mcp_browser_prompt(index);
-                    return true;
-                }
-                false
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::mcp_controls::build_mcp_prompt_command;
     use super::*;
     use crate::autocomplete::generate::FimClient;
     use crate::mcp::{McpServerConfig, McpTransport};
@@ -1306,11 +999,27 @@ mod tests {
         assert!(rendered.contains("mock://readme"), "{rendered}");
         assert!(!rendered.contains("settings_form"), "{rendered}");
 
-        // Using a prompt fills /mcp:<server>:<name> into the composer and returns to chat.
+        // Using a prompt with arguments opens the argument form; filling it and inserting
+        // builds `/mcp:<server>:<name> key=value ... ` and returns to chat.
         engine.chat.settings_mode = true;
         assert!(engine.handle_mcp_browser_action("mcp_browse_prompt:0"));
+        assert!(engine.chat.settings_mode);
+        let draft = engine.mcp_browser.prompt_draft.as_ref().expect("prompt draft");
+        assert_eq!(draft.server, "mock");
+        assert_eq!(draft.prompt.name, "greet");
+        assert_eq!(draft.args.len(), 1);
+        assert!(draft.args[0].required);
+        assert!(engine.handle_mcp_prompt_input("mcp_prompt_arg:0", "Alice"));
+        assert_eq!(engine.mcp_browser.prompt_draft.as_ref().unwrap().args[0].value, "Alice");
+        // Missing required args show an error instead of inserting.
+        assert!(engine.handle_mcp_prompt_input("mcp_prompt_arg:0", ""));
+        assert!(engine.handle_mcp_browser_action("mcp_browse_prompt_insert"));
+        assert!(engine.mcp_browser.prompt_error.is_some());
+        assert!(engine.chat.settings_mode);
+        assert!(engine.handle_mcp_prompt_input("mcp_prompt_arg:0", "Alice"));
+        assert!(engine.handle_mcp_browser_action("mcp_browse_prompt_insert"));
         assert!(!engine.chat.settings_mode);
-        assert_eq!(engine.chat.session.draft, "/mcp:mock:greet ");
+        assert_eq!(engine.chat.session.draft, "/mcp:mock:greet who=Alice ");
         let mut input_value = None;
         while let Ok(msg) = rpc_rx.try_recv() {
             if msg.get("method").and_then(Value::as_str) == Some("winc/setInput") {
@@ -1320,16 +1029,106 @@ mod tests {
                     .map(str::to_owned);
             }
         }
-        assert_eq!(input_value.as_deref(), Some("/mcp:mock:greet "));
+        assert_eq!(input_value.as_deref(), Some("/mcp:mock:greet who=Alice "));
         assert!(engine
             .chat
             .session
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("who=<value>"));
+            .contains("mock/greet ready"));
 
         connection.stop();
         server.abort();
+    }
+
+    #[test]
+    fn prompt_command_draft_formats_quotes_and_validates_required() {
+        use crate::chat::mcp_browse::{McpPromptArgDraft, McpPromptDraft};
+        use crate::mcp::{McpPrompt, McpPromptArg};
+
+        let draft = McpPromptDraft {
+            server: "demo".into(),
+            prompt: McpPrompt {
+                name: "ask".into(),
+                description: String::new(),
+                arguments: vec![McpPromptArg {
+                    name: "topic".into(),
+                    description: String::new(),
+                    required: true,
+                }],
+            },
+            args: vec![McpPromptArgDraft {
+                name: "topic".into(),
+                description: String::new(),
+                required: true,
+                value: String::new(),
+            }],
+        };
+        assert_eq!(build_mcp_prompt_command(&draft).unwrap_err(), "topic");
+
+        let draft = McpPromptDraft {
+            args: vec![McpPromptArgDraft {
+                name: "topic".into(),
+                description: String::new(),
+                required: true,
+                value: "hello world".into(),
+            }],
+            ..draft
+        };
+        assert_eq!(
+            build_mcp_prompt_command(&draft).unwrap(),
+            "/mcp:demo:ask topic=\"hello world\" "
+        );
+    }
+
+    #[test]
+    fn tool_filters_and_server_views_reflect_disabled_tools() {
+        let (rpc_tx, _rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            RpcSender::new(rpc_tx),
+            FimClient::new().expect("fim client"),
+            worker_tx,
+        );
+        let tool = |server: &str, original_name: &str| crate::mcp::McpTool {
+            exposed_name: format!("mcp__{server}__{original_name}"),
+            server: server.into(),
+            original_name: original_name.into(),
+            description: String::new(),
+            schema: json!({}),
+        };
+        engine.chat.mcp_all_tools = vec![
+            tool("demo", "echo"),
+            tool("demo", "add"),
+            tool("other", "ping"),
+        ];
+        engine.apply_mcp_tool_filters();
+        assert_eq!(engine.chat.mcp_tools.len(), 3);
+
+        let settings_path = std::env::temp_dir().join(format!(
+            "winc_complete_mcp_tool_filters_{}.json",
+            std::process::id()
+        ));
+        let old_settings = std::env::var_os("WINC_COMPLETE_PANEL_SETTINGS");
+        std::env::set_var("WINC_COMPLETE_PANEL_SETTINGS", &settings_path);
+        engine.persist_mcp_disabled_tools(vec!["demo::add".into()]);
+        assert_eq!(engine.chat.mcp_tools.len(), 2);
+        assert!(!engine.chat.mcp_tools.iter().any(|t| t.original_name == "add"));
+        let saved = crate::chat::panel_settings::SavedPanelSettings::load_from(&settings_path)
+            .expect("saved panel settings");
+        assert_eq!(saved.mcp_disabled_tools, Some(vec!["demo::add".into()]));
+
+        engine.chat.mcp_all_tools.push(tool("demo", "fresh"));
+        engine.apply_mcp_tool_filters();
+        assert!(engine.chat.mcp_tools.iter().any(|t| t.original_name == "echo"));
+        assert!(engine.chat.mcp_tools.iter().any(|t| t.original_name == "fresh"));
+        assert!(!engine.chat.mcp_tools.iter().any(|t| t.original_name == "add"));
+
+        match old_settings {
+            Some(value) => std::env::set_var("WINC_COMPLETE_PANEL_SETTINGS", value),
+            None => std::env::remove_var("WINC_COMPLETE_PANEL_SETTINGS"),
+        }
+        let _ = std::fs::remove_file(&settings_path);
     }
 }

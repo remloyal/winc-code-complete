@@ -325,11 +325,10 @@ impl Engine {
                     .unwrap_or("")
                     .to_owned();
                 if cfg.provider.requires_api_key() && key.trim().is_empty() {
-                    self.append_agent_tool_result(
+                    self.fail_subagent_task(
                         &call_id,
                         "Error: No API key configured for the subagent model.",
                     );
-                    self.process_next_tool_call();
                 } else {
                     self.spawn_subagent_task(seq, call_id, cfg, key, task, max_steps);
                 }
@@ -713,6 +712,9 @@ impl Engine {
             PendingRpcRequest::ChatRename { id } => {
                 if let Some(title) = msg.get("result").and_then(Value::as_str) {
                     self.chat.session.rename_conversation(id, title);
+                    if id == self.chat.session.current().id {
+                        self.acp_sync_session_title(title);
+                    }
                 }
                 self.render_chat_full();
             }

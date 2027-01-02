@@ -43,6 +43,12 @@ impl Engine {
             }
             return;
         }
+        if id.starts_with("mcp_prompt_arg:") {
+            if self.handle_mcp_prompt_input(id, value) {
+                self.chat.connection_test = None;
+            }
+            return;
+        }
         if self.apply_profile_input(id, value) {
             self.chat.connection_test = None;
             return;
@@ -51,6 +57,12 @@ impl Engine {
             "set_rules_file" => self.chat.settings_draft.rules_file = value.to_owned(),
             "set_acp_command" => self.chat.settings_draft.acp_command = value.to_owned(),
             "set_acp_init_command" => self.chat.settings_draft.acp_init_command = value.to_owned(),
+            "set_acp_system_prompt" => {
+                self.chat.settings_draft.acp_system_prompt = value.to_owned()
+            }
+            "set_prompt_cache_key" => {
+                self.chat.settings_draft.prompt_cache_key = value.trim().to_owned()
+            }
             "set_embedding_model" => self.chat.settings_draft.embedding_model = value.to_owned(),
             "set_embedding_base_url" => {
                 self.chat.settings_draft.embedding_base_url = value.to_owned()
@@ -254,6 +266,16 @@ impl Engine {
             "set_multiline" => {
                 if let Some(v) = index.and_then(|i| page::MULTILINE_VALUES.get(i).copied()) {
                     self.chat.settings_draft.multiline = v.to_owned();
+                }
+            }
+            "set_acp_system_prompt_mode" => {
+                if let Some(v) = index.and_then(|i| ["append", "override"].get(i).copied()) {
+                    self.chat.settings_draft.acp_system_prompt_mode = v.to_owned();
+                }
+            }
+            "set_prompt_cache_retention" => {
+                if let Some(v) = index.and_then(|i| ["", "in_memory", "24h"].get(i).copied()) {
+                    self.chat.settings_draft.prompt_cache_retention = v.to_owned();
                 }
             }
             _ => return,

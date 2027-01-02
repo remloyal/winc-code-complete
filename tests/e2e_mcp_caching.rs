@@ -622,7 +622,7 @@ async fn e2e_mcp_browser_lists_reads_attaches_resource_and_uses_prompt() {
     })
     .await;
 
-    // Reopen settings and use prompt 0: inserts `/mcp:mock:greet ` into the composer.
+    // Reopen settings and use prompt 0: opens the argument form for `who`.
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
@@ -654,16 +654,36 @@ async fn e2e_mcp_browser_lists_reads_attaches_resource_and_uses_prompt() {
     }))
     .await;
     host.wait_for(|msg| {
+        let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("who=<value>")
-            && !msg.to_string().contains("settings_form")
+            && text.contains("Prompt: mock/greet")
+            && text.contains("mcp_browse_prompt_insert")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/input",
+        "params": { "page": "chat", "tab": 42, "id": "mcp_prompt_arg:0", "value": "Alice" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mcp_browse_prompt_insert" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("mock/greet ready")
+            && !text.contains("settings_form")
     })
     .await;
     assert!(
         host.set_inputs
             .iter()
-            .any(|value| value == "/mcp:mock:greet "),
-        "expected /mcp:mock:greet in composer inputs: {:?}",
+            .any(|value| value == "/mcp:mock:greet who=Alice "),
+        "expected /mcp:mock:greet who=Alice in composer inputs: {:?}",
         host.set_inputs
     );
 

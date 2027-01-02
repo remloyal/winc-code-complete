@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::privacy::SensitiveMatcher;
 
 pub const SERVER_NAME: &str = "winc";
+pub const ACP_SERVER_ID: &str = "winc-workspace";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_RESULT: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -338,11 +339,11 @@ fn tools() -> Value {
 fn answer(
     roots: &[PathBuf],
     matcher: &SensitiveMatcher,
-    message: &Value,
+    method: Option<&str>,
+    params: &Value,
 ) -> Value {
-    let params = &message["params"];
     let error = |code: i64, text: &str| json!({ "error": { "code": code, "message": text } });
-    let result = match message["method"].as_str() {
+    let result = match method {
         Some("initialize") => json!({
             "protocolVersion": params
                 .get("protocolVersion")
@@ -375,6 +376,20 @@ fn answer(
     json!({ "result": result })
 }
 
+/// Handles one MCP request in-process using the same workspace bounds, privacy filtering and
+/// read-only tools as the stdio server. Returns `{ "result": ... }` or `{ "error": {...} }`.
+pub fn handle_inner_request(
+    root: &Path,
+    extra: &[PathBuf],
+    method: &str,
+    params: &Value,
+) -> Value {
+    let roots = roots(root, extra);
+    let mut matcher = SensitiveMatcher::new();
+    matcher.set_workspace_root(roots.first().cloned());
+    answer(&roots, &matcher, Some(method), params)
+}
+
 pub fn serve<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
@@ -396,7 +411,12 @@ pub fn serve<R: BufRead, W: Write>(
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
-        let mut reply = answer(&roots, &matcher, &message);
+        let mut reply = answer(
+            &roots,
+            &matcher,
+            message["method"].as_str(),
+            &message["params"],
+        );
         reply["jsonrpc"] = json!("2.0");
         reply["id"] = id;
         writer.write_all(format!("{reply}\n").as_bytes())?;
@@ -476,5 +496,87 @@ mod tests {
         assert!(folders.contains("session working directory"), "{folders}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inner_request_reuses_stdio_tools_privacy_and_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_ws_mcp_inner_{}",
+            std::process::id()
+        ));
+        let extra = std::env::temp_dir().join(format!(
+            "winc_ws_mcp_inner_extra_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&extra);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(extra.join("notes.txt"), "extra note\n").unwrap();
+        let extra_dirs = std::slice::from_ref(&extra);
+
+        let init = handle_inner_request(&dir, extra_dirs, "initialize", &json!({}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "winc");
+        assert!(init.get("error").is_none(), "{init}");
+
+        let list = handle_inner_request(&dir, extra_dirs, "tools/list", &json!({}));
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+
+        let read = handle_inner_request(
+            &dir,
+            extra_dirs,
+            "tools/call",
+            &json!({ "name": "read_file", "arguments": { "path": "src/main.rs" } }),
+        );
+        assert_eq!(read["result"]["isError"], false, "{read}");
+        assert_eq!(read["result"]["content"][0]["text"], "fn main() {}");
+
+        let extra_read = handle_inner_request(
+            &dir,
+            extra_dirs,
+            "tools/call",
+            &json!({ "name": "read_file", "arguments": { "path": extra.join("notes.txt").to_string_lossy() } }),
+        );
+        assert_eq!(extra_read["result"]["isError"], false, "{extra_read}");
+        assert_eq!(extra_read["result"]["content"][0]["text"], "extra note");
+
+        let outside = handle_inner_request(
+            &dir,
+            extra_dirs,
+            "tools/call",
+            &json!({ "name": "read_file", "arguments": { "path": "../outside.txt" } }),
+        );
+        assert_eq!(outside["result"]["isError"], true, "{outside}");
+
+        let sensitive = handle_inner_request(
+            &dir,
+            extra_dirs,
+            "tools/call",
+            &json!({ "name": "read_file", "arguments": { "path": ".env" } }),
+        );
+        assert_eq!(sensitive["result"]["isError"], true, "{sensitive}");
+        assert!(
+            sensitive["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("privacy"),
+            "{sensitive}"
+        );
+
+        let unknown_tool = handle_inner_request(
+            &dir,
+            extra_dirs,
+            "tools/call",
+            &json!({ "name": "missing", "arguments": {} }),
+        );
+        assert_eq!(unknown_tool["error"]["code"], -32602, "{unknown_tool}");
+
+        let unknown_method = handle_inner_request(&dir, extra_dirs, "resources/list", &json!({}));
+        assert_eq!(unknown_method["error"]["code"], -32601, "{unknown_method}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&extra);
     }
 }

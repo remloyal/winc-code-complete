@@ -165,6 +165,11 @@ impl Engine {
             for item in &self.chat.acp_queue {
                 images.extend(item.images.iter().cloned());
             }
+            for task in &self.chat.delegated_acp {
+                if task.expanded {
+                    images.extend(task.images.iter().cloned());
+                }
+            }
         }
         images
     }

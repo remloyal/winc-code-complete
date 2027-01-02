@@ -188,6 +188,39 @@ pub fn run_mock_agent() {
         .filter(|value| !value.is_empty())
         .map(|value| serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value)))
         .unwrap_or_else(|| json!(1));
+    let env_flag = |name: &str| {
+        std::env::var(name)
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    };
+    let mcp_acp = env_flag("WINC_ACP_MOCK_MCP_ACP");
+    let session_status_mode = std::env::var("WINC_ACP_MOCK_SESSION_STATUS")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let status_capability = if session_status_mode.is_some() {
+        json!({})
+    } else {
+        Value::Null
+    };
+    let title_capability = if env_flag("WINC_ACP_MOCK_TITLE") {
+        json!({})
+    } else {
+        Value::Null
+    };
+    let system_prompt_capability = match std::env::var("WINC_ACP_MOCK_SYSTEM_PROMPT") {
+        Ok(value) if value.trim().eq_ignore_ascii_case("override") => {
+            json!({ "mode": { "override": {} } })
+        }
+        Ok(value)
+            if value == "1"
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("append") =>
+        {
+            json!({})
+        }
+        _ => Value::Null,
+    };
     let mcp_servers_present = |params: &Value| {
         params
             .get("mcpServers")
@@ -227,10 +260,13 @@ pub fn run_mock_agent() {
                         "close": {},
                         "delete": {},
                         "fork": {},
-                        "additionalDirectories": {}
+                        "additionalDirectories": {},
+                        "status": status_capability,
+                        "title": title_capability,
+                        "systemPrompt": system_prompt_capability
                     },
                                 "promptCapabilities": { "image": true, "embeddedContext": true },
-                                "mcpCapabilities": { "http": true, "sse": false }
+                                "mcpCapabilities": { "http": true, "sse": false, "acp": mcp_acp }
                             },
                             "authMethods": if terminal_auth {
                                 json!([
@@ -376,6 +412,20 @@ pub fn run_mock_agent() {
                         "nextCursor": null
                     }),
                 );
+            }
+            "session/status" => {
+                log(&format!("session/status: {params}"));
+                match session_status_mode.as_deref() {
+                    Some("notfound") | Some("not_found") | Some("unknown") | Some("missing") => {
+                        error_reply(&mut out, &id, -32002, "Session not found");
+                    }
+                    Some(status) => reply(&mut out, &id, json!({ "status": status })),
+                    None => reply(&mut out, &id, json!({ "status": "saved" })),
+                }
+            }
+            "session/set_title" => {
+                log(&format!("session/set_title: {params}"));
+                reply(&mut out, &id, json!({}));
             }
             "session/load" | "session/resume" => {
                 log(&format!("{method}: {params}"));
@@ -1055,6 +1105,139 @@ pub fn run_mock_agent() {
                             &format!(
                                 " Terminal exit: {exit_text}, output: {text}, released: {released_ok}."
                             ),
+                        );
+                    }
+                }
+                if mcp_acp {
+                    let rid = next_id;
+                    next_id += 1;
+                    send(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "mcp/message",
+                            "params": {
+                                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                                "requestId": "mock-mcp-init",
+                                "method": "initialize",
+                                "params": { "protocolVersion": "2024-11-05" },
+                                "sessionId": session
+                            }
+                        }),
+                    );
+                    let init = wait_reply(&mut reader, rid, &log);
+                    log(&format!("mcp initialize: {init}"));
+                    let rid = next_id;
+                    next_id += 1;
+                    send(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "mcp/message",
+                            "params": {
+                                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                                "requestId": "mock-mcp-tools",
+                                "method": "tools/list",
+                                "params": {},
+                                "sessionId": session
+                            }
+                        }),
+                    );
+                    let list = wait_reply(&mut reader, rid, &log);
+                    log(&format!("mcp tools/list: {list}"));
+                    let tool_count = list
+                        .pointer("/result/result/tools")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    let rid = next_id;
+                    next_id += 1;
+                    send(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "mcp/message",
+                            "params": {
+                                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                                "requestId": "mock-mcp-read",
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "read_file",
+                                    "arguments": { "path": "src/main.rs" }
+                                },
+                                "sessionId": session
+                            }
+                        }),
+                    );
+                    let read = wait_reply(&mut reader, rid, &log);
+                    log(&format!("mcp read_file: {read}"));
+                    let read_first = read
+                        .pointer("/result/result/content/0/text")
+                        .and_then(Value::as_str)
+                        .and_then(|text| text.lines().next())
+                        .unwrap_or("")
+                        .to_owned();
+                    let rid = next_id;
+                    next_id += 1;
+                    send(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "mcp/message",
+                            "params": {
+                                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                                "requestId": "mock-mcp-folders",
+                                "method": "tools/call",
+                                "params": { "name": "list_workspace_folders", "arguments": {} },
+                                "sessionId": session
+                            }
+                        }),
+                    );
+                    let folders = wait_reply(&mut reader, rid, &log);
+                    log(&format!("mcp folders: {folders}"));
+                    let folders_ok = folders
+                        .pointer("/result/result/isError")
+                        .and_then(Value::as_bool)
+                        == Some(false);
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!(
+                            " MCP tools: {tool_count}, read: {read_first}, folders: {folders_ok}."
+                        ),
+                    );
+                    if prompt.contains("ACP_MCP_UNKNOWN") {
+                        let rid = next_id;
+                        next_id += 1;
+                        send(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "method": "mcp/message",
+                                "params": {
+                                    "serverId": "missing-server",
+                                    "requestId": "mock-mcp-unknown",
+                                    "method": "tools/list",
+                                    "params": {},
+                                    "sessionId": session
+                                }
+                            }),
+                        );
+                        let unknown = wait_reply(&mut reader, rid, &log);
+                        log(&format!("mcp unknown response: {unknown}"));
+                        let code = unknown
+                            .pointer("/error/code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        chunk(
+                            &mut out,
+                            &session,
+                            &format!(" Unknown MCP: {code}."),
                         );
                     }
                 }

@@ -101,6 +101,7 @@ fn turn_was_active(engine: &Engine) -> bool {
 
 /// Shared tail for cancelling the active turn after backend-specific work is done.
 fn stop_stream_tail(engine: &mut Engine, was_active: bool) {
+    engine.cancel_default_subagent_tasks();
     engine.cancel_delegated_acp_tasks();
     engine.chat.clear_turn_state();
     engine.chat.acp_prompt_blocks = None;

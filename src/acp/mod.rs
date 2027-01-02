@@ -25,7 +25,7 @@ pub use params::{
     session_fork_params_with_dirs, session_id_params, session_list_params, session_load_params,
     session_load_params_with_dirs, session_new_params, session_new_params_with_dirs,
     session_resume_params, session_resume_params_with_dirs, session_set_config_option_params,
-    session_set_mode_params,
+    session_set_mode_params, with_system_prompt,
 };
 #[allow(unused_imports)]
 pub use parse::{

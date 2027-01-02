@@ -23,6 +23,11 @@ pub fn capabilities(init: &Value) -> Capabilities {
         embedded_context: caps["promptCapabilities"]["embeddedContext"] == true,
         mcp_http: caps["mcpCapabilities"]["http"] == true,
         mcp_sse: caps["mcpCapabilities"]["sse"] == true,
+        mcp_acp: caps["mcpCapabilities"]["acp"] == true,
+        status: present(&session["status"]),
+        title: present(&session["title"]),
+        system_prompt: present(&session["systemPrompt"]),
+        system_prompt_override: present(&session["systemPrompt"]["mode"]["override"]),
     }
 }
 

@@ -7,6 +7,10 @@ use serde_json::{json, Map, Value};
 use super::sha256;
 use super::token::OAuthTokens;
 
+/// Serializes tests that override `WINC_COMPLETE_MCP_TOKENS`.
+#[cfg(test)]
+pub(crate) static TOKEN_FILE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) struct SavedToken {
     pub(super) client_id: Option<String>,
     pub(super) tokens: OAuthTokens,
@@ -72,6 +76,52 @@ fn read_token_store() -> Map<String, Value> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default()
+}
+
+/// True when a non-empty cached access token exists for this server and URL.
+pub(crate) fn has_token(server_name: &str, server_url: &str) -> bool {
+    let _lock = token_file_lock();
+    read_token_store()
+        .values()
+        .any(|entry| {
+            entry.get("server").and_then(Value::as_str) == Some(server_name)
+                && entry.get("url").and_then(Value::as_str) == Some(server_url)
+                && entry
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+        })
+}
+
+/// Removes all cached token entries for this server and URL.
+pub(crate) fn clear_token(server_name: &str, server_url: &str) -> Result<(), String> {
+    let _lock = token_file_lock();
+    let path = token_file_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let Some(store) = root
+        .get_mut("tokens")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let before = store.len();
+    store.retain(|_, entry| {
+        !(entry.get("server").and_then(Value::as_str) == Some(server_name)
+            && entry.get("url").and_then(Value::as_str) == Some(server_url))
+    });
+    if store.len() == before {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
+    fs::write(&path, text).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
 pub(super) fn load_saved_token(

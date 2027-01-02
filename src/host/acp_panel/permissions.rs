@@ -10,6 +10,7 @@ use crate::acp::{
     INVALID_PARAMS, METHOD_NOT_FOUND,
 };
 use crate::chat::{tools, AcpPermission, AcpSubagent};
+use crate::log_debug;
 
 use super::{
     terminals::{
@@ -70,6 +71,37 @@ fn acp_validate_session(
     } else {
         Err(AcpError::new(INVALID_PARAMS, "Unknown session."))
     }
+}
+
+/// Handles an `mcp/message` request for the built-in workspace MCP server. The outer ACP
+/// response is a success carrying the inner MCP outcome (`{ "result": ... }` or
+/// `{ "error": {...} }`), while an unknown `serverId` is an outer invalid-params error.
+fn acp_mcp_message_response(
+    root: Option<&std::path::Path>,
+    extra: &[PathBuf],
+    params: &Value,
+) -> Result<Value, AcpError> {
+    let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+    let method = params.get("method").and_then(Value::as_str).unwrap_or("");
+    log_debug!("acp mcp/message serverId={} method={}", server_id, method);
+    if server_id != crate::workspace_mcp::ACP_SERVER_ID {
+        return Err(AcpError::new(
+            INVALID_PARAMS,
+            format!("Unknown MCP server: {server_id}"),
+        ));
+    }
+    let Some(root) = root else {
+        return Ok(json!({
+            "error": { "code": INTERNAL, "message": "no workspace folder is open" }
+        }));
+    };
+    let inner_params = params.get("params").cloned().unwrap_or(Value::Null);
+    Ok(crate::workspace_mcp::handle_inner_request(
+        root,
+        extra,
+        method,
+        &inner_params,
+    ))
 }
 
 impl Engine {
@@ -147,6 +179,18 @@ impl Engine {
             None
         };
         match method {
+            "mcp/message" => {
+                let extra: Vec<PathBuf> = self
+                    .workspace_folders
+                    .iter()
+                    .filter(|folder| folder.is_dir())
+                    .cloned()
+                    .collect();
+                match acp_mcp_message_response(self.workspace_root.as_deref(), &extra, params) {
+                    Ok(inner) => conn.respond(&id, Ok(inner)),
+                    Err(err) => conn.respond(&id, Err(err)),
+                }
+            }
             "session/request_permission" => {
                 let session = params
                     .get("sessionId")
@@ -596,5 +640,87 @@ mod tests {
         let err = acp_validate_session(Some("main"), &subagents, "unknown").unwrap_err();
         assert_eq!(err.code, INVALID_PARAMS);
         assert_eq!(err.message, "Unknown session.");
+    }
+
+    #[test]
+    fn mcp_message_builtin_workspace_server_outcomes() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_acp_mcp_message_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+
+        let init = acp_mcp_message_response(
+            Some(&dir),
+            &[],
+            &json!({
+                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                "requestId": "r1",
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "winc", "{init}");
+
+        let read = acp_mcp_message_response(
+            Some(&dir),
+            &[],
+            &json!({
+                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                "requestId": "r2",
+                "method": "tools/call",
+                "params": {
+                    "name": "read_file",
+                    "arguments": { "path": "src/main.rs" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(read["result"]["isError"], false, "{read}");
+        assert_eq!(read["result"]["content"][0]["text"], "fn main() {}");
+
+        let blocked = acp_mcp_message_response(
+            Some(&dir),
+            &[],
+            &json!({
+                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                "requestId": "r3",
+                "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": ".env" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+
+        let no_root = acp_mcp_message_response(
+            None,
+            &[],
+            &json!({
+                "serverId": crate::workspace_mcp::ACP_SERVER_ID,
+                "requestId": "r4",
+                "method": "tools/list"
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_root["error"]["code"], INTERNAL, "{no_root}");
+
+        let unknown = acp_mcp_message_response(
+            Some(&dir),
+            &[],
+            &json!({
+                "serverId": "other-server",
+                "requestId": "r5",
+                "method": "tools/list"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(unknown.code, INVALID_PARAMS);
+        assert!(unknown.message.contains("Unknown MCP server"), "{unknown:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

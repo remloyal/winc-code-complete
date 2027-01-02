@@ -7,6 +7,7 @@ mod patch;
 mod policy;
 mod search;
 mod shell;
+mod trash;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ pub use shell::{
     background_argv, background_terminal_title, clamp_terminal_limit, format_run_result,
     format_terminal_output, shell_argv,
 };
+pub use trash::delete_to_trash;
 
 use serde_json::Value;
 

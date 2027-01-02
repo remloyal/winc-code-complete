@@ -153,6 +153,15 @@ pub struct PluginConfig {
     pub acp_agent: String,
     /// Custom ACP agent command line when `acp_agent` is `custom`.
     pub acp_command: String,
+    /// Optional client system prompt sent to ACP agents advertising
+    /// `sessionCapabilities.systemPrompt`.
+    pub acp_system_prompt: String,
+    /// System prompt delivery mode: `"append"` (default) or `"override"`.
+    pub acp_system_prompt_mode: String,
+    /// Optional OpenAI-compatible `prompt_cache_key` sent when non-empty.
+    pub prompt_cache_key: String,
+    /// Optional prompt cache retention (`in_memory`, `24h`, or empty for provider default).
+    pub prompt_cache_retention: String,
     /// Optional shell command run before starting the ACP agent (supports `{command}`).
     pub acp_init_command: String,
     /// Optional embedding model for `@codebase` / semantic FIM retrieval (empty = disabled).
@@ -204,6 +213,10 @@ impl Default for PluginConfig {
             acp_agent: "claude".to_owned(),
             acp_command: String::new(),
             acp_init_command: String::new(),
+            acp_system_prompt: String::new(),
+            acp_system_prompt_mode: "append".to_owned(),
+            prompt_cache_key: String::new(),
+            prompt_cache_retention: String::new(),
             embedding_model: String::new(),
             embedding_base_url: String::new(),
             terminal_context: true,

@@ -140,6 +140,26 @@ impl PluginConfig {
         if let Some(v) = obj.get("acpInitCommand").and_then(Value::as_str) {
             cfg.acp_init_command = v.trim().to_owned();
         }
+        if let Some(v) = obj.get("acpSystemPrompt").and_then(Value::as_str) {
+            cfg.acp_system_prompt = v.to_owned();
+        }
+        if let Some(v) = obj.get("acpSystemPromptMode").and_then(Value::as_str) {
+            cfg.acp_system_prompt_mode = if v.trim().eq_ignore_ascii_case("override") {
+                "override".to_owned()
+            } else {
+                "append".to_owned()
+            };
+        }
+        if let Some(v) = obj.get("promptCacheKey").and_then(Value::as_str) {
+            cfg.prompt_cache_key = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("promptCacheRetention").and_then(Value::as_str) {
+            cfg.prompt_cache_retention = match v.trim().to_ascii_lowercase().as_str() {
+                "in_memory" => "in_memory".to_owned(),
+                "24h" => "24h".to_owned(),
+                _ => String::new(),
+            };
+        }
         if let Some(v) = obj.get("embeddingModel").and_then(Value::as_str) {
             cfg.embedding_model = v.trim().to_owned();
         }

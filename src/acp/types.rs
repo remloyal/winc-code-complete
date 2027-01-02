@@ -160,6 +160,16 @@ pub struct Capabilities {
     pub mcp_http: bool,
     /// MCP servers may use the legacy SSE transport.
     pub mcp_sse: bool,
+    /// `mcpCapabilities.acp`: MCP servers may be provided over the ACP channel.
+    pub mcp_acp: bool,
+    /// `sessionCapabilities.status`: `session/status` is available.
+    pub status: bool,
+    /// `sessionCapabilities.title`: `session/set_title` is available.
+    pub title: bool,
+    /// `sessionCapabilities.systemPrompt`: lifecycle requests accept `systemPrompt`.
+    pub system_prompt: bool,
+    /// `sessionCapabilities.systemPrompt.mode.override` is supported.
+    pub system_prompt_override: bool,
 }
 
 /// A sign-in method of an `initialize` result.

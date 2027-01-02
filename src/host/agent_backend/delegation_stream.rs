@@ -1,13 +1,15 @@
 //! Pure capture of delegated ACP session updates into a `DelegatedAcpTask`'s clean answer
 //! (`text`), bounded thought stream (`thought`) and bounded, de-duplicated `steps` lines.
 
-use crate::acp::{ToolReport, Update};
+use crate::acp::{ImageData, ToolReport, Update};
+use crate::chat::image::ImageAttachment;
 use crate::chat::DelegatedAcpTask;
 
 pub(super) const MAX_DELEGATED_TEXT: usize = 12_000;
 pub(super) const MAX_THOUGHT_CHARS: usize = 12_000;
 pub(super) const MAX_STEPS: usize = 200;
 pub(super) const MAX_STEP_LINE_CHARS: usize = 300;
+pub(super) const MAX_TASK_IMAGES: usize = 8;
 
 pub(super) fn clip_text(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -166,9 +168,33 @@ fn apply_tool_step(task: &mut DelegatedAcpTask, report: &ToolReport) {
     push_tool_images(task, report);
 }
 
+fn push_image_attachment(task: &mut DelegatedAcpTask, attachment: ImageAttachment) {
+    if task
+        .images
+        .iter()
+        .any(|known| known.path == attachment.path)
+    {
+        return;
+    }
+    if task.images.len() >= MAX_TASK_IMAGES {
+        let excess = task.images.len() + 1 - MAX_TASK_IMAGES;
+        task.images.drain(..excess);
+    }
+    task.images.push(attachment);
+}
+
+/// Saves an ACP image block into the plugin image cache and records it on the task card.
+fn record_image(task: &mut DelegatedAcpTask, image: &ImageData) {
+    match ImageAttachment::from_base64(&image.mime, &image.data, Some("agent image")) {
+        Ok(attachment) => push_image_attachment(task, attachment),
+        Err(err) => crate::log_warn!("delegated acp image skipped: {}", err),
+    }
+}
+
 fn push_tool_images(task: &mut DelegatedAcpTask, report: &ToolReport) {
-    for _ in &report.images {
+    for image in &report.images {
         push_step(task, "[image]");
+        record_image(task, image);
     }
 }
 
@@ -296,8 +322,9 @@ pub(super) fn apply_session_update(task: &mut DelegatedAcpTask, update: &Update)
             push_step(task, &format!("compact summary: {text}"));
             true
         }
-        Update::Image(_) => {
+        Update::Image(image) => {
             push_step(task, "[image]");
+            record_image(task, image);
             true
         }
         _ => false,
@@ -329,6 +356,17 @@ pub(super) fn persisted_task_snapshot(task: &DelegatedAcpTask) -> DelegatedAcpTa
         thought,
         steps,
         expanded: task.expanded,
+        preset: task.preset.clone(),
+        session_id: task.session_id.clone(),
+        prompt: task.prompt.as_ref().map(|p| clip_text(p, 8000)),
+        images: task
+            .images
+            .iter()
+            .rev()
+            .take(MAX_TASK_IMAGES)
+            .rev()
+            .cloned()
+            .collect(),
     }
 }
 
@@ -417,6 +455,67 @@ mod tests {
         assert_eq!(task.steps.len(), MAX_STEPS);
         assert!(task.steps[0].contains("notice number 50"), "oldest dropped");
         assert!(task.steps.iter().all(|s| s.chars().count() <= MAX_STEP_LINE_CHARS));
+    }
+
+    #[test]
+    fn image_updates_are_cached_deduped_and_capped() {
+        let mut task = task();
+        let png = crate::chat::image::base64_encode(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4,
+        ]);
+        for _ in 0..2 {
+            apply_json(
+                &mut task,
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "image", "mimeType": "image/png", "data": png }
+                }),
+            );
+        }
+        assert_eq!(task.images.len(), 1, "same image bytes dedupe by cache path");
+        assert!(std::path::Path::new(&task.images[0].path).is_file());
+        assert_eq!(task.images[0].name, "agent image");
+        let cached = task.images[0].clone();
+        // Tool image content goes through the same cache/dedupe path.
+        apply_json(
+            &mut task,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t-img",
+                "title": "Capture",
+                "status": "completed",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "image", "mimeType": "image/png", "data": png }
+                }]
+            }),
+        );
+        assert_eq!(task.images.len(), 1);
+        assert!(task.steps.iter().any(|step| step == "[image]"));
+
+        for i in 0..12 {
+            push_image_attachment(
+                &mut task,
+                ImageAttachment {
+                    path: format!("C:/tmp/img-{i}.png"),
+                    name: format!("img-{i}.png"),
+                },
+            );
+        }
+        assert_eq!(task.images.len(), MAX_TASK_IMAGES);
+        assert_eq!(task.images.last().unwrap().path, "C:/tmp/img-11.png");
+        // Duplicate path is ignored; cached earlier image still adds and evicts the oldest.
+        let duplicate = task.images.last().unwrap().clone();
+        push_image_attachment(&mut task, duplicate);
+        assert_eq!(task.images.len(), MAX_TASK_IMAGES);
+        assert_eq!(task.images.last().unwrap().path, "C:/tmp/img-11.png");
+        push_image_attachment(&mut task, cached.clone());
+        assert_eq!(task.images.len(), MAX_TASK_IMAGES);
+        assert_eq!(task.images.last().unwrap().path, cached.path);
+        let snapshot = persisted_task_snapshot(&task);
+        assert_eq!(snapshot.images.len(), MAX_TASK_IMAGES);
+        assert_eq!(snapshot.images.last().unwrap().path, cached.path);
+        let _ = std::fs::remove_file(&cached.path);
     }
 
     #[test]

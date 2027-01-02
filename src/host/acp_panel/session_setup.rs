@@ -151,6 +151,70 @@ fn filter_acp_mcp_servers(
         .collect()
 }
 
+/// Error code an agent uses when a session no longer exists.
+pub(super) const ACP_SESSION_NOT_FOUND_CODE: i64 = -32002;
+
+/// True when a `session/status` or load/resume error means the session is gone.
+pub(super) fn acp_session_error_unavailable(err: &AcpError) -> bool {
+    if err.code == ACP_SESSION_NOT_FOUND_CODE {
+        return true;
+    }
+    let message = err.message.to_ascii_lowercase();
+    [
+        "unknown session",
+        "session not found",
+        "no such session",
+        "session does not exist",
+        "does not exist",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn acp_session_status_value(value: &Value) -> Option<bool> {
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    match status.as_str() {
+        "open" | "saved" => Some(true),
+        "closed" | "deleted" | "missing" | "not_found" | "notfound" | "unknown"
+        | "unavailable" => Some(false),
+        _ => None,
+    }
+}
+
+/// Checks a stored session through `session/status` when the agent advertises the capability.
+/// Returns true only when the agent clearly reports the session as unavailable; inconclusive
+/// results (timeout, closed process, other errors) return false so resume/load can proceed.
+pub(super) fn acp_session_status_unavailable(
+    conn: &Connection,
+    session_id: &str,
+    capabilities: &crate::acp::Capabilities,
+) -> bool {
+    if !capabilities.status || session_id.trim().is_empty() {
+        return false;
+    }
+    match conn.request_timeout(
+        "session/status",
+        crate::acp::session_id_params(session_id),
+        acp_setup_timeout(),
+    ) {
+        Ok(value) => acp_session_status_value(&value) == Some(false),
+        Err(err) if acp_session_error_unavailable(&err) => true,
+        Err(err) => {
+            log_debug!(
+                "acp session/status check inconclusive for {} ({}): {}",
+                session_id,
+                err.code,
+                err.message
+            );
+            false
+        }
+    }
+}
+
 /// Sends a session request with MCP servers, retrying once with `mcpServers: []` when the agent
 /// rejects them (except auth, closed-process and timeout errors).
 fn request_session_with_mcp_fallback(
@@ -289,6 +353,7 @@ fn acp_session_and_prompt(
     auth_methods: Vec<crate::acp::AuthMethod>,
     resume: Option<crate::chat::AcpResumeCandidate>,
     prefs: Vec<(String, String)>,
+    system_prompt: (String, String),
 ) {
     let auth_methods = if auth_methods.is_empty() {
         resume
@@ -311,51 +376,67 @@ fn acp_session_and_prompt(
                 .as_ref()
                 .filter(|candidate| !candidate.session_id.trim().is_empty())
             {
-                crate::log_debug!(
-                    "acp session/resume start session={} cwd={}",
-                    candidate.session_id,
-                    cwd
-                );
-                match request_session_with_mcp_fallback(
-                    &conn,
-                    "session/resume",
-                    |servers| {
-                        crate::acp::session_resume_params_with_dirs(
-                            &candidate.session_id,
-                            &cwd,
-                            servers,
-                            &additional_directories,
-                        )
-                    },
-                    &mcp_servers,
-                    acp_setup_timeout(),
-                ) {
-                    Ok(value) => {
-                        let session_id = value
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| candidate.session_id.clone());
-                        let modes = crate::acp::session_modes(&value["modes"])
-                            .or_else(|| candidate.modes.clone());
-                        let mut config_options =
-                            crate::acp::config_options(&value["configOptions"]);
-                        if config_options.is_empty() {
-                            config_options = candidate.config_options.clone();
+                if acp_session_status_unavailable(&conn, &candidate.session_id, &capabilities) {
+                    log_debug!(
+                        "acp session/status reports stored session {} unavailable; starting a new session",
+                        candidate.session_id
+                    );
+                } else {
+                    crate::log_debug!(
+                        "acp session/resume start session={} cwd={}",
+                        candidate.session_id,
+                        cwd
+                    );
+                    match request_session_with_mcp_fallback(
+                        &conn,
+                        "session/resume",
+                        |servers| {
+                            crate::acp::with_system_prompt(
+                                crate::acp::session_resume_params_with_dirs(
+                                    &candidate.session_id,
+                                    &cwd,
+                                    servers,
+                                    &additional_directories,
+                                ),
+                                &capabilities,
+                                &system_prompt.0,
+                                &system_prompt.1,
+                            )
+                        },
+                        &mcp_servers,
+                        acp_setup_timeout(),
+                    ) {
+                        Ok(value) => {
+                            let session_id = value
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| candidate.session_id.clone());
+                            let modes = crate::acp::session_modes(&value["modes"])
+                                .or_else(|| candidate.modes.clone());
+                            let mut config_options =
+                                crate::acp::config_options(&value["configOptions"]);
+                            if config_options.is_empty() {
+                                config_options = candidate.config_options.clone();
+                            }
+                            crate::log_debug!(
+                                "acp session/resume ok session={} modes={} configs={}",
+                                session_id,
+                                modes.as_ref().map_or(0, |m| m.available_modes.len()),
+                                config_options.len()
+                            );
+                            resumed = Some((session_id, modes, config_options));
                         }
-                        crate::log_debug!(
-                            "acp session/resume ok session={} modes={} configs={}",
-                            session_id,
-                            modes.as_ref().map_or(0, |m| m.available_modes.len()),
-                            config_options.len()
-                        );
-                        resumed = Some((session_id, modes, config_options));
-                    }
-                    Err(err) if err.code == crate::acp::TIMEOUT => return Err(err),
-                    Err(err) => {
-                        log_warn!("acp session/resume failed ({}): {}", err.code, err.message);
+                        Err(err) if err.code == crate::acp::TIMEOUT => return Err(err),
+                        Err(err) => {
+                            log_warn!(
+                                "acp session/resume failed ({}): {}",
+                                err.code,
+                                err.message
+                            );
+                        }
                     }
                 }
             }
@@ -372,10 +453,15 @@ fn acp_session_and_prompt(
                 &conn,
                 "session/new",
                 |servers| {
-                    crate::acp::session_new_params_with_dirs(
-                        &cwd,
-                        servers,
-                        &additional_directories,
+                    crate::acp::with_system_prompt(
+                        crate::acp::session_new_params_with_dirs(
+                            &cwd,
+                            servers,
+                            &additional_directories,
+                        ),
+                        &capabilities,
+                        &system_prompt.0,
+                        &system_prompt.1,
                     )
                 },
                 &mcp_servers,
@@ -437,6 +523,12 @@ fn acp_session_and_prompt(
 }
 
 impl Engine {
+    /// Configured ACP system prompt `(text, mode)` for new/resumed/loaded/forked sessions.
+    pub(in crate::host) fn acp_system_prompt_settings(&self) -> (String, String) {
+        let config = self.active_acp_config();
+        (config.acp_system_prompt, config.acp_system_prompt_mode)
+    }
+
     /// Re-sends the ACP prompt that failed with an auth error once sign-in succeeds.
     pub(super) fn retry_acp_after_auth(&mut self, blocks: Vec<Value>) -> bool {
         if self.chat.session.streaming
@@ -523,6 +615,10 @@ impl Engine {
         let is_prompt = blocks.is_some();
         let prefs = self.acp_prefs_for_active_agent();
         let acp_config = self.active_acp_config();
+        let system_prompt = (
+            acp_config.acp_system_prompt.clone(),
+            acp_config.acp_system_prompt_mode.clone(),
+        );
         let cwd = self
             .workspace_root
             .as_ref()
@@ -583,6 +679,7 @@ impl Engine {
             let display_line = launch_line.unwrap_or_else(|| command.clone());
             let (command, launch, display_line) = (command, launch, display_line);
             let mcp_servers = self.acp_workspace_mcp_servers();
+            let mcp_servers_acp = self.acp_workspace_mcp_servers_with_acp();
             let resume_candidate = self
                 .chat
                 .acp_resume_candidate
@@ -653,7 +750,9 @@ impl Engine {
             let thread_tab_id = tab_id;
             let thread_cwd = cwd.clone();
             let thread_mcp = mcp_servers;
+            let thread_mcp_acp = mcp_servers_acp;
             let thread_additional = additional_directories.clone();
+            let thread_system_prompt = system_prompt.clone();
             std::thread::spawn(move || {
                 log_debug!("acp initialize start seq={}", seq);
                 let init = match thread_conn.request_timeout(
@@ -714,24 +813,42 @@ impl Engine {
                         auth_methods: auth_methods.clone(),
                     },
                 });
+                let thread_mcp = if capabilities.mcp_acp {
+                    thread_mcp_acp
+                } else {
+                    thread_mcp
+                };
+                let mut resume_candidate = resume_candidate;
                 if !capabilities.resume && capabilities.load {
                     if let Some(candidate) = resume_candidate
                         .as_ref()
                         .filter(|candidate| !candidate.session_id.trim().is_empty())
                     {
-                        log_debug!(
-                            "acp deferred session/load start session={}",
-                            candidate.session_id
-                        );
-                        let _ = worker_tx.send(WorkerEvent::Acp {
-                            tab_id: thread_tab_id,
-                            event: AcpEvent::DeferredLoad {
-                                seq,
-                                session_id: candidate.session_id.clone(),
-                                cwd: thread_cwd.clone(),
-                            },
-                        });
-                        return;
+                        if acp_session_status_unavailable(
+                            &thread_conn,
+                            &candidate.session_id,
+                            &capabilities,
+                        ) {
+                            log_debug!(
+                                "acp session/status reports stored session {} unavailable; starting a new session",
+                                candidate.session_id
+                            );
+                            resume_candidate = None;
+                        } else {
+                            log_debug!(
+                                "acp deferred session/load start session={}",
+                                candidate.session_id
+                            );
+                            let _ = worker_tx.send(WorkerEvent::Acp {
+                                tab_id: thread_tab_id,
+                                event: AcpEvent::DeferredLoad {
+                                    seq,
+                                    session_id: candidate.session_id.clone(),
+                                    cwd: thread_cwd.clone(),
+                                },
+                            });
+                            return;
+                        }
                     }
                 }
                 acp_session_and_prompt(
@@ -747,6 +864,7 @@ impl Engine {
                     auth_methods,
                     resume_candidate,
                     prefs.clone(),
+                    thread_system_prompt,
                 );
             });
         } else {
@@ -759,7 +877,7 @@ impl Engine {
             }) else {
                 return false;
             };
-            let mcp_servers = self.acp_workspace_mcp_servers();
+            let mcp_servers = self.acp_workspace_mcp_servers_for(&capabilities);
             if let Some(rt) = self.chat.acp.as_mut() {
                 rt.thought.clear();
             }
@@ -816,6 +934,7 @@ impl Engine {
                     auth_methods,
                     resume,
                     prefs,
+                    system_prompt,
                 );
             });
         }
@@ -922,8 +1041,10 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::{
-        acp_missing_executable_message, filter_acp_prompt_blocks, missing_command_program,
+        acp_missing_executable_message, acp_session_error_unavailable, acp_session_status_value,
+        filter_acp_prompt_blocks, missing_command_program, ACP_SESSION_NOT_FOUND_CODE,
     };
+    use crate::acp::AcpError;
     use crate::i18n::UiLocale;
     use serde_json::json;
 
@@ -1001,5 +1122,49 @@ mod tests {
         let mixed = filter_acp_prompt_blocks(with_image, &only_image_supported);
         assert_eq!(mixed[0]["type"], "image");
         assert_eq!(mixed[1]["type"], "text");
+    }
+
+    #[test]
+    fn classifies_session_status_and_unavailable_errors() {
+        assert_eq!(acp_session_status_value(&json!({ "status": "open" })), Some(true));
+        assert_eq!(acp_session_status_value(&json!({ "status": "saved" })), Some(true));
+        assert_eq!(
+            acp_session_status_value(&json!({ "status": " SAVED " })),
+            Some(true)
+        );
+        assert_eq!(
+            acp_session_status_value(&json!({ "status": "closed" })),
+            Some(false)
+        );
+        assert_eq!(
+            acp_session_status_value(&json!({ "status": "not_found" })),
+            Some(false)
+        );
+        assert_eq!(
+            acp_session_status_value(&json!({ "status": "unknown" })),
+            Some(false)
+        );
+        assert_eq!(acp_session_status_value(&json!({})), None);
+
+        assert!(acp_session_error_unavailable(&AcpError::new(
+            ACP_SESSION_NOT_FOUND_CODE,
+            "anything"
+        )));
+        assert!(acp_session_error_unavailable(&AcpError::new(
+            -32000,
+            "Unknown session."
+        )));
+        assert!(acp_session_error_unavailable(&AcpError::new(
+            -32000,
+            "session not found"
+        )));
+        assert!(!acp_session_error_unavailable(&AcpError::new(
+            -32000,
+            "Authentication required"
+        )));
+        assert!(!acp_session_error_unavailable(&AcpError::new(
+            crate::acp::TIMEOUT,
+            "Timed out"
+        )));
     }
 }

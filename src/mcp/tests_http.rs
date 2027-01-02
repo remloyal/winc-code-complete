@@ -268,6 +268,7 @@ async fn streamable_http_handles_server_requests_and_list_changed() {
                                 json!({"jsonrpc":"2.0","id":73,"method":"custom/unknown","params":{}}),
                                 json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}),
                                 json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed","params":{}}),
+                                json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"mem://a"}}),
                                 target,
                             ]);
                             format!(
@@ -307,6 +308,8 @@ async fn streamable_http_handles_server_requests_and_list_changed() {
     assert!(!connection.take_tools_changed());
     assert!(connection.take_resources_changed());
     assert!(!connection.take_resources_changed());
+    assert_eq!(connection.take_updated_resources(), vec!["mem://a".to_owned()]);
+    assert!(connection.take_updated_resources().is_empty());
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -337,6 +340,7 @@ async fn streamable_http_handles_server_requests_and_list_changed() {
 
 #[tokio::test]
 async fn http_oauth_flow_discovers_registers_pkce_refreshes_and_persists_tokens() {
+    let _token_env_guard = crate::mcp_oauth::TOKEN_FILE_ENV_LOCK.lock().await;
     use tokio::io::AsyncWriteExt;
 
     let root = std::env::temp_dir().join(format!(

@@ -337,13 +337,23 @@ impl ChatClient {
                 cfg.max_output_tokens,
             )
         } else {
-            openai::chat_body(
+            let mut body = openai::chat_body(
                 model,
                 wire_messages,
                 tools,
                 reasoning_effort,
                 cfg.max_output_tokens,
-            )
+            );
+            // Explicit prompt-cache hints are opt-in for OpenAI-compatible providers that
+            // document them; Codestral (Mistral) and Ollama requests stay untouched.
+            if matches!(cfg.provider, Provider::Custom | Provider::DeepSeek) {
+                openai::apply_prompt_cache_fields(
+                    &mut body,
+                    &cfg.prompt_cache_key,
+                    &cfg.prompt_cache_retention,
+                );
+            }
+            body
         };
         if is_ollama_native {
             builder = builder.json(&body);

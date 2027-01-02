@@ -72,6 +72,7 @@ fn stores_per_message_usage_without_sending_it_to_model() {
     session.append_delta("reply");
     session.finish_stream(Ok(String::new()));
     let usage = TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens: 34,
         completion_tokens: 9,
         cache_hit_tokens: 16,

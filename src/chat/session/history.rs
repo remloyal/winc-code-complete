@@ -45,6 +45,8 @@ impl ChatSession {
                 agent_backend: None,
                 acp_agent: None,
                 delegated_tasks: Vec::new(),
+                subagent_tasks: Vec::new(),
+                subagent_sessions: Vec::new(),
             },
         );
         self.next_id += 1;
@@ -264,6 +266,8 @@ impl ChatSession {
                 agent_backend,
                 acp_agent,
                 delegated_tasks: Vec::new(),
+                subagent_tasks: Vec::new(),
+                subagent_sessions: Vec::new(),
             },
         );
         self.active = 0;
@@ -309,6 +313,8 @@ impl ChatSession {
             conv.pinned = false;
             conv.acp_session_id = None;
             conv.delegated_tasks.clear();
+            conv.subagent_tasks.clear();
+            conv.subagent_sessions.clear();
             imported.push(conv);
         }
         if imported.is_empty() {

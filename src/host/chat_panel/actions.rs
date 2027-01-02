@@ -597,6 +597,7 @@ impl Engine {
                     || self.handle_local_slash_action(id)
                     || self.handle_delegation_action(id)
                     || self.handle_mcp_browser_action(id)
+                    || self.handle_subagent_action(id)
                 {
                     return;
                 }

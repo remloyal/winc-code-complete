@@ -183,6 +183,23 @@ pub fn run_mock_server() {
                     ]
                 }
             }),
+            "resources/templates/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resourceTemplates": [{
+                        "uriTemplate": "mock://files/{path}",
+                        "name": "Mock file",
+                        "description": "Read a mock file by path",
+                        "mimeType": "text/plain"
+                    }]
+                }
+            }),
+            "resources/subscribe" | "resources/unsubscribe" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
                 let (mime, text) = match uri {
@@ -193,6 +210,10 @@ pub fn run_mock_server() {
                     "mock://notes" => {
                         ("text/plain", "Mock notes resource body.".to_owned())
                     }
+                    _ if uri.starts_with("mock://files/") => (
+                        "text/plain",
+                        format!("Mock file content for {}", &uri["mock://files/".len()..]),
+                    ),
                     _ => ("", String::new()),
                 };
                 if mime.is_empty() {

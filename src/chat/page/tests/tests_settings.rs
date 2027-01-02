@@ -16,6 +16,9 @@ fn renders_mcp_management_section_with_switches_and_refresh() {
             enabled: true,
             status: "connected".into(),
             detail: String::new(),
+            tool_names: Vec::new(),
+            oauth: false,
+            authorized: false,
         },
         McpServerView {
             name: "remote".into(),
@@ -26,6 +29,9 @@ fn renders_mcp_management_section_with_switches_and_refresh() {
             enabled: false,
             status: "disabled".into(),
             detail: String::new(),
+            tool_names: Vec::new(),
+            oauth: false,
+            authorized: false,
         },
     ];
     let mut opts = base_opts("m", UiLocale::En);

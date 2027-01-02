@@ -140,3 +140,42 @@ fn encodes_forms_and_parses_token_responses() {
     assert!(parse_token_response(r#"{"token_type":"Bearer"}"#).is_err());
     assert!(parse_token_response("not json").is_err());
 }
+
+#[test]
+fn store_has_and_clear_token_for_server() {
+    let _guard = super::TOKEN_FILE_ENV_LOCK.blocking_lock();
+    let path = std::env::temp_dir().join(format!(
+        "winc_complete_oauth_store_test_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let old = std::env::var_os("WINC_COMPLETE_MCP_TOKENS");
+    std::env::set_var("WINC_COMPLETE_MCP_TOKENS", &path);
+
+    assert!(!super::has_token("remote", "https://example.com/mcp"));
+    super::store::save_token(
+        "remote",
+        "https://example.com/mcp",
+        "client-1",
+        &super::token::OAuthTokens {
+            access_token: "tok".into(),
+            refresh_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+        },
+    )
+    .unwrap();
+    assert!(super::has_token("remote", "https://example.com/mcp"));
+    assert!(!super::has_token("other", "https://example.com/mcp"));
+    assert!(!super::has_token("remote", "https://example.com/other"));
+
+    super::clear_token("remote", "https://example.com/mcp").unwrap();
+    assert!(!super::has_token("remote", "https://example.com/mcp"));
+    assert!(super::clear_token("remote", "https://example.com/mcp").is_ok());
+
+    match old {
+        Some(value) => std::env::set_var("WINC_COMPLETE_MCP_TOKENS", value),
+        None => std::env::remove_var("WINC_COMPLETE_MCP_TOKENS"),
+    }
+    let _ = std::fs::remove_file(&path);
+}

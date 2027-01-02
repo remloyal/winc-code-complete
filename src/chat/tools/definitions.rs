@@ -313,12 +313,13 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "spawn_subagent",
-                "description": "Run a read-only research subagent in a separate context. It can inspect workspace files with read_file/list_dir/grep_search/file_glob and returns a concise summary. Use for focused parallel investigation without polluting the main conversation.",
+                "description": "Run a read-only research subagent in a separate context. It can inspect workspace files with read_file/list_dir/grep_search/file_glob and returns a concise summary. Use for focused parallel investigation without polluting the main conversation. Pass an optional `session` name to continue a previous named subagent conversation.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "task": { "type": "string", "description": "Specific research question or task for the subagent." },
-                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Maximum model steps (default 4)." }
+                        "max_steps": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Maximum model steps (default 4)." },
+                        "session": { "type": "string", "description": "Optional named session to continue a previous subagent conversation." }
                     },
                     "required": ["task"]
                 }

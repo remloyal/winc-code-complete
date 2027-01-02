@@ -97,6 +97,11 @@ pub(super) fn build_settings(opts: &ChatViewOptions, session: &ChatSession) -> V
         opts.mcp_browser,
         locale,
     ));
+    agent.push(settings_mcp_browser::mcp_server_extras_section(
+        opts.mcp_servers,
+        opts.mcp_browser,
+        locale,
+    ));
     agent.extend(build_rules_tab(draft, locale));
     let logs = build_logs_tab(opts, locale);
 

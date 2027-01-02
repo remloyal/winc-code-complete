@@ -41,7 +41,6 @@ pub struct HttpConnection {
     next: AtomicU64,
     stopped: AtomicBool,
     errors: Arc<Mutex<String>>,
-    #[allow(dead_code)]
     pub(super) changes: ChangeFlags,
     pub(super) capabilities: Mutex<Value>,
     oauth_enabled: bool,
@@ -383,7 +382,7 @@ fn handle_incoming_message(
         if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
             reply_target.spawn_reply(server_request_reply(method, id));
         } else {
-            changes.note(method);
+            changes.note(method, value.get("params").unwrap_or(&Value::Null));
         }
         return None;
     }

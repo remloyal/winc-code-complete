@@ -9,7 +9,55 @@ pub(super) fn upsert_edited_file(files: &mut Vec<EditedFile>, entry: EditedFile)
     }
 }
 
+/// Error text used when a destructive file tool targets a path open in the Winc editor.
+pub(super) fn editor_open_error(display: &str) -> String {
+    format!(
+        "{display} is open in the Winc editor. Close its tab first before deleting/moving so a later save cannot recreate it."
+    )
+}
+
+fn strip_verbatim_prefix(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\").or_else(|| text.strip_prefix("//?/")) {
+        if let Some(unc) = rest.strip_prefix(r"UNC\").or_else(|| rest.strip_prefix("UNC/")) {
+            return format!(r"\\{unc}");
+        }
+        return rest.to_owned();
+    }
+    text.to_owned()
+}
+
+fn normalized_path_key(path: &std::path::Path) -> String {
+    let text = strip_verbatim_prefix(&path.to_string_lossy()).replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    let key = if trimmed.is_empty() {
+        text
+    } else {
+        trimmed.to_owned()
+    };
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key
+    }
+}
+
 impl Engine {
+    /// True when `path` is currently open in the Winc editor (normalized/canonicalized match).
+    pub(in crate::host::chat_panel) fn path_open_in_editor(&self, path: &std::path::Path) -> bool {
+        let target_key = normalized_path_key(path);
+        let target_canon_key = path.canonicalize().ok().map(|p| normalized_path_key(&p));
+        self.docs.iter().any(|(_, doc)| {
+            let Some(doc_path) = doc.path.as_deref() else {
+                return false;
+            };
+            if normalized_path_key(doc_path) == target_key {
+                return true;
+            }
+            let doc_canon_key = doc_path.canonicalize().ok().map(|p| normalized_path_key(&p));
+            matches!((&doc_canon_key, &target_canon_key), (Some(a), Some(b)) if a == b)
+        })
+    }
+
     /// Approval card detail with extra size/existing-destination context for destructive tools.
     pub(in crate::host::chat_panel) fn agent_approval_details(&self, name: &str, args: &Value) -> String {
         let mut detail = tools::approval_details(name, args);
@@ -26,6 +74,12 @@ impl Engine {
                     detail.push_str(&format!("\nsource size: {} bytes", meta.len()));
                 }
             }
+            if self.path_open_in_editor(&path) {
+                let display = tools::display_rel(root, &path);
+                detail.push_str(&format!(
+                    "\nWarning: {display} is open in the Winc editor; deleting/moving it will be refused until its tab is closed."
+                ));
+            }
         }
         if name == "move_file" {
             let to_arg = args.get("to").and_then(Value::as_str).unwrap_or("");
@@ -40,6 +94,12 @@ impl Engine {
                                 .unwrap_or(false)
                         ));
                     }
+                }
+                if self.path_open_in_editor(&dest) {
+                    let display = tools::display_rel(root, &dest);
+                    detail.push_str(&format!(
+                        "\nWarning: destination {display} is open in the Winc editor; moving to it will be refused until its tab is closed."
+                    ));
                 }
             }
         }
@@ -87,19 +147,23 @@ impl Engine {
                 Err(format!("{display} does not exist"))
             } else if resolved.is_dir() {
                 Err("delete_file only removes files, not directories".to_owned())
+            } else if self.path_open_in_editor(&resolved) {
+                Err(editor_open_error(&display))
             } else {
                 // Snapshot before deleting: never remove content we cannot restore.
                 match tools::read_file_text(&root, &resolved, &self.docs) {
                     Err(err) => Err(format!("cannot read {display} before deleting: {err}")),
-                    Ok(before) => std::fs::remove_file(&resolved)
+                    Ok(before) => tools::delete_to_trash(&resolved)
                         .map(|_| {
                             let abs = resolved.to_string_lossy().replace('\\', "/");
                             let entry = EditedFile::deleted(abs.clone(), display.clone(), before);
                             upsert_edited_file(&mut self.chat.edited_paths, entry);
                             self.send_line_marks_for_path(&abs, Vec::new());
-                            format!("Deleted {display} (recorded in review; Undo restores it)")
+                            format!(
+                                "Deleted {display} (moved to trash; recorded in review; Undo restores it)"
+                            )
                         })
-                        .map_err(|err| format!("delete failed: {err}")),
+                        .map_err(|err| format!("could not move to trash: {err}")),
                 }
             }
         } else {
@@ -126,6 +190,10 @@ impl Engine {
                         Err(format!("{dest_display} is blocked by privacy policy"))
                     } else if dest.is_dir() {
                         Err(format!("{dest_display} is a directory"))
+                    } else if self.path_open_in_editor(&resolved) {
+                        Err(editor_open_error(&display))
+                    } else if self.path_open_in_editor(&dest) {
+                        Err(editor_open_error(&dest_display))
                     } else {
                         // Read both snapshots before touching disk so Undo can restore both sides.
                         let snapshots = tools::read_file_text(&root, &resolved, &self.docs)

@@ -179,6 +179,12 @@ pub struct Conversation {
     /// Delegated ACP task cards persisted with the conversation (completed state only on restore).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_tasks: Vec<crate::chat::DelegatedAcpTask>,
+    /// Default-agent subagent task cards persisted with the conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_tasks: Vec<crate::chat::SubagentTask>,
+    /// Named persistent default-agent subagent conversations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_sessions: Vec<crate::chat::SubagentSession>,
 }
 
 impl Conversation {

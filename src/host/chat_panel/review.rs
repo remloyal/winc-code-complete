@@ -731,29 +731,26 @@ impl Engine {
             if self.chat.session.streaming || self.chat.agent_turn_active {
                 return true;
             }
-            let hint = commands::local_builtin_argument_hint(name)
-                .map(str::to_owned)
-                .or_else(|| {
-                    if self.workspace_root.is_some() {
-                        commands::load_commands(self.workspace_root.as_deref())
-                            .into_iter()
-                            .find(|command| command.name.eq_ignore_ascii_case(name))
-                            .and_then(|command| command.argument_hint)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| commands::custom_command_argument_hint(name));
-            let Some(hint) = hint else {
+            let root = self.workspace_root.clone();
+            let args = commands::local_command_arguments(name, root.as_deref());
+            if args.is_empty() {
                 return true;
-            };
-            let Some(choice) = commands::argument_hint_choices(hint.trim())
-                .into_iter()
-                .nth(opt_idx)
+            }
+            let draft = self.chat.session.draft.clone();
+            let Some(state) = commands::clamped_local_argument_state(&draft, name, args.len())
             else {
                 return true;
             };
-            let text = format!("/{name} {choice} ");
+            let candidates = commands::local_argument_candidates(
+                name,
+                state.index,
+                &state.token,
+                root.as_deref(),
+            );
+            let Some(choice) = candidates.get(opt_idx).cloned() else {
+                return true;
+            };
+            let text = commands::replace_local_argument_choice(&draft, &state, &choice);
             self.chat.session.show_help = false;
             self.chat.session.draft = text.clone();
             self.chat.session.slash_selected = 0;

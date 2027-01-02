@@ -136,6 +136,16 @@ impl Engine {
                     engine.chat_agent_subagent_event(seq, call_id, result);
                 });
             }
+            WorkerEvent::AgentSubagentProgress {
+                tab_id,
+                seq,
+                call_id,
+                step,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_subagent_progress_event(seq, call_id, step);
+                });
+            }
             WorkerEvent::McpReady {
                 generation,
                 configs,

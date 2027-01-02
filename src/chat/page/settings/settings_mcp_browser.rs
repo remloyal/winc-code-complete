@@ -1,7 +1,10 @@
 use super::*;
+use super::settings_labels::text_input;
 use crate::chat::mcp_browse::McpBrowserState;
 
 const MAX_LIST_ROWS: usize = 40;
+const MAX_TEMPLATE_ROWS: usize = 30;
+const MAX_EXTRA_TOOLS: usize = 12;
 const MAX_DETAIL_CHARS: usize = 12_000;
 const DETAIL_CHUNK_CHARS: usize = 1_500;
 
@@ -64,7 +67,12 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
         if let Some(err) = &state.error {
             children.push(error_text(&clip_chars(err, 1_800)));
         }
-        if state.resources.is_empty() && state.prompts.is_empty() && !state.loading && state.error.is_none() {
+        if state.resources.is_empty()
+            && state.resource_templates.is_empty()
+            && state.prompts.is_empty()
+            && !state.loading
+            && state.error.is_none()
+        {
             children.push(muted_text(match locale {
                 UiLocale::En => "No resources or prompts from connected MCP servers yet.",
                 UiLocale::Zh => "已连接的 MCP 服务器暂无可用的资源或提示词。",
@@ -163,6 +171,72 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
             }));
         }
 
+        let filtered_templates = state.filtered_templates();
+        children.push(muted_text(&match locale {
+            UiLocale::En => format!("Resource templates ({})", filtered_templates.len()),
+            UiLocale::Zh => format!("资源模板（{}）", filtered_templates.len()),
+        }));
+        for (index, server, template) in filtered_templates.iter().take(MAX_TEMPLATE_ROWS) {
+            let tooltip = format!("{} · {}", server, template.uri_template);
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    bold_text(&clip_chars(&template.name, 60)),
+                    muted_text(&clip_chars(&tooltip, 120)),
+                    json!({ "type": "box", "grow": true, "children": [] }),
+                    button(
+                        &format!("mcp_browse_template:{index}"),
+                        match locale {
+                            UiLocale::En => "Use",
+                            UiLocale::Zh => "使用",
+                        },
+                        false,
+                        true,
+                        true,
+                        &clip_chars(&tooltip, 480),
+                    )
+                ]
+            }));
+        }
+        if filtered_templates.len() > MAX_TEMPLATE_ROWS {
+            children.push(muted_text(&match locale {
+                UiLocale::En => format!("+{} more templates", filtered_templates.len() - MAX_TEMPLATE_ROWS),
+                UiLocale::Zh => format!("另有 {} 个模板未显示", filtered_templates.len() - MAX_TEMPLATE_ROWS),
+            }));
+        }
+
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                text_input(
+                    "mcp_prompt_arg:resource_uri",
+                    &clip_chars(&state.uri_input, 240),
+                    match locale {
+                        UiLocale::En => "Resource URI or template",
+                        UiLocale::Zh => "资源 URI 或模板",
+                    },
+                ),
+                button(
+                    "mcp_browse_read_uri",
+                    match locale {
+                        UiLocale::En => "Read",
+                        UiLocale::Zh => "读取",
+                    },
+                    false,
+                    true,
+                    true,
+                    match locale {
+                        UiLocale::En => "Read the entered resource URI",
+                        UiLocale::Zh => "读取输入的资源 URI",
+                    },
+                )
+            ]
+        }));
+
         let filtered_prompts = state.filtered_prompts();
         children.push(muted_text(&match locale {
             UiLocale::En => format!("Prompts ({})", filtered_prompts.len()),
@@ -200,6 +274,61 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
             }));
         }
 
+        if let Some(draft) = &state.prompt_draft {
+            let mut form_children = vec![
+                bold_text(&clip_chars(
+                    &match locale {
+                        UiLocale::En => format!("Prompt: {}/{}", draft.server, draft.prompt.name),
+                        UiLocale::Zh => format!("提示词：{}/{}", draft.server, draft.prompt.name),
+                    },
+                    200,
+                )),
+            ];
+            if !draft.prompt.description.trim().is_empty() {
+                form_children.push(muted_text(&clip_chars(&draft.prompt.description, 400)));
+            }
+            if let Some(err) = &state.prompt_error {
+                form_children.push(error_text(&clip_chars(err, 400)));
+            }
+            for (index, arg) in draft.args.iter().enumerate() {
+                let placeholder = if arg.required {
+                    format!("{}* — {}", arg.name, arg.description)
+                } else {
+                    format!("{} (optional) — {}", arg.name, arg.description)
+                };
+                form_children.push(text_input(
+                    &format!("mcp_prompt_arg:{index}"),
+                    &clip_chars(&arg.value, 240),
+                    &clip_chars(placeholder.trim_end_matches(" — "), 160),
+                ));
+            }
+            form_children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [button(
+                    "mcp_browse_prompt_insert",
+                    match locale {
+                        UiLocale::En => "Insert command",
+                        UiLocale::Zh => "插入命令",
+                    },
+                    true,
+                    false,
+                    true,
+                    match locale {
+                        UiLocale::En => "Insert the /mcp prompt command with these arguments",
+                        UiLocale::Zh => "将带参数的 /mcp 提示词命令插入输入框",
+                    },
+                )]
+            }));
+            children.push(json!({
+                "type": "box",
+                "style": "card",
+                "gap": 4,
+                "children": form_children
+            }));
+        }
+
         if let Some(text) = &state.detail_text {
             let total_chars = text.chars().count();
             let clipped: String = text.chars().take(MAX_DETAIL_CHARS).collect();
@@ -216,6 +345,19 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
             {
                 let line: String = chunk.iter().collect();
                 detail_children.push(json!({ "type": "text", "mono": true, "text": line }));
+            }
+            for image in &state.detail_images {
+                detail_children.push(muted_text(&format!(
+                    "[image] {}",
+                    clip_chars(&image.name, 100)
+                )));
+                if super::super::image_previews() {
+                    detail_children.push(crate::chat::page::images::image_preview_node(
+                        image,
+                        Some(160),
+                        locale,
+                    ));
+                }
             }
             if total_chars > MAX_DETAIL_CHARS {
                 detail_children.push(muted_text(match locale {
@@ -237,7 +379,8 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
                     UiLocale::Zh => "将当前预览的资源文本作为上下文附加到下一条对话消息",
                 },
             );
-            attach["disabled"] = json!(text.trim().is_empty());
+            attach["disabled"] =
+                json!(text.trim().is_empty() && state.detail_images.is_empty());
             detail_children.push(json!({
                 "type": "box",
                 "direction": "row",
@@ -263,6 +406,7 @@ pub(super) fn mcp_browser_section(state: &McpBrowserState, locale: UiLocale) -> 
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::mcp::{McpPrompt, McpPromptArg};
@@ -380,4 +524,233 @@ mod tests {
         assert!(text.contains("mcp_browse_attach"));
         assert!(text.contains("12,000"));
     }
+    #[test]
+    fn renders_templates_uri_input_prompt_form_and_detail_images() {
+        let mut state = McpBrowserState {
+            open: true,
+            uri_input: "mock://files/a.txt".into(),
+            ..Default::default()
+        };
+        state.resource_templates.push((
+            "mock".into(),
+            crate::mcp::McpResourceTemplate {
+                uri_template: "mock://files/{path}".into(),
+                name: "Mock file".into(),
+                description: "Read file".into(),
+                mime_type: "text/plain".into(),
+            },
+        ));
+        state.prompt_draft = Some(crate::chat::mcp_browse::McpPromptDraft {
+            server: "mock".into(),
+            prompt: McpPrompt {
+                name: "greet".into(),
+                description: "Greeting prompt".into(),
+                arguments: vec![McpPromptArg {
+                    name: "who".into(),
+                    description: "Who to greet".into(),
+                    required: true,
+                }],
+            },
+            args: vec![crate::chat::mcp_browse::McpPromptArgDraft {
+                name: "who".into(),
+                description: "Who to greet".into(),
+                required: true,
+                value: String::new(),
+            }],
+        });
+        state.prompt_error = Some("Missing required argument(s): who".into());
+        state.detail_title = Some("mock · logo".into());
+        state.detail_text = Some("image body".into());
+        let image_path = std::env::temp_dir().join(format!(
+            "winc_complete_mcp_ui_image_{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&image_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        state.detail_images.push(crate::chat::image::ImageAttachment {
+            path: image_path.to_string_lossy().replace('\\', "/"),
+            name: "logo.png".into(),
+        });
+
+        let view = mcp_browser_section(&state, UiLocale::En);
+        assert_limits(&view);
+        let text = view.to_string();
+        assert!(text.contains("mcp_browse_template:0"), "{text}");
+        assert!(text.contains("mock://files/{path}"), "{text}");
+        assert!(text.contains("\"id\":\"mcp_prompt_arg:resource_uri\""), "{text}");
+        assert!(text.contains("mcp_browse_read_uri"), "{text}");
+        assert!(text.contains("Prompt: mock/greet"), "{text}");
+        assert!(text.contains("\"id\":\"mcp_prompt_arg:0\""), "{text}");
+        assert!(text.contains("mcp_browse_prompt_insert"), "{text}");
+        assert!(text.contains("Missing required argument"));
+        assert!(text.contains("[image] logo.png"), "{text}");
+        let _ = std::fs::remove_file(&image_path);
+    }
+
+    #[test]
+    fn renders_server_extras_oauth_status_and_tool_toggles() {
+        let state = McpBrowserState::default();
+        assert!(mcp_server_extras_section(&[], &state, UiLocale::En)["children"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let servers = vec![McpServerView {
+            name: "remote".into(),
+            tools: 1,
+            prompts: 0,
+            transport: "http".into(),
+            endpoint: "https://example.com/mcp".into(),
+            enabled: true,
+            status: "connected".into(),
+            detail: String::new(),
+            tool_names: vec![("echo".into(), true), ("add".into(), false)],
+            oauth: true,
+            authorized: true,
+        }];
+        let view = mcp_server_extras_section(&servers, &state, UiLocale::Zh);
+        assert_limits(&view);
+        let text = view.to_string();
+        assert!(text.contains("MCP 服务器控制"), "{text}");
+        assert!(text.contains("OAuth：已授权"), "{text}");
+        assert!(text.contains("mcp_oauth_clear:0"), "{text}");
+        assert!(text.contains("mcp_tool_toggle:0:0"), "{text}");
+        assert!(text.contains("mcp_tool_toggle:0:1"), "{text}");
+        assert!(text.contains("禁用"), "{text}");
+        assert!(text.contains("启用"), "{text}");
+    }
+}
+
+/// Extra MCP server controls (per-tool toggles, OAuth status) rendered below the server list.
+/// Tool indices match `McpServerView.tool_names` order (stable `mcp_all_tools` order per server).
+pub(super) fn mcp_server_extras_section(
+    servers: &[McpServerView],
+    _state: &McpBrowserState,
+    locale: UiLocale,
+) -> Value {
+    if servers.is_empty() {
+        return json!({
+            "type": "box",
+            "id": "mcp_server_extras",
+            "children": []
+        });
+    }
+    let mut children = vec![bold_text(match locale {
+        UiLocale::En => "MCP server controls",
+        UiLocale::Zh => "MCP 服务器控制",
+    })];
+    for (server_idx, server) in servers.iter().take(20).enumerate() {
+        let mut header_children = vec![
+            bold_text(&clip_chars(&server.name, 60)),
+            muted_text(&clip_chars(
+                &format!("{} · {} tool(s)", server.transport, server.tools),
+                80,
+            )),
+        ];
+        if server.oauth {
+            header_children.push(muted_text(match (server.authorized, locale) {
+                (true, UiLocale::En) => "OAuth: Authorized",
+                (true, UiLocale::Zh) => "OAuth：已授权",
+                (false, UiLocale::En) => "OAuth: Not authorized",
+                (false, UiLocale::Zh) => "OAuth：未授权",
+            }));
+            header_children.push(json!({ "type": "box", "grow": true, "children": [] }));
+            header_children.push(button(
+                &format!("mcp_oauth_clear:{server_idx}"),
+                match locale {
+                    UiLocale::En => "Clear auth",
+                    UiLocale::Zh => "清除授权",
+                },
+                false,
+                true,
+                true,
+                &clip_chars(
+                    &match locale {
+                        UiLocale::En => format!("Clear cached OAuth token for {}", server.name),
+                        UiLocale::Zh => format!("清除 {} 的 OAuth 授权令牌", server.name),
+                    },
+                    480,
+                ),
+            ));
+        }
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": header_children
+        }));
+        for (tool_idx, (tool_name, enabled)) in
+            server.tool_names.iter().take(MAX_EXTRA_TOOLS).enumerate()
+        {
+            children.push(json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": [
+                    muted_text(&clip_chars(&format!("  {tool_name}"), 80)),
+                    json!({ "type": "box", "grow": true, "children": [] }),
+                    muted_text(if *enabled {
+                        match locale {
+                            UiLocale::En => "Enabled",
+                            UiLocale::Zh => "已启用",
+                        }
+                    } else {
+                        match locale {
+                            UiLocale::En => "Disabled",
+                            UiLocale::Zh => "已禁用",
+                        }
+                    }),
+                    button(
+                        &format!("mcp_tool_toggle:{server_idx}:{tool_idx}"),
+                        if *enabled {
+                            match locale {
+                                UiLocale::En => "Disable",
+                                UiLocale::Zh => "禁用",
+                            }
+                        } else {
+                            match locale {
+                                UiLocale::En => "Enable",
+                                UiLocale::Zh => "启用",
+                            }
+                        },
+                        false,
+                        true,
+                        true,
+                        &clip_chars(
+                            &format!("{} tool {} in {}", server.name, tool_name,
+                                if *enabled {
+                                    match locale {
+                                        UiLocale::En => "disable",
+                                        UiLocale::Zh => "禁用",
+                                    }
+                                } else {
+                                    match locale {
+                                        UiLocale::En => "enable",
+                                        UiLocale::Zh => "启用",
+                                    }
+                                }),
+                            480,
+                        ),
+                    )
+                ]
+            }));
+        }
+        if server.tool_names.len() > MAX_EXTRA_TOOLS {
+            children.push(muted_text(&match locale {
+                UiLocale::En => format!("+{} more tools", server.tool_names.len() - MAX_EXTRA_TOOLS),
+                UiLocale::Zh => format!("另有 {} 个工具未显示", server.tool_names.len() - MAX_EXTRA_TOOLS),
+            }));
+        }
+    }
+    if servers.len() > 20 {
+        children.push(muted_text(&match locale {
+            UiLocale::En => format!("+{} more servers", servers.len() - 20),
+            UiLocale::Zh => format!("另有 {} 个服务器未显示", servers.len() - 20),
+        }));
+    }
+    json!({
+        "type": "box",
+        "id": "mcp_server_extras",
+        "style": "card",
+        "gap": 4,
+        "children": children
+    })
 }

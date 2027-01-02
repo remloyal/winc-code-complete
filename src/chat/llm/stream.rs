@@ -189,6 +189,7 @@ pub(super) fn extract_chat_json(
             .unwrap_or(0);
         let out = val.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
         (prompt > 0 || out > 0).then_some(TokenUsage {
+            cache_write_tokens: 0,
             prompt_tokens: prompt,
             completion_tokens: out,
             cache_hit_tokens: 0,
@@ -221,6 +222,7 @@ pub(super) fn parse_usage(usage: Option<&Value>) -> Option<TokenUsage> {
         .and_then(Value::as_u64)
         .unwrap_or_else(|| prompt_tokens.saturating_sub(cache_hit_tokens));
     Some(TokenUsage {
+            cache_write_tokens: 0,
         prompt_tokens,
         completion_tokens,
         cache_hit_tokens,

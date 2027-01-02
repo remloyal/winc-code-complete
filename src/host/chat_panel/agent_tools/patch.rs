@@ -1,4 +1,4 @@
-use super::approval::upsert_edited_file;
+use super::approval::{editor_open_error, upsert_edited_file};
 use super::*;
 use crate::chat::EditedFileKind;
 
@@ -24,11 +24,25 @@ impl Engine {
             }
             Ok(())
         };
+        // Raw duplicate paths are rejected by the parser; also catch aliases like `./a.txt`
+        // that resolve to the same file so one section cannot delete and another update it.
+        let mut claimed_paths: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        let mut claim_path = |resolved: &std::path::Path| -> Result<(), String> {
+            if !claimed_paths.insert(resolved.to_path_buf()) {
+                return Err(format!(
+                    "duplicate file path in patch: {}",
+                    tools::display_rel(root, resolved)
+                ));
+            }
+            Ok(())
+        };
         for (input_path, action) in parsed {
             match action {
                 tools::PatchAction::Update { hunks, .. } => {
                     let resolved = tools::resolve_path(root, &input_path)?;
                     check_privacy(&resolved)?;
+                    claim_path(&resolved)?;
                     if !resolved.exists() {
                         return Err(
                             "file does not exist (use *** Add File: to create it).".to_owned()
@@ -46,6 +60,7 @@ impl Engine {
                 tools::PatchAction::Add { content, .. } => {
                     let resolved = tools::resolve_path(root, &input_path)?;
                     check_privacy(&resolved)?;
+                    claim_path(&resolved)?;
                     if resolved.exists() {
                         return Err(
                             "file already exists (use *** Update File: to modify it).".to_owned()
@@ -61,6 +76,7 @@ impl Engine {
                 tools::PatchAction::Delete { .. } => {
                     let resolved = tools::resolve_path(root, &input_path)?;
                     check_privacy(&resolved)?;
+                    claim_path(&resolved)?;
                     if !resolved.exists() {
                         return Err(format!(
                             "{} does not exist",
@@ -82,6 +98,7 @@ impl Engine {
                 tools::PatchAction::Move { path, to, hunks } => {
                     let from = tools::resolve_path(root, &path)?;
                     check_privacy(&from)?;
+                    claim_path(&from)?;
                     if !from.exists() {
                         return Err(format!(
                             "{} does not exist",
@@ -93,6 +110,7 @@ impl Engine {
                     }
                     let dest = tools::resolve_path(root, &to)?;
                     check_privacy(&dest)?;
+                    claim_path(&dest)?;
                     let from_display = tools::display_rel(root, &from);
                     let to_display = tools::display_rel(root, &dest);
                     if dest == from {
@@ -151,6 +169,10 @@ impl Engine {
         for action in direct {
             match action {
                 DirectPatchAction::Delete { path, display } => {
+                    if self.path_open_in_editor(&path) {
+                        messages.push(format!("Error: {}", editor_open_error(&display)));
+                        continue;
+                    }
                     // Read current text immediately before deleting so review Undo has a backup.
                     let before = match tools::read_file_text(&root, &path, &self.docs) {
                         Ok(text) => text,
@@ -161,7 +183,7 @@ impl Engine {
                             continue;
                         }
                     };
-                    match std::fs::remove_file(&path) {
+                    match tools::delete_to_trash(&path) {
                         Ok(()) => {
                             let abs = path.to_string_lossy().replace('\\', "/");
                             upsert_edited_file(
@@ -170,11 +192,13 @@ impl Engine {
                             );
                             self.send_line_marks_for_path(&abs, Vec::new());
                             messages.push(format!(
-                                "Deleted {display} (recorded in review; Undo restores it)"
+                                "Deleted {display} (moved to trash; recorded in review; Undo restores it)"
                             ));
                         }
                         Err(err) => {
-                            messages.push(format!("Error: failed to delete {display}: {err}"));
+                            messages.push(format!(
+                                "Error: could not move to trash: {err}"
+                            ));
                         }
                     }
                 }
@@ -185,6 +209,14 @@ impl Engine {
                     to_display,
                     content,
                 } => {
+                    if self.path_open_in_editor(&from) {
+                        messages.push(format!("Error: {}", editor_open_error(&from_display)));
+                        continue;
+                    }
+                    if self.path_open_in_editor(&to) {
+                        messages.push(format!("Error: {}", editor_open_error(&to_display)));
+                        continue;
+                    }
                     let from_before = match tools::read_file_text(&root, &from, &self.docs) {
                         Ok(text) => text,
                         Err(err) => {
@@ -236,8 +268,10 @@ impl Engine {
                                         );
                                     }
                                     Err(err) => {
-                                        // The rename already happened on disk; still record it so
-                                        // review Undo can move the file back.
+                                        // The rename already happened on disk; record the actual
+                                        // destination content so review Undo matches disk.
+                                        after_text = std::fs::read_to_string(&to)
+                                            .unwrap_or_else(|_| from_before.clone());
                                         line = format!(
                                             "Error: moved {from_display} -> {to_display} but failed to write edits: {err}"
                                         );

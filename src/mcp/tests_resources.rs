@@ -64,6 +64,15 @@ async fn spawn_resources_server() -> (String, Arc<Mutex<Vec<Value>>>, tokio::tas
                         })
                     }
                 }
+                "resources/templates/list" => json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "mem://files/{path}",
+                        "name": "Memory file",
+                        "description": "Read a virtual file",
+                        "mimeType": "text/plain"
+                    }]
+                }),
+                "resources/subscribe" | "resources/unsubscribe" => json!({}),
                 "resources/read" => {
                     let uri = message
                         .pointer("/params/uri")
@@ -88,6 +97,13 @@ async fn spawn_resources_server() -> (String, Arc<Mutex<Vec<Value>>>, tokio::tas
                             "contents": [{ "uri": uri, "text": "x".repeat(200_000) }]
                         }),
                         "mem://empty" => json!({ "contents": [] }),
+                        "mem://image" => json!({
+                            "contents": [{
+                                "uri": "mem://image",
+                                "mimeType": "image/png",
+                                "blob": crate::chat::image::base64_encode(b"\x89PNG\r\n\x1a\nimage-bytes")
+                            }]
+                        }),
                         _ => {
                             let err = json!({
                                 "jsonrpc": "2.0",
@@ -255,6 +271,83 @@ async fn read_resource_formats_text_blob_and_truncates() {
     assert!(err.contains("unknown uri mem://missing"), "{err}");
 
     assert!(connection.read_resource("   ").is_err());
+
+    connections[0].1.stop();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_resource_templates_and_read_resource_content_images() {
+    let (url, _seen, server) = spawn_resources_server().await;
+    let config = server_config(url);
+    let (connections, _) =
+        tokio::task::spawn_blocking(move || connect_servers(&[config], &std::env::temp_dir()))
+            .await
+            .unwrap();
+    let connection = connections[0].1.clone();
+
+    let templates = tokio::task::spawn_blocking({
+        let conn = connection.clone();
+        move || conn.list_resource_templates()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].uri_template, "mem://files/{path}");
+    assert_eq!(templates[0].name, "Memory file");
+    assert_eq!(templates[0].mime_type, "text/plain");
+
+    let content = tokio::task::spawn_blocking({
+        let conn = connection.clone();
+        move || conn.read_resource_content("mem://image")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(content.images.len(), 1);
+    assert_eq!(content.images[0].0, "image/png");
+    assert_eq!(content.images[0].1, b"\x89PNG\r\n\x1a\nimage-bytes");
+
+    let temp_cache = std::env::temp_dir().join(format!(
+        "winc_complete_mcp_image_cache_{}",
+        std::process::id()
+    ));
+    let old_cache = std::env::var_os("WINC_COMPLETE_IMAGE_CACHE");
+    std::env::set_var("WINC_COMPLETE_IMAGE_CACHE", &temp_cache);
+    let attachments = content.image_attachments();
+    match old_cache {
+        Some(value) => std::env::set_var("WINC_COMPLETE_IMAGE_CACHE", value),
+        None => std::env::remove_var("WINC_COMPLETE_IMAGE_CACHE"),
+    }
+    assert_eq!(attachments.len(), 1);
+    assert!(attachments[0].can_preview());
+    assert_eq!(attachments[0].mime().unwrap(), "image/png");
+    let _ = std::fs::remove_dir_all(&temp_cache);
+
+    let multi = tokio::task::spawn_blocking({
+        let conn = connection.clone();
+        move || conn.read_resource_content("mem://multi")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(multi.text.contains("[binary blob mimeType=application/octet-stream, 8 base64 chars]"));
+    assert!(multi.images.is_empty());
+    let sub = tokio::task::spawn_blocking({
+        let conn = connection.clone();
+        move || {
+            (
+                conn.subscribe_resource("mem://a"),
+                conn.unsubscribe_resource("mem://a"),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(sub.0.is_ok());
+    assert!(sub.1.is_ok());
+    assert!(connection.subscribe_resource(" ").is_err());
 
     connections[0].1.stop();
     server.abort();
