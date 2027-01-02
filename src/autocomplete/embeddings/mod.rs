@@ -1,7 +1,6 @@
 //! Self-contained workspace embeddings: chunking, batched embedding requests
 //! (OpenAI-compatible and Ollama), incremental disk cache, cosine search and
 //! context formatting for FIM / `@codebase` retrieval.
-#![allow(dead_code)]
 
 mod cache;
 mod client;

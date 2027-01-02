@@ -12,18 +12,21 @@ fn builds_acp_session_search_popup_and_filters() {
                 title: Some("Alpha Session".into()),
                 updated: Some("2026-01-03T00:00:00Z".into()),
                 cwd: "/work".into(),
+                archived: false,
             },
             AcpSessionView {
                 id: "beta-2".into(),
                 title: Some("Beta Session".into()),
                 updated: Some("2026-01-02T00:00:00Z".into()),
                 cwd: "/work".into(),
+                archived: false,
             },
             AcpSessionView {
                 id: "gamma-3".into(),
                 title: None,
                 updated: None,
                 cwd: "/work/other".into(),
+                archived: false,
             },
         ],
         can_load: true,
@@ -393,12 +396,14 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
                 title: Some("Session One".into()),
                 updated: Some("2026-12-31T10:00:00Z".into()),
                 cwd: "/w".into(),
+                archived: false,
             },
             AcpSessionView {
                 id: "s2".into(),
                 title: None,
                 updated: None,
                 cwd: "/w".into(),
+                archived: false,
             },
         ],
         auth_methods: vec![AcpAuthMethodView {
@@ -418,6 +423,13 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
             cost: Some("0.25 USD".into()),
         }),
         sessions_next: Some("cursor-2".into()),
+        can_options: false,
+        can_archive: false,
+        can_providers: false,
+        can_auth_status: false,
+        can_logout: false,
+        can_quota: false,
+        showing_archived: false,
     };
     let items = new_menu_items(Some(&menu), UiLocale::En);
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
@@ -486,6 +498,95 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
         .find(|item| item.label == "选择 ACP Agent…")
         .unwrap();
     assert_eq!(choose.action, NewMenuAction::ChooseAcpAgent);
+}
+
+#[test]
+fn builds_extended_acp_menu_items_and_archived_tags() {
+    let mut menu = AcpMenuView {
+        enabled: true,
+        current_agent: "mock".into(),
+        agent_mode: true,
+        session_id: Some("s1".into()),
+        sessions: vec![
+            AcpSessionView {
+                id: "s1".into(),
+                title: Some("Active Session".into()),
+                updated: None,
+                cwd: "/w".into(),
+                archived: false,
+            },
+            AcpSessionView {
+                id: "s2".into(),
+                title: Some("Old Session".into()),
+                updated: None,
+                cwd: "/w".into(),
+                archived: true,
+            },
+        ],
+        can_load: true,
+        can_resume: true,
+        can_list: true,
+        can_close: true,
+        can_delete: true,
+        can_fork: true,
+        can_options: true,
+        can_archive: true,
+        can_providers: true,
+        can_auth_status: true,
+        can_logout: true,
+        can_quota: true,
+        showing_archived: false,
+        ..Default::default()
+    };
+    let items = new_menu_items(Some(&menu), UiLocale::En);
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert!(labels.contains(&"ACP status…"), "{labels:?}");
+    assert!(labels.contains(&"Sign out of ACP agent"), "{labels:?}");
+    assert!(labels.contains(&"Configure ACP provider…"), "{labels:?}");
+    assert!(labels.contains(&"Disable ACP provider…"), "{labels:?}");
+    assert!(labels.contains(&"ACP session options…"), "{labels:?}");
+    assert!(labels.contains(&"Show archived ACP sessions"), "{labels:?}");
+    assert!(labels.contains(&"Archive current ACP session"), "{labels:?}");
+    assert!(labels.contains(&"Old Session (archived)"), "{labels:?}");
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpStatus));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpLogout));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpConfigureProvider));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpDisableProvider));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpSessionOptions));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpToggleArchivedSessions));
+    assert!(items
+        .iter()
+        .any(|item| item.action == NewMenuAction::AcpArchiveSession));
+
+    menu.showing_archived = true;
+    let items = new_menu_items(Some(&menu), UiLocale::En);
+    assert!(items
+        .iter()
+        .any(|item| item.label == "Hide archived ACP sessions"));
+    assert!(items
+        .iter()
+        .any(|item| item.label == "Old Session (archived)"));
+
+    let picker = AcpSessionPickerState { query: String::new() };
+    let picker_text = acp_session_list_node(&menu, &picker, UiLocale::En).to_string();
+    assert!(picker_text.contains("Old Session (archived)"), "{picker_text}");
+    let zh_items = new_menu_items(Some(&menu), UiLocale::Zh);
+    assert!(zh_items
+        .iter()
+        .any(|item| item.label == "隐藏已归档 ACP 会话"));
+    assert!(zh_items.iter().any(|item| item.label == "Old Session（已归档）"));
 }
 
 

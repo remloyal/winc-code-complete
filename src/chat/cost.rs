@@ -268,7 +268,7 @@ pub fn context_usage(model: &str, override_tokens: u64, used_tokens: u64) -> Con
 }
 
 /// Computes context usage; percent is rounded and clamped to 0..=100.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn context_status(model: &str, used_tokens: u64) -> ContextStatus {
     context_usage(model, 0, used_tokens)
 }

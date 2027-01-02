@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::subagent::SYNTHETIC_WRITE_CALL_PREFIX;
 use crate::host::agent_backend::ApprovalAction;
 
 impl Engine {
@@ -153,7 +154,12 @@ impl Engine {
                 continue;
             }
             log_debug!("agent tool call: {} id={}", call.name, call.id);
-            if (tools::needs_approval(&call.name) || mcp_tool.is_some())
+            let subagent_workspace = call.name == "spawn_subagent"
+                && args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("workspace"));
+            if (tools::needs_approval(&call.name) || mcp_tool.is_some() || subagent_workspace)
                 && !self.chat.agent_always_allow.contains(&call.name)
                 && !self
                     .config
@@ -185,9 +191,9 @@ impl Engine {
                 self.execute_parallel_read_tool(call, args);
                 continue;
             }
-            // Multiple delegate_to_acp calls in one model batch run concurrently; other
-            // side-effecting tools wait until all in-flight work has completed.
-            if call.name == "delegate_to_acp" {
+            // Multiple delegate_to_acp / spawn_subagent calls in one model batch run
+            // concurrently; other side-effecting tools wait until all in-flight work completes.
+            if call.name == "delegate_to_acp" || call.name == "spawn_subagent" {
                 self.chat.pending_tool_calls.pop_front();
                 self.chat.agent_in_flight.insert(call.id.clone());
                 self.execute_tool_call(call, args);
@@ -528,6 +534,20 @@ impl Engine {
                 }
                 UiLocale::Zh => "下一处编辑已暂存——请查看差异并选择保留或撤销。".to_owned(),
             });
+        }
+        if call_id.starts_with(SYNTHETIC_WRITE_CALL_PREFIX) {
+            let pending = self
+                .chat
+                .subagent_handles
+                .iter_mut()
+                .find_map(|handle| handle.pending_tool_replies.remove(call_id));
+            if let Some((sub_call_id, reply)) = pending {
+                let _ = reply.send((sub_call_id, result));
+            }
+            if self.chat.open {
+                self.render_chat_full();
+            }
+            return;
         }
         if !self.is_current_tool_call(seq, call_id) {
             self.render_chat_full();

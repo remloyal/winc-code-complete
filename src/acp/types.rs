@@ -170,6 +170,18 @@ pub struct Capabilities {
     pub system_prompt: bool,
     /// `sessionCapabilities.systemPrompt.mode.override` is supported.
     pub system_prompt_override: bool,
+    /// `sessionCapabilities.options`: `session/options` is available.
+    pub options: bool,
+    /// `sessionCapabilities.archive`: `session/archive`/`unarchive` and archived listing.
+    pub archive: bool,
+    /// `agentCapabilities.providers`: provider configuration methods are available.
+    pub providers: bool,
+    /// `agentCapabilities.auth.status`: `auth/status` is available.
+    pub auth_status: bool,
+    /// `agentCapabilities.auth.logout`: `logout` is available.
+    pub auth_logout: bool,
+    /// `agentCapabilities.quota`: `quota/status` is available.
+    pub quota: bool,
 }
 
 /// A sign-in method of an `initialize` result.
@@ -184,6 +196,104 @@ pub struct AuthMethod {
     pub args: Vec<String>,
     /// Extra environment variables merged into the agent invocation for terminal sign-in.
     pub env: Vec<(String, String)>,
+}
+
+/// One account entry reported by `auth/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthAccountInfo {
+    pub label: String,
+    pub description: Option<String>,
+    pub active: bool,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub organization: Option<String>,
+}
+
+/// Result of `auth/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthStatus {
+    pub state: String,
+    pub accounts: Vec<AuthAccountInfo>,
+}
+
+/// One meter of a `quota/status` pool.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuotaMeter {
+    pub meter_id: String,
+    pub label: Option<String>,
+    pub unit: Option<String>,
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    pub remaining: Option<f64>,
+    pub percent: Option<f64>,
+    pub status: Option<String>,
+    pub reset_at: Option<String>,
+}
+
+/// One quota pool reported by `quota/status`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuotaPool {
+    pub pool_id: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub state: Option<String>,
+    pub meters: Vec<QuotaMeter>,
+}
+
+/// Result of `quota/status` and `quota/status_update`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuotaStatus {
+    pub pools: Vec<QuotaPool>,
+}
+
+/// Current provider configuration (`providers/list` `ProviderCurrentConfig`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderCurrentConfig {
+    pub api_type: Option<String>,
+    pub base_url: Option<String>,
+    /// Headers as key/value pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+/// One provider reported by `providers/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub provider_id: String,
+    pub supported: Vec<String>,
+    pub required: bool,
+    /// Optional explicit enabled flag when the agent reports one.
+    pub enabled: Option<bool>,
+    pub current: Option<ProviderCurrentConfig>,
+}
+
+impl ProviderInfo {
+    /// Whether the provider is currently enabled (configured unless reported otherwise).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(self.current.is_some())
+    }
+}
+
+/// Result of `session/options`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub modes: Option<SessionModes>,
+    pub config_options: Vec<ConfigOption>,
+}
+
+/// What a `providers/list` background request is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderListPurpose {
+    Configure,
+    Disable,
+    RefreshCache,
+}
+
+/// Which provider mutation succeeded or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderChange {
+    Set,
+    Disable,
 }
 
 /// One selectable mode of a session.
@@ -245,6 +355,7 @@ pub struct ListedSession {
     pub cwd: String,
     pub title: Option<String>,
     pub updated: Option<String>,
+    pub archived: bool,
 }
 
 /// Token usage and optional cost reported by a `usage_update` notification.
@@ -317,7 +428,6 @@ pub enum Update {
 }
 
 /// The kind of an active client request, used to apply its result.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlKind {
     SetMode(String),
@@ -326,9 +436,6 @@ pub enum ControlKind {
         value: Value,
     },
     Authenticate(String),
-    List {
-        cwd: String,
-    },
     Load {
         session_id: String,
         cwd: String,
@@ -406,9 +513,40 @@ pub enum AcpEvent {
         kind: ControlKind,
         result: Result<Value, AcpError>,
     },
-    #[allow(dead_code)]
     ListDone {
         result: Result<(Vec<ListedSession>, Option<String>), AcpError>,
         append: bool,
+        quiet: bool,
+    },
+    /// Combined result of the status menu queries (`auth/status`, `quota/status`, `providers/list`).
+    StatusDone {
+        auth: Option<Result<Value, AcpError>>,
+        quota: Option<Result<Value, AcpError>>,
+        providers: Option<Result<Value, AcpError>>,
+    },
+    ProvidersListed {
+        purpose: ProviderListPurpose,
+        result: Result<Value, AcpError>,
+    },
+    ProviderChanged {
+        action: ProviderChange,
+        provider_id: String,
+        result: Result<Value, AcpError>,
+    },
+    LogoutDone {
+        result: Result<Value, AcpError>,
+    },
+    SessionOptionsDone {
+        result: Result<Value, AcpError>,
+    },
+    ArchiveDone {
+        session_id: String,
+        result: Result<Value, AcpError>,
+    },
+    UnarchiveDone {
+        session_id: String,
+        cwd: String,
+        load: bool,
+        result: Result<Value, AcpError>,
     },
 }

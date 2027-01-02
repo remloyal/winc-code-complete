@@ -11,6 +11,7 @@ use crate::privacy::SensitiveMatcher;
 
 pub const SERVER_NAME: &str = "winc";
 pub const ACP_SERVER_ID: &str = "winc-workspace";
+pub const DISABLED_TOOL_MESSAGE: &str = "Tool disabled in Winc Complete settings";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_RESULT: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -35,10 +36,13 @@ fn cut(text: &str) -> String {
     format!("{shown}\n[Cut after {} lines]", shown.lines().count())
 }
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Option<(PathBuf, Vec<PathBuf>)> {
+fn parse_args(
+    args: impl IntoIterator<Item = String>,
+) -> Option<(PathBuf, Vec<PathBuf>, Vec<String>)> {
     let mut iter = args.into_iter();
     let mut root = None;
     let mut extra = Vec::new();
+    let mut disabled = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--mcp-workspace" => root = iter.next().map(PathBuf::from),
@@ -47,21 +51,59 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Option<(PathBuf, Vec<Pa
                     extra.push(PathBuf::from(dir));
                 }
             }
+            "--disabled-tool" => {
+                if let Some(name) = iter.next() {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        disabled.push(name.to_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
-    root.map(|root| (root, extra))
+    root.map(|root| (root, extra, disabled))
+}
+
+fn disabled_from_env() -> Vec<String> {
+    let Some(raw) = std::env::var_os("WINC_MCP_DISABLED_TOOLS").filter(|value| !value.is_empty())
+    else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw.to_string_lossy())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn merge_disabled(args: Vec<String>, env: Vec<String>) -> Vec<String> {
+    let mut out = args;
+    for name in env {
+        if !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 pub fn run_from_args(args: impl IntoIterator<Item = String>) {
-    let Some((root, extra)) = parse_args(args) else {
-        eprintln!("usage: winc-complete --mcp-workspace <root> [--allow-dir <dir>]...");
+    let Some((root, extra, disabled)) = parse_args(args) else {
+        eprintln!(
+            "usage: winc-complete --mcp-workspace <root> [--allow-dir <dir>]... [--disabled-tool <name>]..."
+        );
         std::process::exit(2);
     };
+    let disabled = merge_disabled(disabled, disabled_from_env());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let _ = serve(stdin.lock(), &mut out, &root, &extra);
+    if disabled.is_empty() {
+        let _ = serve(stdin.lock(), &mut out, &root, &extra);
+    } else {
+        let _ = serve_with_disabled(stdin.lock(), &mut out, &root, &extra, &disabled);
+    }
 }
 
 fn roots(root: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
@@ -336,11 +378,26 @@ fn tools() -> Value {
     ])
 }
 
+fn tools_filtered(disabled: &[String]) -> Value {
+    let mut tools = tools();
+    if !disabled.is_empty() {
+        if let Some(items) = tools.as_array_mut() {
+            items.retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_none_or(|name| !disabled.iter().any(|off| off == name))
+            });
+        }
+    }
+    tools
+}
+
 fn answer(
     roots: &[PathBuf],
     matcher: &SensitiveMatcher,
     method: Option<&str>,
     params: &Value,
+    disabled: &[String],
 ) -> Value {
     let error = |code: i64, text: &str| json!({ "error": { "code": code, "message": text } });
     let result = match method {
@@ -354,9 +411,19 @@ fn answer(
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") }
         }),
         Some("ping") => json!({}),
-        Some("tools/list") => json!({ "tools": tools() }),
+        Some("tools/list") => json!({ "tools": tools_filtered(disabled) }),
         Some("tools/call") => {
             let arguments = &params["arguments"];
+            if let Some(name) = params["name"].as_str() {
+                if disabled.iter().any(|off| off == name) {
+                    return json!({
+                        "result": {
+                            "content": [{ "type": "text", "text": DISABLED_TOOL_MESSAGE }],
+                            "isError": true
+                        }
+                    });
+                }
+            }
             let done = match params["name"].as_str() {
                 Some("read_file") => read_file(roots, matcher, arguments),
                 Some("list_directory") => list_directory(roots, matcher, arguments),
@@ -377,24 +444,47 @@ fn answer(
 }
 
 /// Handles one MCP request in-process using the same workspace bounds, privacy filtering and
-/// read-only tools as the stdio server. Returns `{ "result": ... }` or `{ "error": {...} }`.
+/// read-only tools as the stdio server, honoring stored per-tool disables for the `winc` server.
+/// Returns `{ "result": ... }` or `{ "error": {...} }`.
 pub fn handle_inner_request(
     root: &Path,
     extra: &[PathBuf],
     method: &str,
     params: &Value,
 ) -> Value {
+    let disabled = crate::mcp::disabled_tool_names(SERVER_NAME, None);
+    handle_inner_request_with_disabled(root, extra, method, params, &disabled)
+}
+
+/// Like [`handle_inner_request`] with an explicit disabled tool name list.
+pub fn handle_inner_request_with_disabled(
+    root: &Path,
+    extra: &[PathBuf],
+    method: &str,
+    params: &Value,
+    disabled: &[String],
+) -> Value {
     let roots = roots(root, extra);
     let mut matcher = SensitiveMatcher::new();
     matcher.set_workspace_root(roots.first().cloned());
-    answer(&roots, &matcher, Some(method), params)
+    answer(&roots, &matcher, Some(method), params, disabled)
 }
 
 pub fn serve<R: BufRead, W: Write>(
     reader: R,
+    writer: W,
+    root: &Path,
+    extra: &[PathBuf],
+) -> std::io::Result<()> {
+    serve_with_disabled(reader, writer, root, extra, &[])
+}
+
+pub fn serve_with_disabled<R: BufRead, W: Write>(
+    reader: R,
     mut writer: W,
     root: &Path,
     extra: &[PathBuf],
+    disabled: &[String],
 ) -> std::io::Result<()> {
     let roots = roots(root, extra);
     let mut matcher = SensitiveMatcher::new();
@@ -416,6 +506,7 @@ pub fn serve<R: BufRead, W: Write>(
             &matcher,
             message["method"].as_str(),
             &message["params"],
+            disabled,
         );
         reply["jsonrpc"] = json!("2.0");
         reply["id"] = id;
@@ -578,5 +669,103 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&extra);
+    }
+
+    #[test]
+    fn disabled_tools_are_hidden_and_rejected_in_stdio_and_inner_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_ws_mcp_disabled_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let disabled = vec!["read_file".to_owned()];
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            call_tool("read_file", json!({"path": "src/main.rs"})),
+            call_tool("list_directory", json!({})),
+        ];
+        let input: String = requests.iter().map(|request| format!("{request}\n")).collect();
+        let mut output = Vec::new();
+        serve_with_disabled(Cursor::new(input), &mut output, &dir, &[], &disabled).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let names: Vec<&str> = replies[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["list_directory", "search_files", "list_workspace_folders"]);
+        assert_eq!(replies[1]["result"]["isError"], true, "{:?}", replies[1]);
+        assert_eq!(replies[1]["result"]["content"][0]["text"], DISABLED_TOOL_MESSAGE);
+        assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
+
+        let list = handle_inner_request_with_disabled(
+            &dir,
+            &[],
+            "tools/list",
+            &json!({}),
+            &disabled,
+        );
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        assert!(!list.to_string().contains("\"name\":\"read_file\""));
+        let rejected = handle_inner_request_with_disabled(
+            &dir,
+            &[],
+            "tools/call",
+            &json!({ "name": "read_file", "arguments": { "path": "src/main.rs" } }),
+            &disabled,
+        );
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+        assert_eq!(rejected["result"]["content"][0]["text"], DISABLED_TOOL_MESSAGE);
+        let allowed = handle_inner_request_with_disabled(
+            &dir,
+            &[],
+            "tools/call",
+            &json!({ "name": "list_directory", "arguments": {} }),
+            &disabled,
+        );
+        assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_disabled_tool_args_and_env_union() {
+        let parsed = parse_args(
+            [
+                "--mcp-workspace",
+                "/tmp/root",
+                "--disabled-tool",
+                "alpha",
+                "--allow-dir",
+                "/tmp/extra",
+                "--disabled-tool",
+                " beta ",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(parsed.0, PathBuf::from("/tmp/root"));
+        assert_eq!(parsed.1, vec![PathBuf::from("/tmp/extra")]);
+        assert_eq!(parsed.2, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        let old = std::env::var_os("WINC_MCP_DISABLED_TOOLS");
+        std::env::set_var("WINC_MCP_DISABLED_TOOLS", r#"["beta"," gamma ",""]"#);
+        let from_env = disabled_from_env();
+        std::env::set_var("WINC_MCP_DISABLED_TOOLS", "not json");
+        assert!(disabled_from_env().is_empty());
+        match old {
+            Some(value) => std::env::set_var("WINC_MCP_DISABLED_TOOLS", value),
+            None => std::env::remove_var("WINC_MCP_DISABLED_TOOLS"),
+        }
+        let merged = merge_disabled(vec!["alpha".to_owned()], from_env);
+        assert_eq!(merged, vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]);
     }
 }

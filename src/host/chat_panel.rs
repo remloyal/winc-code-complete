@@ -249,6 +249,11 @@ fn parse_mcp_prompt_arguments(rest: &str, prompt: &crate::mcp::McpPrompt) -> Mcp
     }
 }
 
+type SubagentMcpTools = Vec<(
+    crate::mcp::McpTool,
+    std::sync::Arc<crate::mcp::McpConnection>,
+)>;
+
 struct SubagentProgress {
     tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
     tab_id: u64,
@@ -271,29 +276,96 @@ impl SubagentProgress {
     }
 }
 
+struct SubagentToolBridge {
+    tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
+    tab_id: u64,
+    seq: u64,
+    parent_call_id: String,
+}
+
+impl SubagentToolBridge {
+    async fn request(&self, name: &str, arguments: &str, sub_call_id: &str) -> String {
+        let (reply, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        let _ = self.tx.send(WorkerEvent::AgentSubagentToolRequest {
+            tab_id: self.tab_id,
+            seq: self.seq,
+            parent_call_id: self.parent_call_id.clone(),
+            sub_call_id: sub_call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+            reply,
+        });
+        match tokio::time::timeout(Duration::from_secs(120), reply_rx.recv()).await {
+            Ok(Some((_id, text))) => text,
+            Ok(None) => "Error: subagent workspace tool cancelled.".to_owned(),
+            Err(_) => "Error: subagent workspace tool timed out.".to_owned(),
+        }
+    }
+}
+
 struct SubagentLoopOutcome {
     result: Result<String, String>,
     /// Updated conversation history excluding the system message.
     messages: Vec<ChatMessage>,
 }
 
-fn subagent_tool_step(name: &str, arguments: &str) -> String {
+fn subagent_tool_step(name: &str, arguments: &str, workspace: bool) -> String {
+    if name.starts_with("mcp__") {
+        return format!("MCP {name}");
+    }
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
     let detail = match name {
-        "read_file" | "list_dir" | "grep_search" | "file_glob" => args
-            .get("path")
+        "read_file" | "list_dir" | "edit_file" | "create_file" | "delete_file" | "move_file" => {
+            args.get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        }
+        "grep_search" | "file_glob" => args
+            .get("pattern")
             .and_then(Value::as_str)
-            .or_else(|| args.get("pattern").and_then(Value::as_str))
             .unwrap_or("")
-            .trim(),
-        _ => "",
+            .trim()
+            .to_owned(),
+        _ => String::new(),
     };
-    let detail = crate::chat::subagent::clip_chars(detail, 180);
-    if detail.is_empty() {
-        name.to_owned()
+    let detail = crate::chat::subagent::clip_chars(&detail, 180);
+    let prefix = if workspace && crate::chat::subagent::SUBAGENT_WORKSPACE_TOOLS.contains(&name) {
+        "write "
     } else {
-        format!("{name} {detail}")
+        ""
+    };
+    if detail.is_empty() {
+        format!("{prefix}{name}")
+    } else {
+        format!("{prefix}{name} {detail}")
     }
+}
+
+fn subagent_tool_schemas(workspace: bool, mcp_tools: &SubagentMcpTools) -> Value {
+    if !workspace {
+        return tools::read_only_tool_schemas();
+    }
+    let mut names: Vec<&str> = crate::chat::subagent::SUBAGENT_READ_ONLY_TOOLS.to_vec();
+    names.extend_from_slice(crate::chat::subagent::SUBAGENT_WORKSPACE_TOOLS);
+    let mut schemas: Vec<Value> = tools::tool_schemas()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| names.contains(&name))
+        })
+        .cloned()
+        .collect();
+    if workspace {
+        for (tool, _) in mcp_tools {
+            schemas.push(crate::mcp::tool_schema(tool));
+        }
+    }
+    json!(schemas)
 }
 
 fn subagent_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -313,6 +385,10 @@ async fn run_subagent_loop(
     reasoning_effort: Option<String>,
     workspace_root: Option<std::path::PathBuf>,
     history: Vec<ChatMessage>,
+    role: Option<String>,
+    workspace: bool,
+    mcp_tools: SubagentMcpTools,
+    bridge: SubagentToolBridge,
     progress: &SubagentProgress,
 ) -> SubagentLoopOutcome {
     let Some(root) = workspace_root else {
@@ -321,7 +397,16 @@ async fn run_subagent_loop(
             messages: crate::chat::subagent::bound_subagent_history(history),
         };
     };
-    let system = tools::subagent_system_prompt(Some(&root));
+    let mut system = tools::subagent_system_prompt(Some(&root));
+    system.push_str("\n\n");
+    system.push_str(&crate::chat::subagent::subagent_role_instruction(
+        role.as_deref().unwrap_or(""),
+    ));
+    if workspace {
+        system.push_str(
+            "\nWorkspace mode is enabled: you may use edit_file, create_file, delete_file, move_file and enabled MCP tools; changes are recorded in the parent review card.",
+        );
+    }
     let mut messages = vec![ChatMessage::new("system", system)];
     messages.extend(
         history
@@ -329,7 +414,7 @@ async fn run_subagent_loop(
             .filter(|message| message.role != "system"),
     );
     messages.push(ChatMessage::new("user", task));
-    let schemas = tools::read_only_tool_schemas();
+    let schemas = subagent_tool_schemas(workspace, &mcp_tools);
     let mut sensitive = crate::privacy::SensitiveMatcher::new();
     sensitive.set_workspace_root(Some(root.clone()));
     let docs = crate::host::documents::DocumentStore::default();
@@ -380,17 +465,21 @@ async fn run_subagent_loop(
             step_no += 1;
             progress.step(&format!(
                 "step {step_no}: {}",
-                subagent_tool_step(&call.name, &call.arguments)
+                subagent_tool_step(&call.name, &call.arguments, workspace)
             ));
-            let result = if !matches!(
-                call.name.as_str(),
-                "read_file" | "list_dir" | "grep_search" | "file_glob"
-            ) {
-                format!(
-                    "Error: tool {} is not allowed in read-only subagent",
-                    call.name
-                )
+            let read_only =
+                crate::chat::subagent::SUBAGENT_READ_ONLY_TOOLS.contains(&call.name.as_str());
+            let write_tool = workspace
+                && crate::chat::subagent::SUBAGENT_WORKSPACE_TOOLS.contains(&call.name.as_str());
+            let mcp_match = if workspace {
+                mcp_tools
+                    .iter()
+                    .find(|(tool, _)| tool.exposed_name == call.name)
+                    .cloned()
             } else {
+                None
+            };
+            let result = if read_only {
                 let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                 if !args.is_object() {
                     "Error: invalid tool arguments: expected a JSON object.".to_owned()
@@ -400,6 +489,34 @@ async fn run_subagent_loop(
                         Err(err) => format!("Error: {err}"),
                     }
                 }
+            } else if write_tool {
+                bridge.request(&call.name, &call.arguments, &call.id).await
+            } else if let Some((tool, connection)) = mcp_match {
+                log_debug!("subagent mcp tool call: {} ({})", call.name, tool.server);
+                let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                if !args.is_object() {
+                    "Error: invalid tool arguments: expected a JSON object.".to_owned()
+                } else {
+                    let original_name = tool.original_name.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        connection.call_tool(&original_name, args)
+                    })
+                    .await
+                    {
+                        Ok(Ok(value)) => match crate::mcp::format_tool_result(&value) {
+                            Ok(text) => text,
+                            Err(err) => format!("Error: {err}"),
+                        },
+                        Ok(Err(err)) => format!("Error: {err}"),
+                        Err(err) => format!("Error: MCP tool task failed: {err}"),
+                    }
+                }
+            } else {
+                let mode_label = if workspace { "workspace" } else { "read-only" };
+                format!(
+                    "Error: tool {} is not allowed in {mode_label} subagent",
+                    call.name
+                )
             };
             let clipped = tools::truncate_output(&result, tools::MAX_TOOL_RESULT_CHARS);
             if clipped.starts_with("Error:") {

@@ -1,0 +1,54 @@
+use crate::autocomplete::generate::TokenUsage;
+use crate::i18n::UiLocale;
+
+pub(super) fn has_usage(usage: &TokenUsage) -> bool {
+    usage.prompt_tokens
+        + usage.completion_tokens
+        + usage.cache_hit_tokens
+        + usage.cache_miss_tokens
+        + usage.cache_write_tokens
+        > 0
+}
+
+/// Per-message token usage line shown under an assistant reply.
+pub(super) fn usage_label(usage: &TokenUsage, locale: UiLocale) -> String {
+    let base = match locale {
+        UiLocale::En => format!(
+            "Tokens: {} in / {} out",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+        UiLocale::Zh => format!(
+            "Token：输入 {} / 输出 {}",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+    };
+    let has_cache = usage.cache_hit_tokens
+        + usage.cache_miss_tokens
+        + usage.cache_write_tokens
+        > 0;
+    if !has_cache {
+        return base;
+    }
+    match locale {
+        UiLocale::En => {
+            let mut line = format!(
+                "{base} · cache {} hit / {} miss",
+                usage.cache_hit_tokens, usage.cache_miss_tokens
+            );
+            if usage.cache_write_tokens > 0 {
+                line.push_str(&format!(" / {} write", usage.cache_write_tokens));
+            }
+            line
+        }
+        UiLocale::Zh => {
+            let mut line = format!(
+                "{base} · 缓存命中 {} / 未命中 {}",
+                usage.cache_hit_tokens, usage.cache_miss_tokens
+            );
+            if usage.cache_write_tokens > 0 {
+                line.push_str(&format!(" / 写入 {}", usage.cache_write_tokens));
+            }
+            line
+        }
+    }
+}

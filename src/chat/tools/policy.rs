@@ -100,7 +100,18 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
         ),
         "send_editor_keys" => format!("keys {:?}", clip_preview(&str_arg(args, "keys"), 80)),
         "search_codebase" => format!("codebase {:?}", clip_preview(&str_arg(args, "query"), 120)),
-        "spawn_subagent" => format!("subagent {:?}", clip_preview(&str_arg(args, "task"), 120)),
+        "spawn_subagent" => {
+            let task = clip_preview(&str_arg(args, "task"), 120);
+            let workspace = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("workspace"));
+            if workspace {
+                format!("workspace subagent {task:?}")
+            } else {
+                format!("subagent {task:?}")
+            }
+        }
         "delegate_to_acp" => {
             let agent = str_arg(args, "agent");
             let role = str_arg(args, "role");
@@ -190,6 +201,49 @@ pub fn approval_details(name: &str, args: &Value) -> String {
             "Send keys to the active editor (requires Vim mode): {}",
             str_arg(args, "keys")
         ),
+        "spawn_subagent" => {
+            let mode = str_arg(args, "mode");
+            let workspace = mode.trim().eq_ignore_ascii_case("workspace");
+            let mut out = format!(
+                "Run a {} subagent.\n--- task\n{}",
+                if workspace {
+                    "workspace"
+                } else {
+                    "read-only research"
+                },
+                preview_block(&str_arg(args, "task"), 40, 1400)
+            );
+            out.push_str(&format!(
+                "\nmode: {}",
+                if workspace { "workspace" } else { "read_only" }
+            ));
+            let role = str_arg(args, "role");
+            let role = role.trim();
+            out.push_str(&format!(
+                "\nrole: {}",
+                if role.is_empty() {
+                    "explorer (default)".to_owned()
+                } else {
+                    clip_preview(role, 80)
+                }
+            ));
+            let model = str_arg(args, "model");
+            let model = model.trim();
+            if !model.is_empty() {
+                out.push_str(&format!("\nmodel: {}", clip_preview(model, 100)));
+            }
+            let session = str_arg(args, "session");
+            let session = session.trim();
+            if !session.is_empty() {
+                out.push_str(&format!("\nsession: {}", clip_preview(session, 80)));
+            }
+            if workspace {
+                out.push_str(
+                    "\nWarning: this workspace subagent can edit, create, delete and move workspace files and call enabled MCP tools without further per-action approval cards; changes are recorded in the review card.",
+                );
+            }
+            out
+        }
         "delegate_to_acp" => {
             let agent = str_arg(args, "agent");
             let role = str_arg(args, "role");

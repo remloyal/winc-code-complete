@@ -510,7 +510,7 @@ pub fn launch_for_program(
     })
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 fn quote_cmd_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_owned();

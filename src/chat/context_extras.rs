@@ -1,5 +1,4 @@
 //! Extra chat context sources: recent terminal output ring buffer and OS clipboard.
-#![allow(dead_code)]
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -47,10 +46,7 @@ impl TerminalHistory {
         self.push(label, output);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.entries.clear();
     }

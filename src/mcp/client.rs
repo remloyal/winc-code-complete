@@ -1,4 +1,5 @@
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -501,7 +502,7 @@ impl McpConnection {
     /// Reads an MCP resource (`resources/read`) and formats its text contents for display.
     /// Binary `blob` items are summarized by MIME type and base64 length; output is capped
     /// at 128 KiB.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn read_resource(&self, uri: &str) -> Result<String, String> {
         let uri = uri.trim();
         if uri.is_empty() {
@@ -533,7 +534,7 @@ impl McpConnection {
     }
 
     /// Best-effort cancellation of a resource subscription.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn unsubscribe_resource(&self, uri: &str) -> Result<(), String> {
         let uri = uri.trim();
         if uri.is_empty() {
@@ -590,7 +591,7 @@ impl McpConnection {
 
     /// Requests all pages of `tools/list` and clears the pending `list_changed` flag on
     /// success. Use [`refresh_server_tools`] to obtain a rebuilt [`McpTool`] list.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn refresh_tools(&self) -> Result<(), String> {
         let _ = self.take_tools_changed();
         match fetch_server_tools(self, HANDSHAKE_TIMEOUT) {
@@ -602,6 +603,7 @@ impl McpConnection {
         }
     }
 
+    #[cfg(test)]
     fn mark_tools_changed(&self) {
         match self {
             Self::Stdio(conn) => conn.changes.tools.store(true, Ordering::Release),
@@ -610,7 +612,7 @@ impl McpConnection {
         }
     }
 
-    fn capabilities(&self) -> Value {
+    pub(super) fn capabilities(&self) -> Value {
         match self {
             Self::Stdio(conn) => conn
                 .capabilities
@@ -675,15 +677,6 @@ pub fn connect_servers_report(
     (connections, tools, failures)
 }
 
-/// Connects one server fresh to check whether it works and return its tool names.
-#[allow(dead_code)]
-pub fn check_server(config: &McpServerConfig, cwd: &Path) -> Result<Vec<String>, String> {
-    let (connection, tools) = reconnect(config, cwd)?;
-    let names: Vec<String> = tools.into_iter().map(|tool| tool.original_name).collect();
-    connection.stop();
-    Ok(names)
-}
-
 /// Connects to each configured server, runs initialize + tools/list, and returns live
 /// connections plus the flattened MCP tool list. Failed servers are skipped with a warning.
 #[cfg(test)]
@@ -712,7 +705,7 @@ pub fn reconnect(
 /// list, including synthetic resource/prompt tools when the server advertised them. The
 /// pending `tools/list_changed` flag is consumed on success; poll
 /// [`McpConnection::take_tools_changed`] and call this to hot-refresh tools.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn refresh_server_tools(
     config: &McpServerConfig,
     connection: &McpConnection,
@@ -746,10 +739,10 @@ fn connect_one(
     Ok((connection, raw))
 }
 
-fn connect_inner(
+fn connect_handshake(
     config: &McpServerConfig,
     cwd: &str,
-) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
+) -> Result<(Arc<McpConnection>, Value), String> {
     let connection = if let Some(url) = &config.url {
         if config.transport == McpTransport::Sse {
             McpConnection::connect_sse(url, &config.headers, &config.name, config.oauth.as_ref())?
@@ -803,6 +796,24 @@ fn connect_inner(
     }
     let capabilities = init.get("capabilities").cloned().unwrap_or(Value::Null);
     connection.set_capabilities(capabilities.clone());
+    Ok((connection, capabilities))
+}
+
+/// Connects to an upstream server for the `--mcp-proxy` bridge (handshake only; raw tools are
+/// fetched on demand via [`fetch_server_tools`]).
+pub(super) fn connect_proxy_server(
+    config: &McpServerConfig,
+    cwd: &Path,
+) -> Result<Arc<McpConnection>, String> {
+    let (connection, _capabilities) = connect_handshake(config, &cwd.to_string_lossy())?;
+    Ok(connection)
+}
+
+fn connect_inner(
+    config: &McpServerConfig,
+    cwd: &str,
+) -> Result<(Arc<McpConnection>, Vec<RawTool>), String> {
+    let (connection, capabilities) = connect_handshake(config, cwd)?;
     let mut tools = match fetch_server_tools(&connection, HANDSHAKE_TIMEOUT) {
         Ok(tools) => tools,
         Err(error) => {
@@ -814,7 +825,7 @@ fn connect_inner(
     Ok((connection, tools))
 }
 
-fn fetch_server_tools(
+pub(super) fn fetch_server_tools(
     connection: &McpConnection,
     timeout: Duration,
 ) -> Result<Vec<RawTool>, String> {

@@ -185,6 +185,14 @@ pub(in crate::host) enum PendingRpcRequest {
     ChatPickAcpAgent {
         presets: Vec<String>,
     },
+    /// `winc/showPick` reply for an ACP menu action (provider config, etc.).
+    AcpMenuPick {
+        purpose: String,
+    },
+    /// `winc/showInput` reply for an ACP menu action (provider config fields).
+    AcpMenuInput {
+        purpose: String,
+    },
     /// `winc/openTerminal` reply for a terminal-based ACP sign-in method.
     AcpAuthTerminalOpen {
         method_id: String,

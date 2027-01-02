@@ -92,6 +92,16 @@ pub enum WorkerEvent {
         call_id: String,
         step: String,
     },
+    /// Default-agent subagent requests a workspace tool executed by the Engine.
+    AgentSubagentToolRequest {
+        tab_id: u64,
+        seq: u64,
+        parent_call_id: String,
+        sub_call_id: String,
+        name: String,
+        arguments: String,
+        reply: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    },
     McpReady {
         generation: u64,
         configs: Vec<crate::mcp::McpServerConfig>,

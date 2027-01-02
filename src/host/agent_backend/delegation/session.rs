@@ -99,17 +99,31 @@ fn delegated_mcp_servers(
     extra_folders: &[PathBuf],
     capabilities: &crate::acp::Capabilities,
 ) -> Vec<Value> {
+    delegated_mcp_servers_with_disabled(root, disabled, extra_folders, capabilities, None)
+}
+
+fn delegated_mcp_servers_with_disabled(
+    root: Option<&Path>,
+    disabled: &[String],
+    extra_folders: &[PathBuf],
+    capabilities: &crate::acp::Capabilities,
+    disabled_tools: Option<&[String]>,
+) -> Vec<Value> {
     let Some(root) = root else {
         return Vec::new();
     };
-    let mut servers: Vec<Value> =
-        crate::mcp::workspace_mcp_servers_for_capabilities(root, capabilities.mcp_http, capabilities.mcp_sse)
-            .into_iter()
-            .filter(|server| {
-                let name = server.get("name").and_then(Value::as_str).unwrap_or("");
-                !disabled.iter().any(|off| off == name)
-            })
-            .collect();
+    let mut servers: Vec<Value> = crate::mcp::workspace_mcp_servers_for_acp(
+        root,
+        capabilities.mcp_http,
+        capabilities.mcp_sse,
+        disabled_tools,
+    )
+    .into_iter()
+    .filter(|server| {
+        let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+        !disabled.iter().any(|off| off == name)
+    })
+    .collect();
     let builtin_name = crate::workspace_mcp::SERVER_NAME;
     if !disabled.iter().any(|off| off == builtin_name)
         && !servers
@@ -132,7 +146,12 @@ fn delegated_mcp_servers(
                 .filter(|folder| folder.is_dir())
                 .cloned()
                 .collect();
-            if let Some(entry) = crate::mcp::builtin_winc_server_entry(root, &extra) {
+            let builtin_disabled = crate::mcp::disabled_tool_names(builtin_name, disabled_tools);
+            if let Some(entry) = crate::mcp::builtin_winc_server_entry_with_disabled(
+                root,
+                &extra,
+                &builtin_disabled,
+            ) {
                 servers.insert(0, entry);
             }
         }
@@ -548,7 +567,13 @@ mod tests {
             mcp_sse: false,
             ..Default::default()
         };
-        let servers = delegated_mcp_servers(Some(&root), &[], &[], &acp_caps);
+        let servers = delegated_mcp_servers_with_disabled(
+            Some(&root),
+            &[],
+            &[],
+            &acp_caps,
+            Some(&[]),
+        );
         let builtin = servers
             .iter()
             .find(|server| server["name"] == crate::workspace_mcp::SERVER_NAME)
@@ -573,7 +598,13 @@ mod tests {
             mcp_sse: true,
             ..Default::default()
         };
-        let stdio = delegated_mcp_servers(Some(&root), &[], &[], &stdio_caps);
+        let stdio = delegated_mcp_servers_with_disabled(
+            Some(&root),
+            &[],
+            &[],
+            &stdio_caps,
+            Some(&[]),
+        );
         let builtin = stdio
             .iter()
             .find(|server| server["name"] == crate::workspace_mcp::SERVER_NAME)
@@ -585,11 +616,12 @@ mod tests {
         assert!(stdio.iter().any(|server| server["name"] == "events"));
 
         // Disabled builtin name is omitted.
-        let disabled = delegated_mcp_servers(
+        let disabled = delegated_mcp_servers_with_disabled(
             Some(&root),
             &[crate::workspace_mcp::SERVER_NAME.to_owned()],
             &[],
             &acp_caps,
+            Some(&[]),
         );
         assert!(!disabled
             .iter()
@@ -601,9 +633,136 @@ mod tests {
             r#"{"mcpServers":{"winc":{"command":"custom"}}}"#,
         )
         .unwrap();
-        let custom = delegated_mcp_servers(Some(&root), &[], &[], &acp_caps);
+        let custom = delegated_mcp_servers_with_disabled(
+            Some(&root),
+            &[],
+            &[],
+            &acp_caps,
+            Some(&[]),
+        );
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0]["command"], "custom");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn env_value(server: &Value, key: &str) -> Option<String> {
+        server["env"]
+            .as_array()?
+            .iter()
+            .find(|item| item["name"] == key)
+            .and_then(|item| item["value"].as_str())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn delegated_mcp_servers_wraps_disabled_tool_servers_in_proxy() {
+        let root = std::env::temp_dir().join(format!(
+            "winc_deleg_mcp_proxy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        std::fs::write(
+            root.join(".winc-complete/mcp.json"),
+            r#"{
+              "mcpServers": {
+                "local": { "command": "node", "args": ["srv.js"] },
+                "remote": { "type": "http", "url": "https://example.com/mcp" },
+                "events": { "type": "sse", "url": "https://example.com/sse" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let caps = crate::acp::Capabilities {
+            mcp_http: true,
+            mcp_sse: true,
+            ..Default::default()
+        };
+        let keys = vec![
+            "local::echo".to_owned(),
+            "remote::fetch".to_owned(),
+            "winc::read_file".to_owned(),
+        ];
+        let servers =
+            delegated_mcp_servers_with_disabled(Some(&root), &[], &[], &caps, Some(&keys));
+        let by_name = |name: &str| {
+            servers
+                .iter()
+                .find(|server| server["name"] == name)
+                .unwrap()
+        };
+        let local = by_name("local");
+        assert!(local.get("type").is_none(), "{local}");
+        assert_eq!(local["args"], json!([]));
+        let local_config = env_value(local, "WINC_MCP_PROXY_CONFIG").expect("proxy config");
+        let local_config: crate::mcp::McpServerConfig =
+            serde_json::from_str(&local_config).unwrap();
+        assert_eq!(local_config.name, "local");
+        assert_eq!(local_config.command, "node");
+        assert_eq!(local_config.args, vec!["srv.js".to_owned()]);
+        assert_eq!(
+            env_value(local, "WINC_MCP_PROXY_DISABLED").as_deref(),
+            Some("[\"echo\"]")
+        );
+
+        let remote = by_name("remote");
+        assert!(remote.get("type").is_none(), "{remote}");
+        assert!(remote.get("url").is_none());
+        let remote_config = env_value(remote, "WINC_MCP_PROXY_CONFIG").expect("proxy config");
+        let remote_config: crate::mcp::McpServerConfig =
+            serde_json::from_str(&remote_config).unwrap();
+        assert_eq!(remote_config.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            env_value(remote, "WINC_MCP_PROXY_DISABLED").as_deref(),
+            Some("[\"fetch\"]")
+        );
+
+        let builtin = by_name(crate::workspace_mcp::SERVER_NAME);
+        let args: Vec<&str> = builtin["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--disabled-tool", "read_file"]),
+            "{builtin}"
+        );
+
+        // Without disabled tools the original direct forwarding is preserved.
+        let direct =
+            delegated_mcp_servers_with_disabled(Some(&root), &[], &[], &caps, Some(&[]));
+        let local = direct.iter().find(|s| s["name"] == "local").unwrap();
+        assert_eq!(local["command"], "node");
+        let remote = direct.iter().find(|s| s["name"] == "remote").unwrap();
+        assert_eq!(remote["type"], "http");
+        let builtin = direct
+            .iter()
+            .find(|s| s["name"] == crate::workspace_mcp::SERVER_NAME)
+            .unwrap();
+        assert!(!builtin.to_string().contains("--disabled-tool"));
+
+        // Capability filtering is preserved when no proxy is used.
+        let stdio_only = crate::acp::Capabilities::default();
+        let filtered =
+            delegated_mcp_servers_with_disabled(Some(&root), &[], &[], &stdio_only, Some(&[]));
+        assert!(filtered.iter().any(|s| s["name"] == "local"));
+        assert!(!filtered.iter().any(|s| s["name"] == "remote"));
+        assert!(!filtered.iter().any(|s| s["name"] == "events"));
+        // A proxy-wrapped HTTP server works even when the agent lacks HTTP support.
+        let proxied = delegated_mcp_servers_with_disabled(
+            Some(&root),
+            &[],
+            &[],
+            &stdio_only,
+            Some(&keys),
+        );
+        assert!(proxied.iter().any(|s| s["name"] == "remote"));
+        assert!(proxied
+            .iter()
+            .find(|s| s["name"] == "remote")
+            .is_some_and(|s| env_value(s, "WINC_MCP_PROXY_CONFIG").is_some()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

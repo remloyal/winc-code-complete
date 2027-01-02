@@ -584,6 +584,13 @@ impl Engine {
                     self.mcp_oauth_clear(server_idx);
                     return true;
                 }
+                if let Some(server_idx) = id
+                    .strip_prefix("mcp_oauth_reauth:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.mcp_oauth_reauth(server_idx);
+                    return true;
+                }
                 false
             }
         }

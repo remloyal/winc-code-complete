@@ -143,14 +143,8 @@ pub enum AcpSubagentEntry {
 #[derive(Debug, Clone, Default)]
 pub struct AcpSubagent {
     pub session_id: String,
-    /// Parent session that spawned this child (the main session or a parent subagent).
-    #[allow(dead_code)]
-    pub parent_session: Option<String>,
     /// Working directory reported for the child session.
     pub cwd: Option<String>,
-    /// Turn (`stream_seq`) in which this child was first reported.
-    #[allow(dead_code)]
-    pub turn: u64,
     pub title: Option<String>,
     pub description: Option<String>,
     /// `in_progress` / `pending` / `completed` / `cancelled` / `failed` / `unknown`.
@@ -685,6 +679,16 @@ pub struct TabState {
     pub acp_subagents: Vec<AcpSubagent>,
     /// Index of the subagent whose log is expanded inline, if any.
     pub acp_subagent_open: Option<usize>,
+    /// Cached `auth/status` display text for the active ACP agent.
+    pub acp_auth_status_text: Option<String>,
+    /// Cached `quota/status` display text for the active ACP agent.
+    pub acp_quota_status_text: Option<String>,
+    /// Cached `providers/list` response for provider configuration actions.
+    pub acp_providers_json: Option<serde_json::Value>,
+    /// Whether `session/list` includes archived ACP sessions.
+    pub acp_include_archived_sessions: bool,
+    /// Pending state for multi-step ACP menu actions (provider config, pickers).
+    pub acp_menu_state: Option<serde_json::Value>,
     /// Delegated ACP tasks initiated by this tab (tool calls or routing).
     pub delegated_acp: Vec<DelegatedAcpTask>,
     /// Runtime handles for in-flight delegated ACP tasks.
@@ -760,6 +764,11 @@ impl Default for TabState {
             acp_send_after_stop: None,
             acp_subagents: Vec::new(),
             acp_subagent_open: None,
+            acp_auth_status_text: None,
+            acp_quota_status_text: None,
+            acp_providers_json: None,
+            acp_include_archived_sessions: false,
+            acp_menu_state: None,
             delegated_acp: Vec::new(),
             delegated_acp_handles: Vec::new(),
             mcp_all_tools: Vec::new(),

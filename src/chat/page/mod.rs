@@ -115,6 +115,7 @@ pub struct AcpSessionView {
     pub title: Option<String>,
     pub updated: Option<String>,
     pub cwd: String,
+    pub archived: bool,
 }
 
 /// One ACP authentication method shown in the top-right menu.
@@ -144,6 +145,13 @@ pub struct AcpMenuView {
     pub can_fork: bool,
     pub usage: Option<AcpUsageView>,
     pub sessions_next: Option<String>,
+    pub can_options: bool,
+    pub can_archive: bool,
+    pub can_providers: bool,
+    pub can_auth_status: bool,
+    pub can_logout: bool,
+    pub can_quota: bool,
+    pub showing_archived: bool,
 }
 
 /// One MCP server shown in the Agent & context settings tab.

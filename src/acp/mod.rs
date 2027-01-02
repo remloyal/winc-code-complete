@@ -22,27 +22,29 @@ pub use mock::run_mock_agent;
 #[allow(unused_imports)]
 pub use params::{
     authenticate_params, context_resource_block, context_resource_uri, session_fork_params,
-    session_fork_params_with_dirs, session_id_params, session_list_params, session_load_params,
-    session_load_params_with_dirs, session_new_params, session_new_params_with_dirs,
+    session_fork_params_with_dirs, session_id_params, session_list_params,
+    session_list_params_with_archived, session_load_params, session_load_params_with_dirs,
+    session_new_params, session_new_params_with_dirs, session_options_params,
     session_resume_params, session_resume_params_with_dirs, session_set_config_option_params,
     session_set_mode_params, with_system_prompt,
 };
 #[allow(unused_imports)]
 pub use parse::{
-    auth_methods, available_commands, capabilities, chunk_text, command_argument_choices,
-    config_options, listed_sessions, session_modes, update,
+    auth_methods, auth_status, auth_status_text, available_commands, capabilities, chunk_text,
+    command_argument_choices, config_options, listed_sessions, providers, quota_status,
+    quota_status_text, session_modes, session_options, update,
 };
 #[allow(unused_imports)]
 pub use requests::{
     authenticate, choose_permission_option, permission_request, session_close, session_delete,
-    session_fork, session_fork_with_dirs, session_list, session_load, session_load_with_dirs,
-    session_resume, session_resume_with_dirs, session_set_config_option, session_set_mode,
+    session_list_with_archived, session_set_config_option, session_set_mode,
 };
 #[allow(unused_imports)]
 pub use types::{
-    auth_error, AcpCommand, AcpError, AcpEvent, AcpUsage, AuthMethod, Capabilities, ConfigOption,
-    ConfigOptionKind, ConfigValue, Content, ControlKind, ImageData, Incoming, Launch,
-    ListedSession, ModeOption, PermissionDecision, PermissionOption, SessionModes, SubagentReport,
-    TerminalLaunch, ToolReport, Update, AUTH_REQUIRED, CLOSED, INTERNAL, INVALID_PARAMS,
-    METHOD_NOT_FOUND, TIMEOUT,
+    auth_error, AcpCommand, AcpError, AcpEvent, AcpUsage, AuthAccountInfo, AuthMethod, AuthStatus,
+    Capabilities, ConfigOption, ConfigOptionKind, ConfigValue, Content, ControlKind, ImageData,
+    Incoming, Launch, ListedSession, ModeOption, PermissionDecision, PermissionOption,
+    ProviderChange, ProviderCurrentConfig, ProviderInfo, ProviderListPurpose, QuotaMeter, QuotaPool,
+    QuotaStatus, SessionModes, SessionOptions, SubagentReport, TerminalLaunch, ToolReport, Update,
+    AUTH_REQUIRED, CLOSED, INTERNAL, INVALID_PARAMS, METHOD_NOT_FOUND, TIMEOUT,
 };

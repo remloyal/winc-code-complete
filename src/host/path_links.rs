@@ -1,6 +1,5 @@
 //! Extracts clickable `path:line[:column]` references from tool results so the chat panel
 //! can offer `winc/openFile` navigation buttons.
-#![allow(dead_code)]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathLink {

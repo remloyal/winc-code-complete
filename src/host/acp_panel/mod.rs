@@ -34,6 +34,18 @@ pub(in crate::host) fn builtin_winc_mcp_server_entry(
     extra: &[std::path::PathBuf],
     use_acp_transport: bool,
 ) -> Option<Value> {
+    let disabled = crate::mcp::disabled_tool_names(crate::workspace_mcp::SERVER_NAME, None);
+    builtin_winc_mcp_server_entry_with_disabled(root, extra, use_acp_transport, &disabled)
+}
+
+/// Like [`builtin_winc_mcp_server_entry`], with an explicit disabled tool name list for the
+/// stdio entry (the ACP in-process transport filters from stored panel settings itself).
+pub(in crate::host) fn builtin_winc_mcp_server_entry_with_disabled(
+    root: &std::path::Path,
+    extra: &[std::path::PathBuf],
+    use_acp_transport: bool,
+    disabled_tools: &[String],
+) -> Option<Value> {
     if use_acp_transport {
         return Some(json!({
             "type": "acp",
@@ -41,7 +53,7 @@ pub(in crate::host) fn builtin_winc_mcp_server_entry(
             "serverId": crate::workspace_mcp::ACP_SERVER_ID,
         }));
     }
-    crate::mcp::builtin_winc_server_entry(root, extra)
+    crate::mcp::builtin_winc_server_entry_with_disabled(root, extra, disabled_tools)
 }
 
 impl Engine {
@@ -169,10 +181,15 @@ impl Engine {
             return Vec::new();
         };
         let disabled = &self.chat.mcp_disabled;
-        let mut servers: Vec<Value> = crate::mcp::workspace_mcp_servers_for_capabilities(
+        let stored_disabled: Option<&[String]> = self
+            .panel_settings
+            .as_ref()
+            .map(|saved| saved.mcp_disabled_tools.as_deref().unwrap_or(&[]));
+        let mut servers: Vec<Value> = crate::mcp::workspace_mcp_servers_for_acp(
             root,
             capabilities.mcp_http,
             capabilities.mcp_sse,
+            stored_disabled,
         )
         .into_iter()
         .filter(|server| {
@@ -192,9 +209,19 @@ impl Engine {
                 .filter(|folder| folder.is_dir())
                 .cloned()
                 .collect();
-            if let Some(entry) =
+            let builtin_disabled =
+                crate::mcp::disabled_tool_names(builtin_name, stored_disabled);
+            let entry = if builtin_disabled.is_empty() {
                 builtin_winc_mcp_server_entry(root, &extra, capabilities.mcp_acp)
-            {
+            } else {
+                builtin_winc_mcp_server_entry_with_disabled(
+                    root,
+                    &extra,
+                    capabilities.mcp_acp,
+                    &builtin_disabled,
+                )
+            };
+            if let Some(entry) = entry {
                 servers.insert(0, entry);
             }
         }
@@ -333,5 +360,143 @@ impl Engine {
                 None => self.chat.acp_option_picker = None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_server_tests {
+    use super::*;
+    use crate::autocomplete::generate::FimClient;
+    use crate::chat::panel_settings::SavedPanelSettings;
+    use crate::rpc::RpcSender;
+
+    fn test_engine(root: &std::path::Path) -> Engine {
+        let (rpc_tx, _rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            RpcSender::new(rpc_tx),
+            FimClient::new().expect("fim client"),
+            worker_tx,
+        );
+        engine.workspace_root = Some(root.to_path_buf());
+        engine.workspace_folders = Vec::new();
+        engine.chat.mcp_disabled = Vec::new();
+        engine
+    }
+
+    fn env_value(server: &Value, key: &str) -> Option<String> {
+        server["env"]
+            .as_array()?
+            .iter()
+            .find(|item| item["name"] == key)
+            .and_then(|item| item["value"].as_str())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn acp_mcp_servers_wrap_disabled_tools_and_filter_capabilities() {
+        let root = std::env::temp_dir().join(format!(
+            "winc_complete_acp_mcp_servers_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".winc-complete")).unwrap();
+        std::fs::write(
+            root.join(".winc-complete/mcp.json"),
+            r#"{
+              "mcpServers": {
+                "local": { "command": "node", "args": ["server.js"] },
+                "remote": { "type": "http", "url": "https://example.com/mcp" },
+                "events": { "type": "sse", "url": "https://example.com/sse" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut engine = test_engine(&root);
+        engine.panel_settings = Some(SavedPanelSettings {
+            mcp_disabled_tools: Some(vec![
+                "local::echo".to_owned(),
+                "remote::fetch".to_owned(),
+                "winc::read_file".to_owned(),
+            ]),
+            ..Default::default()
+        });
+        let caps = crate::acp::Capabilities {
+            mcp_http: true,
+            mcp_sse: true,
+            ..Default::default()
+        };
+        let servers = engine.acp_workspace_mcp_servers_for(&caps);
+        let find = |name: &str| {
+            servers
+                .iter()
+                .find(|server| server["name"] == name)
+                .unwrap()
+        };
+        let local = find("local");
+        assert!(local.get("type").is_none(), "{local}");
+        assert!(env_value(local, "WINC_MCP_PROXY_CONFIG").is_some());
+        assert_eq!(
+            env_value(local, "WINC_MCP_PROXY_DISABLED").as_deref(),
+            Some("[\"echo\"]")
+        );
+        let remote = find("remote");
+        assert!(remote.get("type").is_none(), "{remote}");
+        assert!(remote.get("url").is_none());
+        assert!(env_value(remote, "WINC_MCP_PROXY_CONFIG").is_some());
+        let builtin = find(crate::workspace_mcp::SERVER_NAME);
+        let args: Vec<&str> = builtin["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--disabled-tool", "read_file"]),
+            "{builtin}"
+        );
+
+        // ACP in-process builtin entry stays unchanged; its handler reads stored settings.
+        let acp_caps = crate::acp::Capabilities {
+            mcp_http: true,
+            mcp_sse: true,
+            mcp_acp: true,
+            ..Default::default()
+        };
+        let with_acp = engine.acp_workspace_mcp_servers_for(&acp_caps);
+        let builtin = with_acp
+            .iter()
+            .find(|server| server["name"] == crate::workspace_mcp::SERVER_NAME)
+            .unwrap();
+        assert_eq!(builtin["type"], "acp");
+        assert_eq!(builtin["serverId"], crate::workspace_mcp::ACP_SERVER_ID);
+        assert!(builtin.get("command").is_none());
+
+        // Without per-tool disables the direct forwarding and capability filtering apply.
+        engine.panel_settings = Some(SavedPanelSettings::default());
+        let direct = engine.acp_workspace_mcp_servers_for(&caps);
+        let local = direct.iter().find(|s| s["name"] == "local").unwrap();
+        assert_eq!(local["command"], "node");
+        let remote = direct.iter().find(|s| s["name"] == "remote").unwrap();
+        assert_eq!(remote["type"], "http");
+        let builtin = direct
+            .iter()
+            .find(|s| s["name"] == crate::workspace_mcp::SERVER_NAME)
+            .unwrap();
+        assert!(!builtin.to_string().contains("--disabled-tool"));
+
+        let stdio_only = crate::acp::Capabilities::default();
+        let filtered = engine.acp_workspace_mcp_servers_for(&stdio_only);
+        assert!(filtered.iter().any(|s| s["name"] == "local"));
+        assert!(!filtered.iter().any(|s| s["name"] == "remote"));
+        assert!(!filtered.iter().any(|s| s["name"] == "events"));
+
+        // Server-level disable still removes the server entirely.
+        engine.chat.mcp_disabled = vec!["local".to_owned()];
+        let without_local = engine.acp_workspace_mcp_servers_for(&caps);
+        assert!(!without_local.iter().any(|s| s["name"] == "local"));
+        assert!(without_local.iter().any(|s| s["name"] == "remote"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

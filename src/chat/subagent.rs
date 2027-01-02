@@ -1,5 +1,6 @@
 //! Default-agent subagent task cards and persistent named subagent sessions.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,12 @@ pub const MAX_SUBAGENT_STEPS: usize = 100;
 pub const MAX_SUBAGENT_STEP_CHARS: usize = 300;
 pub const MAX_SESSION_MESSAGES: usize = 40;
 pub const MAX_SESSION_CHARS: usize = 80_000;
+/// Prefix for synthetic tool call ids used when a workspace subagent stages a write.
+pub const SYNTHETIC_WRITE_CALL_PREFIX: &str = "__subagent_write__";
+pub const SUBAGENT_READ_ONLY_TOOLS: &[&str] =
+    &["read_file", "list_dir", "grep_search", "file_glob"];
+pub const SUBAGENT_WORKSPACE_TOOLS: &[&str] =
+    &["edit_file", "create_file", "delete_file", "move_file"];
 
 /// One default-agent `spawn_subagent` task shown in the transcript card.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +31,15 @@ pub struct SubagentTask {
     /// Optional persistent session name when the task continues/reuses a named subagent.
     #[serde(default)]
     pub session: Option<String>,
+    /// Optional role prompt name (`explorer` default, `reviewer`, `tester`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// `workspace` when workspace write/MCP tools are enabled; `None` is read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Optional model id override for this subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub task: String,
     /// `running` / `done` / `error` / `cancelled`.
@@ -58,6 +74,24 @@ pub struct SubagentHandle {
     pub abort: tokio::task::AbortHandle,
     /// Shared history written by the worker when a named subagent session finishes.
     pub history: Option<Arc<Mutex<Vec<ChatMessage>>>>,
+    /// Pending Engine-executed workspace tool replies keyed by synthetic call id:
+    /// `synthetic_call_id -> (sub_call_id, reply_sender)`.
+    pub pending_tool_replies:
+        HashMap<String, (String, tokio::sync::mpsc::UnboundedSender<(String, String)>)>,
+}
+
+/// Role instruction appended to the subagent system prompt. Unknown non-empty roles add
+/// `Act as <role>.`; empty defaults to `explorer`.
+pub fn subagent_role_instruction(role: &str) -> String {
+    let role = role.trim();
+    match role.to_ascii_lowercase().as_str() {
+        "" | "explorer" => "Role: explorer. Locate and read the relevant files, map the code structure, and return concise evidence-based findings with file paths and line numbers.".to_owned(),
+        "reviewer" => "Role: reviewer. Review the code for correctness, bugs, edge cases, security issues and maintainability; return concrete, actionable findings with file paths and line numbers, and do not modify files.".to_owned(),
+        "tester" => "Role: tester. Analyze existing tests, edge cases and failure modes; identify coverage gaps and propose concrete test cases or verification steps.".to_owned(),
+        "implementer" => "Role: implementer. Carry out the requested changes with the smallest correct edits; inspect relevant files first, use workspace write tools when available, and report what changed and why.".to_owned(),
+        "planner" => "Role: planner. Break the task into ordered, concrete steps with risks and verification points; inspect relevant files as needed and return an actionable plan.".to_owned(),
+        _ => format!("Act as {}.", clip_chars(role, 80)),
+    }
 }
 
 /// Clips `text` to at most `max_chars` characters, appending an ellipsis when truncated.
@@ -102,6 +136,24 @@ pub fn persisted_subagent_task(task: &SubagentTask) -> SubagentTask {
             .map(str::trim)
             .filter(|session| !session.is_empty())
             .map(|session| clip_chars(session, 100)),
+        role: task
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(|role| clip_chars(role, 100)),
+        mode: task
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+            .map(|mode| clip_chars(mode, 40)),
+        model: task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(|model| clip_chars(model, 120)),
         task: clip_chars(&task.task, 2000),
         status: task.status.clone(),
         text: clip_chars(&task.text, MAX_SUBAGENT_TEXT),
@@ -197,6 +249,28 @@ mod tests {
             .steps
             .iter()
             .all(|s| s.chars().count() <= MAX_SUBAGENT_STEP_CHARS));
+
+        task.role = Some(" reviewer ".into());
+        task.mode = Some("workspace".into());
+        task.model = Some(" alt-model ".into());
+        let snapshot = persisted_subagent_task(&task);
+        assert_eq!(snapshot.role.as_deref(), Some("reviewer"));
+        assert_eq!(snapshot.mode.as_deref(), Some("workspace"));
+        assert_eq!(snapshot.model.as_deref(), Some("alt-model"));
+    }
+
+    #[test]
+    fn role_prompts_cover_builtins_and_unknown_roles() {
+        assert!(subagent_role_instruction("").starts_with("Role: explorer."));
+        assert!(subagent_role_instruction("explorer").contains("Locate and read"));
+        assert!(subagent_role_instruction("Reviewer").contains("correctness"));
+        assert!(subagent_role_instruction("tester").contains("test cases"));
+        assert!(subagent_role_instruction("implementer").contains("workspace write tools"));
+        assert!(subagent_role_instruction("planner").contains("actionable plan"));
+        assert_eq!(
+            subagent_role_instruction("security audit"),
+            "Act as security audit."
+        );
     }
 
     #[test]

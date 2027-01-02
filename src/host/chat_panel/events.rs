@@ -709,6 +709,12 @@ impl Engine {
                     }
                 }
             }
+            PendingRpcRequest::AcpMenuPick { purpose } => {
+                self.acp_menu_pick_response(&purpose, msg);
+            }
+            PendingRpcRequest::AcpMenuInput { purpose } => {
+                self.acp_menu_input_response(&purpose, msg);
+            }
             PendingRpcRequest::ChatRename { id } => {
                 if let Some(title) = msg.get("result").and_then(Value::as_str) {
                     self.chat.session.rename_conversation(id, title);

@@ -1,10 +1,12 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// OAuth settings parsed from an MCP server entry (`"auth": "oauth"`, `"oauth": true` or
 /// `"oauth": { ... }`).
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpOAuthConfig {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,

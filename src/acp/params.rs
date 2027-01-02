@@ -13,6 +13,35 @@ pub fn session_list_params(cwd: &str, cursor: Option<&str>) -> Value {
     params
 }
 
+/// Params of `session/list` including archived sessions when supported.
+pub fn session_list_params_with_archived(
+    cwd: &str,
+    cursor: Option<&str>,
+    include_archived: bool,
+) -> Value {
+    let mut params = session_list_params(cwd, cursor);
+    if include_archived {
+        params["archived"] = json!("include");
+    }
+    params
+}
+
+/// Params of `session/options`: `{ cwd, additionalDirectories?, sessionId? }`.
+pub fn session_options_params(
+    cwd: &str,
+    additional_directories: &[String],
+    session_id: Option<&str>,
+) -> Value {
+    let mut params = json!({ "cwd": cwd });
+    if !additional_directories.is_empty() {
+        params["additionalDirectories"] = json!(additional_directories);
+    }
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        params["sessionId"] = json!(session_id);
+    }
+    params
+}
+
 /// Params of `session/new`: `{ cwd, mcpServers }`.
 pub fn session_new_params(cwd: &str, mcp_servers: &[Value]) -> Value {
     json!({ "cwd": cwd, "mcpServers": mcp_servers })

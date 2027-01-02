@@ -106,157 +106,143 @@ impl Engine {
         detail
     }
 
-    pub(in crate::host::chat_panel) fn execute_delete_move_tool(&mut self, call: ToolCall, args: Value) {
+    /// Shared synchronous delete/move implementation used by the parent tool and workspace
+    /// subagents. Returns the success message or a raw error (without the `Error: ` prefix).
+    pub(in crate::host::chat_panel) fn run_delete_move_tool_sync(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<String, String> {
         self.sensitive.refresh();
-        let Some(root) = self.workspace_root.clone() else {
-            self.append_agent_tool_result(&call.id, "Error: no workspace folder is open.");
-            self.process_next_tool_call();
-            return;
-        };
-        let Ok(root_canon) = root.canonicalize() else {
-            self.append_agent_tool_result(&call.id, "Error: workspace root unavailable.");
-            self.process_next_tool_call();
-            return;
-        };
+        let root = self
+            .workspace_root
+            .clone()
+            .ok_or_else(|| "no workspace folder is open.".to_owned())?;
+        let root_canon = root
+            .canonicalize()
+            .map_err(|_| "workspace root unavailable.".to_owned())?;
         let input_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let resolved = match tools::resolve_path(&root, input_path) {
-            Ok(path) => path,
-            Err(err) => {
-                self.append_agent_tool_result(&call.id, &format!("Error: {err}"));
-                self.process_next_tool_call();
-                return;
-            }
-        };
+        let resolved = tools::resolve_path(&root, input_path)?;
         let display = tools::display_rel(&root, &resolved);
         let allowed = |resolved: &std::path::Path| -> bool {
             let rel = resolved.strip_prefix(&root_canon).unwrap_or(resolved);
             let check_path = root.join(rel);
-            let name = check_path
+            let file_name = check_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            !self.sensitive.is_sensitive(Some(&check_path), name)
+            !self.sensitive.is_sensitive(Some(&check_path), file_name)
         };
         if !allowed(&resolved) {
-            self.append_agent_tool_result(&call.id, "Error: blocked by privacy policy.");
-            self.process_next_tool_call();
-            return;
+            return Err("blocked by privacy policy.".to_owned());
         }
-        let result = if call.name == "delete_file" {
+        if name == "delete_file" {
             if !resolved.exists() {
-                Err(format!("{display} does not exist"))
-            } else if resolved.is_dir() {
-                Err("delete_file only removes files, not directories".to_owned())
-            } else if self.path_open_in_editor(&resolved) {
-                Err(editor_open_error(&display))
-            } else {
-                // Snapshot before deleting: never remove content we cannot restore.
-                match tools::read_file_text(&root, &resolved, &self.docs) {
-                    Err(err) => Err(format!("cannot read {display} before deleting: {err}")),
-                    Ok(before) => tools::delete_to_trash(&resolved)
-                        .map(|_| {
-                            let abs = resolved.to_string_lossy().replace('\\', "/");
-                            let entry = EditedFile::deleted(abs.clone(), display.clone(), before);
-                            upsert_edited_file(&mut self.chat.edited_paths, entry);
-                            self.send_line_marks_for_path(&abs, Vec::new());
-                            format!(
-                                "Deleted {display} (moved to trash; recorded in review; Undo restores it)"
-                            )
-                        })
-                        .map_err(|err| format!("could not move to trash: {err}")),
-                }
+                return Err(format!("{display} does not exist"));
             }
+            if resolved.is_dir() {
+                return Err("delete_file only removes files, not directories".to_owned());
+            }
+            if self.path_open_in_editor(&resolved) {
+                return Err(editor_open_error(&display));
+            }
+            // Snapshot before deleting: never remove content we cannot restore.
+            let before = tools::read_file_text(&root, &resolved, &self.docs)
+                .map_err(|err| format!("cannot read {display} before deleting: {err}"))?;
+            tools::delete_to_trash(&resolved)
+                .map_err(|err| format!("could not move to trash: {err}"))?;
+            let abs = resolved.to_string_lossy().replace('\\', "/");
+            let entry = EditedFile::deleted(abs.clone(), display.clone(), before);
+            upsert_edited_file(&mut self.chat.edited_paths, entry);
+            self.send_line_marks_for_path(&abs, Vec::new());
+            return Ok(format!(
+                "Deleted {display} (moved to trash; recorded in review; Undo restores it)"
+            ));
+        }
+        let to_input = args.get("to").and_then(Value::as_str).unwrap_or("").trim();
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dest = tools::resolve_path(&root, to_input)?;
+        let dest_display = tools::display_rel(&root, &dest);
+        if dest == resolved {
+            return Err("source and destination are identical".to_owned());
+        }
+        if !resolved.exists() {
+            return Err(format!("{display} does not exist"));
+        }
+        if resolved.is_dir() {
+            return Err("move_file only moves files, not directories".to_owned());
+        }
+        if dest.exists() && !overwrite {
+            return Err(format!(
+                "{dest_display} already exists (set overwrite=true to replace it)"
+            ));
+        }
+        if !allowed(&dest) {
+            return Err(format!("{dest_display} is blocked by privacy policy"));
+        }
+        if dest.is_dir() {
+            return Err(format!("{dest_display} is a directory"));
+        }
+        if self.path_open_in_editor(&resolved) {
+            return Err(editor_open_error(&display));
+        }
+        if self.path_open_in_editor(&dest) {
+            return Err(editor_open_error(&dest_display));
+        }
+        // Read both snapshots before touching disk so Undo can restore both sides.
+        let from_before = tools::read_file_text(&root, &resolved, &self.docs)
+            .map_err(|err| format!("cannot read {display} before moving: {err}"))?;
+        let to_before = if dest.exists() {
+            Some(
+                tools::read_file_text(&root, &dest, &self.docs).map_err(|err| {
+                    format!("cannot read destination {dest_display} before overwriting: {err}")
+                })?,
+            )
         } else {
-            let to_input = args.get("to").and_then(Value::as_str).unwrap_or("").trim();
-            let overwrite = args
-                .get("overwrite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            match tools::resolve_path(&root, to_input) {
-                Err(err) => Err(err),
-                Ok(dest) => {
-                    let dest_display = tools::display_rel(&root, &dest);
-                    if dest == resolved {
-                        Err("source and destination are identical".to_owned())
-                    } else if !resolved.exists() {
-                        Err(format!("{display} does not exist"))
-                    } else if resolved.is_dir() {
-                        Err("move_file only moves files, not directories".to_owned())
-                    } else if dest.exists() && !overwrite {
-                        Err(format!(
-                            "{dest_display} already exists (set overwrite=true to replace it)"
-                        ))
-                    } else if !allowed(&dest) {
-                        Err(format!("{dest_display} is blocked by privacy policy"))
-                    } else if dest.is_dir() {
-                        Err(format!("{dest_display} is a directory"))
-                    } else if self.path_open_in_editor(&resolved) {
-                        Err(editor_open_error(&display))
-                    } else if self.path_open_in_editor(&dest) {
-                        Err(editor_open_error(&dest_display))
-                    } else {
-                        // Read both snapshots before touching disk so Undo can restore both sides.
-                        let snapshots = tools::read_file_text(&root, &resolved, &self.docs)
-                            .map_err(|err| format!("cannot read {display} before moving: {err}"))
-                            .and_then(|from_before| {
-                                let to_before = if dest.exists() {
-                                    Some(tools::read_file_text(&root, &dest, &self.docs).map_err(
-                                        |err| {
-                                            format!(
-                                                "cannot read destination {dest_display} before overwriting: {err}"
-                                            )
-                                        },
-                                    )?)
-                                } else {
-                                    None
-                                };
-                                Ok((from_before, to_before))
-                            });
-                        match snapshots {
-                            Err(err) => Err(err),
-                            Ok((from_before, to_before)) => {
-                                let prep = match dest.parent() {
-                                    Some(parent) => std::fs::create_dir_all(parent)
-                                        .map_err(|err| format!("cannot create destination dir: {err}")),
-                                    None => Ok(()),
-                                };
-                                prep.and_then(|_| {
-                                    std::fs::rename(&resolved, &dest).or_else(|_| {
-                                        std::fs::copy(&resolved, &dest)
-                                            .and_then(|_| std::fs::remove_file(&resolved))
-                                            .map(|_| ())
-                                    })
-                                    .map_err(|err| format!("move failed: {err}"))
-                                })
-                                .map(|_| {
-                                    let from_abs =
-                                        resolved.to_string_lossy().replace('\\', "/");
-                                    let to_abs = dest.to_string_lossy().replace('\\', "/");
-                                    let entry = EditedFile::moved(
-                                        from_abs.clone(),
-                                        display.clone(),
-                                        from_before.clone(),
-                                        to_abs.clone(),
-                                        dest_display.clone(),
-                                        to_before,
-                                        from_before,
-                                    );
-                                    self.chat
-                                        .edited_paths
-                                        .retain(|e| e.abs != from_abs && e.abs != to_abs);
-                                    self.chat.edited_paths.push(entry);
-                                    self.send_line_marks_for_path(&from_abs, Vec::new());
-                                    self.refresh_edited_line_marks(&to_abs);
-                                    format!(
-                                        "Moved {display} -> {dest_display} (recorded in review)"
-                                    )
-                                })
-                            }
-                        }
-                    }
-                }
-            }
+            None
         };
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create destination dir: {err}"))?;
+        }
+        std::fs::rename(&resolved, &dest)
+            .or_else(|_| {
+                std::fs::copy(&resolved, &dest)
+                    .and_then(|_| std::fs::remove_file(&resolved))
+                    .map(|_| ())
+            })
+            .map_err(|err| format!("move failed: {err}"))?;
+        let from_abs = resolved.to_string_lossy().replace('\\', "/");
+        let to_abs = dest.to_string_lossy().replace('\\', "/");
+        let entry = EditedFile::moved(
+            from_abs.clone(),
+            display.clone(),
+            from_before.clone(),
+            to_abs.clone(),
+            dest_display.clone(),
+            to_before,
+            from_before,
+        );
+        self.chat
+            .edited_paths
+            .retain(|e| e.abs != from_abs && e.abs != to_abs);
+        self.chat.edited_paths.push(entry);
+        self.send_line_marks_for_path(&from_abs, Vec::new());
+        self.refresh_edited_line_marks(&to_abs);
+        Ok(format!(
+            "Moved {display} -> {dest_display} (recorded in review)"
+        ))
+    }
+
+    pub(in crate::host::chat_panel) fn execute_delete_move_tool(
+        &mut self,
+        call: ToolCall,
+        args: Value,
+    ) {
+        let result = self.run_delete_move_tool_sync(&call.name, &args);
         let text = match result {
             Ok(text) => text,
             Err(err) => format!("Error: {err}"),

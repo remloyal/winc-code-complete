@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::mcp_oauth::{oauth_config_from_entry, McpOAuthConfig};
 
 /// Transport used to reach an MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum McpTransport {
     /// Spawn a local server process and speak JSON-RPC over stdio.
     #[default]
@@ -17,7 +19,8 @@ pub enum McpTransport {
     Sse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpServerConfig {
     pub name: String,
     pub command: String,
@@ -300,48 +303,117 @@ fn push_resolved(out: &mut Vec<McpServerConfig>, mut config: McpServerConfig) {
     }
 }
 
+/// Reads the stored per-tool disable keys (`server::tool`) from panel settings.
+pub fn stored_disabled_tools() -> Vec<String> {
+    crate::chat::panel_settings::SavedPanelSettings::load()
+        .and_then(|saved| saved.mcp_disabled_tools)
+        .unwrap_or_default()
+}
+
+/// Returns the original tool names disabled for `server`. Uses `keys` when provided,
+/// otherwise reads the stored panel settings.
+pub fn disabled_tool_names(server: &str, keys: Option<&[String]>) -> Vec<String> {
+    let stored;
+    let keys: &[String] = match keys {
+        Some(keys) => keys,
+        None => {
+            stored = stored_disabled_tools();
+            &stored
+        }
+    };
+    let prefix = format!("{server}::");
+    let mut names: Vec<String> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Strips a Windows verbatim (`\\?\`) prefix from an executable path.
+pub fn clean_exe_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix("//?/"))
+        .unwrap_or(&text)
+        .to_owned()
+}
+
+fn config_acp_entry(config: &McpServerConfig) -> Value {
+    if let Some(url) = &config.url {
+        let transport = if config.transport == McpTransport::Sse {
+            "sse"
+        } else {
+            "http"
+        };
+        let mut entry = json!({
+            "name": config.name,
+            "type": transport,
+            "url": url,
+        });
+        if !config.headers.is_empty() {
+            entry["headers"] = json!(name_value_pairs(&config.headers));
+        }
+        entry
+    } else {
+        let mut entry = json!({
+            "name": config.name,
+            "command": config.command,
+            "args": config.args,
+        });
+        if !config.env.is_empty() {
+            entry["env"] = json!(name_value_pairs(&config.env));
+        }
+        entry
+    }
+}
+
+fn proxy_mcp_server_entry(config: &McpServerConfig, disabled: &[String]) -> Value {
+    let exe = std::env::current_exe()
+        .map(|path| clean_exe_path(&path))
+        .unwrap_or_default();
+    let config_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_owned());
+    let disabled_json = serde_json::to_string(disabled).unwrap_or_else(|_| "[]".to_owned());
+    let mut env: Vec<(String, String)> = vec![
+        ("WINC_MCP_PROXY_CONFIG".to_owned(), config_json),
+        ("WINC_MCP_PROXY_DISABLED".to_owned(), disabled_json),
+    ];
+    for key in [
+        "WINC_COMPLETE_MCP_TOKENS",
+        "WINC_COMPLETE_MCP_USER_CONFIG",
+        "WINC_COMPLETE_MCP_OAUTH_NO_BROWSER",
+        "WINC_COMPLETE_MCP_OAUTH_AUTH_URL_FILE",
+    ] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            env.push((key.to_owned(), value.to_string_lossy().into_owned()));
+        }
+    }
+    json!({
+        "name": config.name,
+        "command": exe,
+        "args": [],
+        "env": name_value_pairs(&env),
+    })
+}
+
 /// Converts the workspace MCP config (`.winc-complete/mcp.json`, falling back to `.mcp.json`)
 /// into ACP `mcpServers` entries for `session/new`, `session/load` and `session/resume`.
 /// Missing or malformed config files yield an empty list.
+#[cfg(test)]
 pub fn workspace_mcp_servers(workspace_root: &Path) -> Vec<Value> {
     let Ok(configs) = load_configs(workspace_root) else {
         return Vec::new();
     };
-    configs
-        .into_iter()
-        .map(|config| {
-            if let Some(url) = config.url {
-                let transport = if config.transport == McpTransport::Sse {
-                    "sse"
-                } else {
-                    "http"
-                };
-                let mut entry = json!({
-                    "name": config.name,
-                    "type": transport,
-                    "url": url,
-                });
-                if !config.headers.is_empty() {
-                    entry["headers"] = json!(name_value_pairs(&config.headers));
-                }
-                entry
-            } else {
-                let mut entry = json!({
-                    "name": config.name,
-                    "command": config.command,
-                    "args": config.args,
-                });
-                if !config.env.is_empty() {
-                    entry["env"] = json!(name_value_pairs(&config.env));
-                }
-                entry
-            }
-        })
-        .collect()
+    configs.iter().map(config_acp_entry).collect()
 }
 
 /// Keeps only the workspace MCP servers whose transport the ACP agent advertises support for.
 /// Stdio servers are always kept; HTTP/SSE entries require the corresponding capability.
+#[cfg(test)]
 pub fn workspace_mcp_servers_for_capabilities(
     workspace_root: &Path,
     allow_http: bool,
@@ -355,6 +427,39 @@ pub fn workspace_mcp_servers_for_capabilities(
             _ => true,
         })
         .collect()
+}
+
+/// Like [`workspace_mcp_servers_for_capabilities`], but wraps servers that have disabled tools
+/// in a stdio `--mcp-proxy` bridge that filters them. `disabled_keys` uses the stored
+/// `server::tool` format; when `None`, panel settings are loaded.
+pub fn workspace_mcp_servers_for_acp(
+    workspace_root: &Path,
+    allow_http: bool,
+    allow_sse: bool,
+    disabled_keys: Option<&[String]>,
+) -> Vec<Value> {
+    let Ok(configs) = load_configs(workspace_root) else {
+        return Vec::new();
+    };
+    let mut servers = Vec::new();
+    for config in &configs {
+        // Servers with disabled tools are exposed through the stdio proxy, which works for
+        // every ACP agent regardless of its HTTP/SSE MCP transport capabilities.
+        let disabled = disabled_tool_names(&config.name, disabled_keys);
+        if !disabled.is_empty() {
+            servers.push(proxy_mcp_server_entry(config, &disabled));
+            continue;
+        }
+        if config.url.is_some() {
+            match config.transport {
+                McpTransport::Http if !allow_http => continue,
+                McpTransport::Sse if !allow_sse => continue,
+                _ => {}
+            }
+        }
+        servers.push(config_acp_entry(config));
+    }
+    servers
 }
 
 /// Builds the stdio config for the plugin's built-in read-only workspace MCP server.
@@ -393,6 +498,26 @@ pub fn builtin_winc_server_entry(workspace_root: &Path, extra_dirs: &[PathBuf]) 
         "command": config.command,
         "args": config.args,
     }))
+}
+
+/// Like [`builtin_winc_server_entry`], adding `--disabled-tool` arguments for tools disabled
+/// in Winc Complete settings.
+pub fn builtin_winc_server_entry_with_disabled(
+    workspace_root: &Path,
+    extra_dirs: &[PathBuf],
+    disabled: &[String],
+) -> Option<Value> {
+    let mut entry = builtin_winc_server_entry(workspace_root, extra_dirs)?;
+    if let Some(args) = entry.get_mut("args").and_then(Value::as_array_mut) {
+        for tool in disabled {
+            let tool = tool.trim();
+            if !tool.is_empty() {
+                args.push(Value::String("--disabled-tool".to_owned()));
+                args.push(Value::String(tool.to_owned()));
+            }
+        }
+    }
+    Some(entry)
 }
 
 /// ACP `env` / `headers` wire format: `[{"name": key, "value": value}]` sorted by name.

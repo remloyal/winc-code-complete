@@ -1,6 +1,5 @@
 //! Formatting provider (`main.formatting` / `winc/format`): runs a language-appropriate
 //! external formatter over document text and returns minimal Winc edits.
-#![allow(dead_code)]
 
 use std::io::Write;
 use std::path::Path;

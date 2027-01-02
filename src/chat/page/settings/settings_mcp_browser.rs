@@ -616,6 +616,60 @@ mod tests {
         assert!(text.contains("mcp_tool_toggle:0:1"), "{text}");
         assert!(text.contains("禁用"), "{text}");
         assert!(text.contains("启用"), "{text}");
+        assert!(text.contains("mcp_oauth_reauth:0"), "{text}");
+        assert!(text.contains("重新授权"), "{text}");
+    }
+
+    #[test]
+    fn renders_oauth_reauthorize_pending_state() {
+        let servers = vec![McpServerView {
+            name: "remote".into(),
+            tools: 0,
+            prompts: 0,
+            transport: "http".into(),
+            endpoint: "https://example.com/mcp".into(),
+            enabled: true,
+            status: "connected".into(),
+            detail: String::new(),
+            tool_names: Vec::new(),
+            oauth: true,
+            authorized: true,
+        }];
+        let mut state = McpBrowserState::default();
+        let view = mcp_server_extras_section(&servers, &state, UiLocale::En);
+        assert_limits(&view);
+        let text = view.to_string();
+        assert!(text.contains("mcp_oauth_reauth:0"), "{text}");
+        assert!(text.contains("Re-authorize"), "{text}");
+        assert!(text.contains("mcp_oauth_clear:0"), "{text}");
+        assert!(text.contains("OAuth: Authorized"), "{text}");
+        assert!(!text.contains("Authorizing"), "{text}");
+        let mut nodes = Vec::new();
+        collect_nodes(&view, &mut nodes);
+        let reauth = nodes
+            .iter()
+            .find(|node| node.get("id").and_then(Value::as_str) == Some("mcp_oauth_reauth:0"))
+            .expect("reauth button");
+        assert!(reauth.get("disabled").is_none(), "{reauth}");
+
+        state.oauth_pending.push("remote".into());
+        let pending = mcp_server_extras_section(&servers, &state, UiLocale::En);
+        assert_limits(&pending);
+        let text = pending.to_string();
+        assert!(text.contains("Authorizing…"), "{text}");
+        assert!(!text.contains("OAuth: Authorized"), "{text}");
+        let mut nodes = Vec::new();
+        collect_nodes(&pending, &mut nodes);
+        let reauth = nodes
+            .iter()
+            .find(|node| node.get("id").and_then(Value::as_str) == Some("mcp_oauth_reauth:0"))
+            .expect("reauth button");
+        assert_eq!(reauth["disabled"], json!(true), "{reauth}");
+
+        let zh = mcp_server_extras_section(&servers, &state, UiLocale::Zh);
+        let text = zh.to_string();
+        assert!(text.contains("正在授权…"), "{text}");
+        assert!(text.contains("重新授权"), "{text}");
     }
 }
 
@@ -623,7 +677,7 @@ mod tests {
 /// Tool indices match `McpServerView.tool_names` order (stable `mcp_all_tools` order per server).
 pub(super) fn mcp_server_extras_section(
     servers: &[McpServerView],
-    _state: &McpBrowserState,
+    state: &McpBrowserState,
     locale: UiLocale,
 ) -> Value {
     if servers.is_empty() {
@@ -646,13 +700,42 @@ pub(super) fn mcp_server_extras_section(
             )),
         ];
         if server.oauth {
-            header_children.push(muted_text(match (server.authorized, locale) {
-                (true, UiLocale::En) => "OAuth: Authorized",
-                (true, UiLocale::Zh) => "OAuth：已授权",
-                (false, UiLocale::En) => "OAuth: Not authorized",
-                (false, UiLocale::Zh) => "OAuth：未授权",
+            let pending = state.is_oauth_pending(&server.name);
+            header_children.push(muted_text(if pending {
+                match locale {
+                    UiLocale::En => "Authorizing…",
+                    UiLocale::Zh => "正在授权…",
+                }
+            } else {
+                match (server.authorized, locale) {
+                    (true, UiLocale::En) => "OAuth: Authorized",
+                    (true, UiLocale::Zh) => "OAuth：已授权",
+                    (false, UiLocale::En) => "OAuth: Not authorized",
+                    (false, UiLocale::Zh) => "OAuth：未授权",
+                }
             }));
             header_children.push(json!({ "type": "box", "grow": true, "children": [] }));
+            let mut reauth = button(
+                &format!("mcp_oauth_reauth:{server_idx}"),
+                match locale {
+                    UiLocale::En => "Re-authorize",
+                    UiLocale::Zh => "重新授权",
+                },
+                false,
+                true,
+                true,
+                &clip_chars(
+                    &match locale {
+                        UiLocale::En => format!("Clear the cached token and sign in again for {}", server.name),
+                        UiLocale::Zh => format!("清除令牌并重新授权 {}", server.name),
+                    },
+                    480,
+                ),
+            );
+            if pending {
+                reauth["disabled"] = json!(true);
+            }
+            header_children.push(reauth);
             header_children.push(button(
                 &format!("mcp_oauth_clear:{server_idx}"),
                 match locale {

@@ -315,3 +315,129 @@ fn parses_sse_config_and_transport_types() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn acp_servers_use_proxy_when_tools_disabled_and_keep_capability_filtering() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_mcp_acp_proxy_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".winc-complete")).unwrap();
+    fs::write(
+        root.join(".winc-complete/mcp.json"),
+        r#"{
+          "mcpServers": {
+            "local": { "command": "node", "args": ["server.js"] },
+            "remote": { "type": "http", "url": "https://example.com/mcp", "headers": { "X-Key": "k" } },
+            "events": { "type": "sse", "url": "https://example.com/sse" }
+          }
+        }"#,
+    )
+    .unwrap();
+    let keys = vec![
+        "local::echo".to_owned(),
+        "remote::fetch".to_owned(),
+        "events::stream".to_owned(),
+        "winc::read_file".to_owned(),
+    ];
+    let servers = workspace_mcp_servers_for_acp(&root, true, true, Some(&keys));
+    let by_name = |name: &str| {
+        servers
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap()
+    };
+    let local = by_name("local");
+    assert!(local.get("type").is_none(), "{local}");
+    assert_eq!(local["command"], clean_exe_path(&std::env::current_exe().unwrap()));
+    assert_eq!(local["args"], json!([]));
+    let config_json = local["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "WINC_MCP_PROXY_CONFIG")
+        .and_then(|item| item["value"].as_str())
+        .expect("proxy config env");
+    let parsed: McpServerConfig = serde_json::from_str(config_json).unwrap();
+    assert_eq!(parsed.name, "local");
+    assert_eq!(parsed.command, "node");
+    assert_eq!(parsed.args, vec!["server.js".to_owned()]);
+    let disabled_json = local["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "WINC_MCP_PROXY_DISABLED")
+        .and_then(|item| item["value"].as_str())
+        .expect("disabled env");
+    assert_eq!(disabled_json, "[\"echo\"]");
+
+    let remote = by_name("remote");
+    assert!(remote.get("type").is_none());
+    assert!(remote.get("url").is_none());
+    let remote_config: McpServerConfig = serde_json::from_str(
+        remote["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "WINC_MCP_PROXY_CONFIG")
+            .and_then(|item| item["value"].as_str())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(remote_config.url.as_deref(), Some("https://example.com/mcp"));
+    assert_eq!(
+        remote_config.headers,
+        vec![("X-Key".to_owned(), "k".to_owned())]
+    );
+    assert_eq!(remote_config.transport, McpTransport::Http);
+    assert_eq!(
+        remote["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "WINC_MCP_PROXY_DISABLED")
+            .and_then(|item| item["value"].as_str()),
+        Some("[\"fetch\"]")
+    );
+    // Proxy wrapping works even for transports the agent does not advertise.
+    let stdio_only = workspace_mcp_servers_for_acp(&root, false, false, Some(&keys));
+    assert!(stdio_only.iter().any(|item| item["name"] == "remote"));
+    assert!(stdio_only.iter().any(|item| item["name"] == "events"));
+
+    // Without disabled tools, capability filtering and direct entries are unchanged.
+    let direct = workspace_mcp_servers_for_acp(&root, false, false, Some(&[]));
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0]["name"], "local");
+    assert_eq!(direct[0]["command"], "node");
+    let http_only = workspace_mcp_servers_for_acp(&root, true, false, Some(&[]));
+    assert!(http_only.iter().any(|item| item["name"] == "remote"));
+    assert!(!http_only.iter().any(|item| item["name"] == "events"));
+
+    let builtin = builtin_winc_server_entry_with_disabled(
+        &root,
+        &[],
+        &["read_file".to_owned(), "search_files".to_owned()],
+    )
+    .expect("builtin entry");
+    let args: Vec<&str> = builtin["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(args.windows(2).any(|pair| pair == ["--disabled-tool", "read_file"]));
+    assert!(args.windows(2).any(|pair| pair == ["--disabled-tool", "search_files"]));
+    let plain = builtin_winc_server_entry(&root, &[]).expect("builtin entry");
+    assert!(!plain.to_string().contains("--disabled-tool"));
+
+    assert_eq!(
+        disabled_tool_names("local", Some(&keys)),
+        vec!["echo".to_owned()]
+    );
+    assert!(disabled_tool_names("unknown", Some(&keys)).is_empty());
+    assert!(disabled_tool_names("winc", Some(&keys))
+        .iter()
+        .any(|name| name == "read_file"));
+    let _ = fs::remove_dir_all(&root);
+}
+

@@ -38,12 +38,12 @@ impl ChatSession {
     }
 
     /// Attaches usage to the most recent assistant message (after a reply/tool call was pushed).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_last_usage(&mut self, usage: TokenUsage) {
         self.set_last_usage_with_model(usage, None);
     }
 
-    /// Same as [`Self::set_last_usage`], also recording the model that produced the reply.
+    /// Same as `set_last_usage`, also recording the model that produced the reply.
     pub fn set_last_usage_with_model(&mut self, usage: TokenUsage, model: Option<String>) {
         let conv = self.current_mut();
         if let Some(msg) = conv

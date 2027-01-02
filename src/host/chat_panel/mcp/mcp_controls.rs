@@ -141,6 +141,41 @@ impl Engine {
         self.render_chat_full();
     }
 
+    /// Clears the cached OAuth token, marks the server pending, and reconnects to start the
+    /// interactive OAuth flow again.
+    pub(super) fn mcp_oauth_reauth(&mut self, server_idx: usize) {
+        let Some((name, config)) = self.mcp_entries().get(server_idx).cloned() else {
+            return;
+        };
+        let Some(config) = config.filter(|c| c.oauth.is_some()) else {
+            return;
+        };
+        let Some(url) = config.url.clone() else {
+            return;
+        };
+        if let Err(err) = crate::mcp_oauth::clear_token(&name, &url) {
+            self.chat.session.last_error =
+                Some(format!("clear OAuth token for {name}: {err}"));
+            self.render_chat_full();
+            return;
+        }
+        if !self
+            .mcp_browser
+            .oauth_pending
+            .iter()
+            .any(|pending| pending == &name)
+        {
+            self.mcp_browser.oauth_pending.push(name);
+        }
+        self.chat.session.last_error = None;
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => "Opening browser for OAuth authorization…".to_owned(),
+            UiLocale::Zh => "正在打开浏览器进行 OAuth 授权…".to_owned(),
+        });
+        self.refresh_mcp();
+        self.render_chat_full();
+    }
+
     /// Inserts the composed `/mcp` prompt command for the active prompt draft.
     pub(super) fn insert_mcp_prompt_draft(&mut self) {
         let Some(draft) = self.mcp_browser.prompt_draft.clone() else {

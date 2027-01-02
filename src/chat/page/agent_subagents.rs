@@ -123,6 +123,33 @@ pub(super) fn agent_subagent_card(tasks: &[SubagentTask], locale: UiLocale) -> V
     for task in &tasks[start..] {
         let status = subagent_status_label(&task.status, locale);
         let mut parts = vec![status];
+        if let Some(role) = task
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+        {
+            parts.push(clip_chars(role, 40));
+        }
+        if let Some(mode) = task
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            parts.push(match (mode, locale) {
+                ("workspace", UiLocale::Zh) => "工作区".to_owned(),
+                (other, _) => clip_chars(other, 24),
+            });
+        }
+        if let Some(model) = task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            parts.push(clip_chars(model, 60));
+        }
         if let Some(session) = task
             .session
             .as_deref()
@@ -399,5 +426,27 @@ mod tests {
         assert!(dump.contains("subagent_task:8"), "{dump}");
         assert!(!dump.contains("subagent_task:1\""), "{dump}");
         assert!(!dump.contains("subagent_task:2\""), "{dump}");
+    }
+
+    #[test]
+    fn subagent_card_shows_role_mode_model_tags() {
+        let mut item = task(11, "running");
+        item.role = Some("reviewer".into());
+        item.mode = Some("workspace".into());
+        item.model = Some("alt-model".into());
+        item.session = Some("worker".into());
+        item.task = "Review changes".into();
+
+        let en = agent_subagent_card(&[item.clone()], UiLocale::En);
+        assert_eq!(
+            en["children"][1]["children"][0]["spans"][0]["text"],
+            "Running · reviewer · workspace · alt-model · session worker · Review changes"
+        );
+
+        let zh = agent_subagent_card(&[item], UiLocale::Zh);
+        assert_eq!(
+            zh["children"][1]["children"][0]["spans"][0]["text"],
+            "运行中 · reviewer · 工作区 · alt-model · 会话 worker · Review changes"
+        );
     }
 }

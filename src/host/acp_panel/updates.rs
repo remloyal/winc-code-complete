@@ -18,6 +18,14 @@ impl Engine {
             }
             return;
         }
+        if method == "quota/status_update" {
+            let text = crate::acp::quota_status_text(params);
+            if !text.trim().is_empty() {
+                self.chat.acp_quota_status_text = Some(text);
+                log_debug!("acp quota/status_update cached");
+            }
+            return;
+        }
         if method != "session/update" {
             return;
         }
@@ -310,12 +318,7 @@ impl Engine {
                 self.acp_apply_session_info(title, updated);
             }
             Update::Subagent(report) => {
-                let parent_session = self
-                    .chat
-                    .acp
-                    .as_ref()
-                    .and_then(|rt| rt.session_id.clone());
-                self.acp_report_subagent(report, parent_session);
+                self.acp_report_subagent(report);
             }
             // Directed session messages are handled on the child session that receives them.
             Update::Directed { .. } => {}

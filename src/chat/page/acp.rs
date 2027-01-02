@@ -17,6 +17,33 @@ pub enum NewMenuAction {
     ForkAcpSession,
     Authenticate,
     LoadMoreAcpSessions,
+    AcpStatus,
+    AcpLogout,
+    AcpConfigureProvider,
+    AcpDisableProvider,
+    AcpSessionOptions,
+    AcpToggleArchivedSessions,
+    AcpArchiveSession,
+}
+
+fn acp_session_display_title(session: &AcpSessionView, locale: UiLocale) -> String {
+    let base = session
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(session.id.as_str());
+    if session.archived {
+        format!(
+            "{base}{}",
+            match locale {
+                UiLocale::En => " (archived)",
+                UiLocale::Zh => "（已归档）",
+            }
+        )
+    } else {
+        base.to_owned()
+    }
 }
 
 /// One rendered entry of the top-right `+` menu.
@@ -102,6 +129,25 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
             note: None,
         });
     }
+    if view.can_list && view.can_archive {
+        let label = if view.showing_archived {
+            match locale {
+                UiLocale::En => "Hide archived ACP sessions",
+                UiLocale::Zh => "隐藏已归档 ACP 会话",
+            }
+        } else {
+            match locale {
+                UiLocale::En => "Show archived ACP sessions",
+                UiLocale::Zh => "显示已归档 ACP 会话",
+            }
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpToggleArchivedSessions,
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: view.showing_archived.then(|| current_note.to_owned()),
+        });
+    }
     if view.can_load || view.can_resume {
         if !view.sessions.is_empty() {
             let search = match locale {
@@ -116,13 +162,7 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
             });
         }
         for session in view.sessions.iter().take(20) {
-            let title = session
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| session.id.clone());
+            let title = acp_session_display_title(session, locale);
             let note = session
                 .updated
                 .as_deref()
@@ -196,6 +236,18 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
             note: None,
         });
     }
+    if view.session_id.is_some() && view.can_archive {
+        let label = match locale {
+            UiLocale::En => "Archive current ACP session",
+            UiLocale::Zh => "归档当前 ACP 会话",
+        };
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpArchiveSession,
+            label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
     if !view.auth_methods.is_empty() {
         let label = match locale {
             UiLocale::En => "Sign in to ACP agent…",
@@ -204,6 +256,59 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         items.push(NewMenuItem {
             action: NewMenuAction::Authenticate,
             label: label.to_owned(),
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.can_options {
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpSessionOptions,
+            label: match locale {
+                UiLocale::En => "ACP session options…".to_owned(),
+                UiLocale::Zh => "ACP 会话选项…".to_owned(),
+            },
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.can_auth_status || view.can_quota || view.can_providers {
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpStatus,
+            label: match locale {
+                UiLocale::En => "ACP status…".to_owned(),
+                UiLocale::Zh => "ACP 状态…".to_owned(),
+            },
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.can_logout {
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpLogout,
+            label: match locale {
+                UiLocale::En => "Sign out of ACP agent".to_owned(),
+                UiLocale::Zh => "退出 ACP 登录".to_owned(),
+            },
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+    }
+    if view.can_providers {
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpConfigureProvider,
+            label: match locale {
+                UiLocale::En => "Configure ACP provider…".to_owned(),
+                UiLocale::Zh => "配置 ACP Provider…".to_owned(),
+            },
+            group: Some(acp_group.to_owned()),
+            note: None,
+        });
+        items.push(NewMenuItem {
+            action: NewMenuAction::AcpDisableProvider,
+            label: match locale {
+                UiLocale::En => "Disable ACP provider…".to_owned(),
+                UiLocale::Zh => "禁用 ACP Provider…".to_owned(),
+            },
             group: Some(acp_group.to_owned()),
             note: None,
         });
@@ -463,12 +568,7 @@ pub fn acp_session_list_node(
         children.push(muted_text(&message));
     } else {
         for (index, session) in filtered {
-            let title = session
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(session.id.as_str());
+            let title = acp_session_display_title(session, locale);
             let note = session
                 .updated
                 .as_deref()
@@ -486,7 +586,7 @@ pub fn acp_session_list_node(
             };
             let mut row = vec![button(
                 &format!("acp_session_pick:{index}"),
-                &truncate_label(title, 80),
+                &truncate_label(&title, 80),
                 false,
                 true,
                 true,
@@ -871,6 +971,7 @@ mod tests {
                 title: Some("One".into()),
                 updated: None,
                 cwd: "/w".into(),
+                archived: false,
             }],
             auth_methods: vec![super::super::AcpAuthMethodView {
                 id: "oauth".into(),

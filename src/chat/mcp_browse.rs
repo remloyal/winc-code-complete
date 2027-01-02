@@ -61,6 +61,8 @@ pub struct McpBrowserState {
     pub prompt_error: Option<String>,
     /// `(server, uri)` pairs subscribed to `notifications/resources/updated`.
     pub subscribed: Vec<(String, String)>,
+    /// Servers waiting for an interactive OAuth re-authorization / reconnect to finish.
+    pub oauth_pending: Vec<String>,
 }
 
 impl McpBrowserState {
@@ -120,5 +122,9 @@ impl McpBrowserState {
         self.subscribed
             .iter()
             .any(|(s, u)| s == server && u == uri)
+    }
+
+    pub fn is_oauth_pending(&self, server: &str) -> bool {
+        self.oauth_pending.iter().any(|name| name == server)
     }
 }

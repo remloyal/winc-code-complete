@@ -2,109 +2,24 @@ use serde_json::Value;
 
 use super::client::Connection;
 use super::params::{
-    authenticate_params, session_fork_params, session_fork_params_with_dirs, session_id_params,
-    session_list_params, session_load_params, session_load_params_with_dirs, session_resume_params,
-    session_resume_params_with_dirs, session_set_config_option_params, session_set_mode_params,
+    authenticate_params, session_id_params, session_list_params_with_archived,
+    session_set_config_option_params, session_set_mode_params,
 };
 use super::parse::{listed_sessions, tool_report};
 use super::types::{AcpError, ListedSession, PermissionDecision, PermissionOption, ToolReport};
 
-/// Calls `session/list` and reads its result.
-#[allow(dead_code)]
-pub fn session_list(
+/// Calls `session/list` with optional archived session inclusion.
+pub fn session_list_with_archived(
     conn: &Connection,
     cwd: &str,
     cursor: Option<&str>,
+    include_archived: bool,
 ) -> Result<(Vec<ListedSession>, Option<String>), AcpError> {
-    let result = conn.request("session/list", session_list_params(cwd, cursor))?;
+    let result = conn.request(
+        "session/list",
+        session_list_params_with_archived(cwd, cursor, include_archived),
+    )?;
     Ok(listed_sessions(&result))
-}
-
-/// Calls `session/load`.
-#[allow(dead_code)]
-pub fn session_load(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/load",
-        session_load_params(session_id, cwd, mcp_servers),
-    )
-}
-
-/// Calls `session/resume`.
-#[allow(dead_code)]
-pub fn session_resume(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/resume",
-        session_resume_params(session_id, cwd, mcp_servers),
-    )
-}
-
-/// Calls `session/load` with optional additional workspace roots.
-#[allow(dead_code)]
-pub fn session_load_with_dirs(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-    additional_directories: &[String],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/load",
-        session_load_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
-    )
-}
-
-/// Calls `session/resume` with optional additional workspace roots.
-#[allow(dead_code)]
-pub fn session_resume_with_dirs(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-    additional_directories: &[String],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/resume",
-        session_resume_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
-    )
-}
-
-/// Calls experimental `session/fork` with optional additional workspace roots.
-#[allow(dead_code)]
-pub fn session_fork_with_dirs(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-    additional_directories: &[String],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/fork",
-        session_fork_params_with_dirs(session_id, cwd, mcp_servers, additional_directories),
-    )
-}
-
-/// Calls experimental `session/fork`.
-#[allow(dead_code)]
-pub fn session_fork(
-    conn: &Connection,
-    session_id: &str,
-    cwd: &str,
-    mcp_servers: &[Value],
-) -> Result<Value, AcpError> {
-    conn.request(
-        "session/fork",
-        session_fork_params(session_id, cwd, mcp_servers),
-    )
 }
 
 /// Calls `session/set_mode`.
@@ -133,19 +48,16 @@ pub fn session_set_config_option(
 }
 
 /// Calls `session/close`.
-#[allow(dead_code)]
 pub fn session_close(conn: &Connection, session_id: &str) -> Result<Value, AcpError> {
     conn.request("session/close", session_id_params(session_id))
 }
 
 /// Calls `session/delete`.
-#[allow(dead_code)]
 pub fn session_delete(conn: &Connection, session_id: &str) -> Result<Value, AcpError> {
     conn.request("session/delete", session_id_params(session_id))
 }
 
 /// Calls `authenticate`.
-#[allow(dead_code)]
 pub fn authenticate(conn: &Connection, method_id: &str) -> Result<Value, AcpError> {
     conn.request("authenticate", authenticate_params(method_id))
 }

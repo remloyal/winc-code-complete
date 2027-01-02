@@ -131,15 +131,48 @@ impl Engine {
 
     /// Calls `session/list` when the agent advertises the capability.
     pub fn acp_list_sessions(&mut self, cwd: String, cursor: Option<String>) -> bool {
-        let Some((supported, conn)) = self
-            .chat
-            .acp
+        self.acp_list_sessions_impl(cwd, cursor, false)
+    }
+
+    /// Refreshes the session list without replacing the current notice (used after archiving).
+    pub(in crate::host) fn acp_refresh_sessions_quiet(&mut self) -> bool {
+        let cwd = self
+            .workspace_root
             .as_ref()
-            .map(|rt| (rt.capabilities.list, rt.conn.clone()))
+            .map(|root| root.to_string_lossy().into_owned())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| ".".to_owned());
+        self.acp_list_sessions_impl(cwd, None, true)
+    }
+
+    fn acp_list_sessions_impl(
+        &mut self,
+        cwd: String,
+        cursor: Option<String>,
+        quiet: bool,
+    ) -> bool {
+        let Some((supported, conn, include_archived)) =
+            self.chat.acp.as_ref().map(|rt| {
+                (
+                    rt.capabilities.list,
+                    rt.conn.clone(),
+                    rt.capabilities.archive && self.chat.acp_include_archived_sessions,
+                )
+            })
         else {
+            if quiet {
+                return false;
+            }
             return self.acp_unavailable("No ACP agent is connected.", "尚未连接 ACP agent。");
         };
         if !supported {
+            if quiet {
+                return false;
+            }
             return self.acp_unavailable(
                 "The ACP agent does not support listing sessions.",
                 "ACP agent 不支持列出会话。",
@@ -149,10 +182,19 @@ impl Engine {
         let tab_id = self.active_tab_id;
         let append = cursor.as_deref().is_some_and(|cursor| !cursor.is_empty());
         thread::spawn(move || {
-            let result = crate::acp::session_list(&conn, &cwd, cursor.as_deref());
+            let result = crate::acp::session_list_with_archived(
+                &conn,
+                &cwd,
+                cursor.as_deref(),
+                include_archived,
+            );
             let _ = worker_tx.send(WorkerEvent::Acp {
                 tab_id,
-                event: AcpEvent::ListDone { result, append },
+                event: AcpEvent::ListDone {
+                    result,
+                    append,
+                    quiet,
+                },
             });
         });
         true

@@ -1,0 +1,414 @@
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+use crate::chat::session::ToolCall;
+use crate::chat::tools;
+use crate::chat::{AcpCompactionState, TodoItem, TodoStatus};
+use crate::i18n::UiLocale;
+
+use super::super::helpers::{bold_text, button, clip_chars, error_text, muted_text};
+
+const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
+const DETAIL_CHUNK_MAX_BYTES: usize = 1800;
+const DETAIL_MAX_CHUNKS: usize = 10;
+
+/// Renders long text as bounded `mono` `text` nodes (respecting Winc's per-node `text` limit
+/// and keeping node count small). Appends a truncation marker when clipped.
+fn chunked_detail_nodes(text: &str) -> Vec<Value> {
+    let mut nodes = Vec::new();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+    let mut total_chars = 0usize;
+    for ch in text.chars() {
+        if nodes.len() >= DETAIL_MAX_CHUNKS {
+            break;
+        }
+        if (buf_chars >= DETAIL_CHUNK_MAX_CHARS || buf.len() >= DETAIL_CHUNK_MAX_BYTES)
+            && !buf.is_empty()
+        {
+            if nodes.len() >= DETAIL_MAX_CHUNKS {
+                break;
+            }
+            nodes.push(json!({ "type": "text", "mono": true, "text": std::mem::take(&mut buf) }));
+            buf_chars = 0;
+            if nodes.len() >= DETAIL_MAX_CHUNKS {
+                break;
+            }
+        }
+        buf.push(ch);
+        buf_chars += 1;
+        total_chars += 1;
+    }
+    if !buf.is_empty() && nodes.len() < DETAIL_MAX_CHUNKS {
+        nodes.push(json!({ "type": "text", "mono": true, "text": buf }));
+    }
+    if text.chars().count() > total_chars {
+        nodes.push(muted_text("… (truncated)"));
+    }
+    nodes
+}
+
+pub(super) fn tool_call_card(
+    call: &ToolCall,
+    result: Option<&str>,
+    open: bool,
+    detail_key: &str,
+    locale: UiLocale,
+) -> Value {
+    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let summary = if args.is_object() {
+        if tools::is_known_tool(&call.name) {
+            tools::summarize_args(&call.name, &args)
+        } else {
+            // ACP tool calls carry their title in `name`; show a compact raw input preview.
+            let raw = call.arguments.trim();
+            if raw.is_empty() {
+                String::new()
+            } else {
+                clip_chars(&raw.split_whitespace().collect::<Vec<_>>().join(" "), 100)
+            }
+        }
+    } else {
+        clip_chars(&call.arguments, 80)
+    };
+    let mut spans = vec![
+        json!({ "text": "tool ", "dim": true }),
+        json!({ "text": clip_chars(&call.name, 120), "bold": true }),
+    ];
+    if !summary.is_empty() {
+        spans.push(json!({ "text": format!("  {}", clip_chars(&summary, 140)), "dim": true }));
+    }
+    let (details_label, hide_label, toggle_tip, args_label, result_label, running_label) =
+        match locale {
+            UiLocale::En => (
+                "Details",
+                "Hide",
+                "Toggle tool arguments and result preview",
+                "Arguments",
+                "Result",
+                "Running…",
+            ),
+            UiLocale::Zh => (
+                "详情",
+                "收起",
+                "展开或收起工具参数与结果预览",
+                "参数",
+                "结果",
+                "执行中…",
+            ),
+        };
+    let action_id = format!("tool_detail:{detail_key}");
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            { "type": "text", "spans": spans },
+            button(
+                &action_id,
+                if open { hide_label } else { details_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    })];
+
+    if open {
+        let pretty_args = if call.arguments.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                .unwrap_or_else(|| call.arguments.clone())
+        };
+        let mut detail_children = vec![
+            json!({
+                "type": "text",
+                "mono": true,
+                "muted": true,
+                "text": clip_chars(&format!("{} · {}", call.name, call.id), 180)
+            }),
+            muted_text(args_label),
+        ];
+        detail_children.extend(chunked_detail_nodes(&pretty_args));
+        detail_children.push(muted_text(result_label));
+        match result {
+            Some(content) if !content.trim().is_empty() => {
+                detail_children.extend(chunked_detail_nodes(content));
+            }
+            Some(_) => detail_children.push(muted_text(match locale {
+                UiLocale::En => "(empty result)",
+                UiLocale::Zh => "（空结果）",
+            })),
+            None => detail_children.push(muted_text(running_label)),
+        }
+        children.push(json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 4,
+            "children": detail_children
+        }));
+    }
+
+    json!({
+        "type": "box",
+        "style": "rail",
+        "gap": 2,
+        "children": children
+    })
+}
+
+pub(super) fn tool_result_card(name: &str, content: &str) -> Value {
+    let preview = clip_chars(content.trim_end(), 1200);
+    let mut children = vec![
+        json!({
+            "type": "text",
+            "spans": [
+                { "text": "result ", "dim": true },
+                { "text": name, "bold": true }
+            ]
+        }),
+        json!({ "type": "text", "mono": true, "muted": true, "text": preview }),
+    ];
+    let links = crate::host::path_links::extract_path_links(content, 4);
+    if !links.is_empty() {
+        let mut row = vec![muted_text("Open:")];
+        for link in links {
+            let id = format!("openpath:{}:{}:{}", link.line, link.column, link.path);
+            row.push(button(
+                &id,
+                &clip_chars(&link.label, 80),
+                false,
+                true,
+                true,
+                &link.label,
+            ));
+        }
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": row
+        }));
+    }
+    json!({
+        "type": "box",
+        "style": "rail",
+        "gap": 2,
+        "children": children
+    })
+}
+pub(super) fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
+    if items.is_empty() {
+        return None;
+    }
+    let done = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let title = match locale {
+        UiLocale::En => "Todo",
+        UiLocale::Zh => "待办",
+    };
+    let clear_label = match locale {
+        UiLocale::En => "Clear",
+        UiLocale::Zh => "清除",
+    };
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 4,
+        "children": [
+            bold_text(&format!("{title} {done}/{}", items.len())),
+            { "type": "box", "grow": true, "children": [] },
+            button("todo_clear", clear_label, false, true, true, clear_label)
+        ]
+    })];
+    for item in items {
+        let symbol = match item.status {
+            TodoStatus::Completed => "✓",
+            TodoStatus::InProgress => "◐",
+            TodoStatus::Pending => "○",
+        };
+        children.push(json!({
+            "type": "text",
+            "spans": [
+                {
+                    "text": symbol,
+                    "bold": item.status == TodoStatus::InProgress,
+                    "dim": item.status == TodoStatus::Completed
+                },
+                {
+                    "text": format!(" {}", item.text),
+                    "bold": item.status == TodoStatus::InProgress,
+                    "dim": item.status == TodoStatus::Completed
+                }
+            ]
+        }));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "todo_card",
+        "style": "surface",
+        "gap": 3,
+        "children": children
+    }))
+}
+
+pub(super) fn acp_compaction_card(
+    state: Option<&AcpCompactionState>,
+    locale: UiLocale,
+) -> Option<Value> {
+    let state = state?;
+    let status = state.status.trim().to_ascii_lowercase();
+    if state.compaction_id.is_empty() && status.is_empty() {
+        return None;
+    }
+    if status == "completed"
+        && state.summary.trim().is_empty()
+        && state.error.trim().is_empty()
+    {
+        return None;
+    }
+    let label = match (status.as_str(), locale) {
+        ("in_progress", UiLocale::En) => "compacting",
+        ("in_progress", UiLocale::Zh) => "压缩中",
+        ("completed", UiLocale::En) => "compacted",
+        ("completed", UiLocale::Zh) => "已压缩",
+        ("failed", UiLocale::En) => "compaction failed",
+        ("failed", UiLocale::Zh) => "压缩失败",
+        ("cancelled", UiLocale::En) => "compaction cancelled",
+        ("cancelled", UiLocale::Zh) => "压缩已取消",
+        ("", UiLocale::En) => "compaction",
+        ("", UiLocale::Zh) => "压缩",
+        (other, _) => other,
+    };
+    let title = match locale {
+        UiLocale::En => format!("Context: {label}"),
+        UiLocale::Zh => format!("上下文：{label}"),
+    };
+    let mut children = vec![bold_text(&title)];
+    if !state.summary.trim().is_empty() {
+        children.push(muted_text(&clip_chars(state.summary.trim(), 600)));
+    }
+    if !state.error.trim().is_empty() {
+        children.push(error_text(state.error.trim()));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "acp_compaction_card",
+        "style": "surface",
+        "gap": 2,
+        "children": children
+    }))
+}
+
+pub(super) fn background_terminals_card(
+    terminals: &[(u64, String)],
+    exits: &HashMap<u64, String>,
+    locale: UiLocale,
+) -> Option<Value> {
+    if terminals.is_empty() {
+        return None;
+    }
+    let title = match locale {
+        UiLocale::En => "Background commands",
+        UiLocale::Zh => "后台命令",
+    };
+    let show_label = match locale {
+        UiLocale::En => "Show",
+        UiLocale::Zh => "显示",
+    };
+    let kill_label = match locale {
+        UiLocale::En => "Kill",
+        UiLocale::Zh => "终止",
+    };
+    let close_label = match locale {
+        UiLocale::En => "Close",
+        UiLocale::Zh => "关闭",
+    };
+    let mut children = vec![bold_text(&format!("{title} ({})", terminals.len()))];
+    for (id, command) in terminals.iter().take(8) {
+        let status = exits
+            .get(id)
+            .map(|exit| format!(" ({exit})"))
+            .unwrap_or_default();
+        children.push(json!({
+            "type": "text",
+            "mono": true,
+            "muted": true,
+            "text": clip_chars(&format!("#{id} {command}{status}"), 180)
+        }));
+        let show_tip = match locale {
+            UiLocale::En => format!("Show terminal #{id}"),
+            UiLocale::Zh => format!("显示终端 #{id}"),
+        };
+        let kill_tip = match locale {
+            UiLocale::En => format!("Kill the process in terminal #{id}"),
+            UiLocale::Zh => format!("终止终端 #{id} 中的进程"),
+        };
+        let close_tip = match locale {
+            UiLocale::En => format!("Close terminal #{id} and remove it from this list"),
+            UiLocale::Zh => format!("关闭终端 #{id} 并从列表中移除"),
+        };
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": [
+                button(
+                    &format!("term_show:{id}"),
+                    show_label,
+                    false,
+                    true,
+                    true,
+                    &show_tip
+                ),
+                button(
+                    &format!("term_kill:{id}"),
+                    kill_label,
+                    false,
+                    true,
+                    true,
+                    &kill_tip
+                ),
+                button(
+                    &format!("term_close:{id}"),
+                    close_label,
+                    false,
+                    true,
+                    true,
+                    &close_tip
+                )
+            ]
+        }));
+    }
+    Some(json!({
+        "type": "box",
+        "id": "background_terminals_card",
+        "style": "surface",
+        "gap": 4,
+        "children": children
+    }))
+}
+
+pub(super) fn summary_card(summary: &str, locale: UiLocale) -> Value {
+    let title = match locale {
+        UiLocale::En => "Conversation summary",
+        UiLocale::Zh => "历史摘要",
+    };
+    json!({
+        "type": "box",
+        "id": "summary_card",
+        "style": "surface",
+        "gap": 2,
+        "children": [
+            bold_text(title),
+            muted_text(&clip_chars(summary, 320))
+        ]
+    })
+}

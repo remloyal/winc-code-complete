@@ -562,6 +562,23 @@ async fn e2e_mcp_templates_prompt_form_tool_toggle_and_oauth_clear() {
         .unwrap_or(Value::Null);
     assert!(saved["mcp_disabled_tools"].is_null(), "{saved}");
 
+    // OAuth re-authorize: clears the cached token, marks pending, and reconnects.
+    let reauth_id = host
+        .find_id("mcp_oauth_reauth:")
+        .expect("OAuth re-authorize button rendered");
+    host.click(&reauth_id).await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg
+                .to_string()
+                .contains("Opening browser for OAuth authorization…")
+    })
+    .await;
+    let tokens: Value =
+        serde_json::from_str(&std::fs::read_to_string(&tokens_path).expect("token file"))
+            .expect("valid token json");
+    assert_eq!(tokens["tokens"], json!({}), "{tokens}");
+
     // OAuth clear: removes the cached token and triggers a reconnect.
     let clear_id = host
         .find_id("mcp_oauth_clear:")

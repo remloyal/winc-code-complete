@@ -465,10 +465,15 @@ fn parses_capabilities_modes_and_config_options() {
                 "additionalDirectories": {},
                 "status": {},
                 "title": {},
-                "systemPrompt": { "mode": { "override": {} } }
+                "systemPrompt": { "mode": { "override": {} } },
+                "options": {},
+                "archive": {}
             },
             "promptCapabilities": { "image": true, "embeddedContext": true },
-            "mcpCapabilities": { "http": true, "sse": false, "acp": true }
+            "mcpCapabilities": { "http": true, "sse": false, "acp": true },
+            "providers": {},
+            "auth": { "status": {}, "logout": {} },
+            "quota": {}
         }
     }));
     assert_eq!(
@@ -490,6 +495,12 @@ fn parses_capabilities_modes_and_config_options() {
             title: true,
             system_prompt: true,
             system_prompt_override: true,
+            options: true,
+            archive: true,
+            providers: true,
+            auth_status: true,
+            auth_logout: true,
+            quota: true,
         }
     );
     assert_eq!(capabilities(&json!({})), Capabilities::default());
@@ -602,12 +613,17 @@ fn parses_capabilities_modes_and_config_options() {
     let (sessions, next) = listed_sessions(&json!({
         "sessions": [
             { "sessionId": "s1", "cwd": "/w", "title": "One", "updatedAt": "2026-01-01T00:00:00Z" },
+            { "sessionId": "s2", "cwd": "/w", "title": "Archived", "archived": true },
+            { "sessionId": "s3", "cwd": "/w", "sessionInfo": { "archived": {} } },
             { "sessionId": "" }
         ],
         "nextCursor": "c2"
     }));
-    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.len(), 3);
     assert_eq!(sessions[0].title.as_deref(), Some("One"));
+    assert!(!sessions[0].archived);
+    assert!(sessions[1].archived);
+    assert!(sessions[2].archived);
     assert_eq!(next.as_deref(), Some("c2"));
 
     assert_eq!(
@@ -698,6 +714,26 @@ fn parses_capabilities_modes_and_config_options() {
     assert_eq!(
         session_list_params("/w", Some("next")),
         json!({ "cwd": "/w", "cursor": "next" })
+    );
+    assert_eq!(
+        session_list_params_with_archived("/w", None, false),
+        session_list_params("/w", None)
+    );
+    assert_eq!(
+        session_list_params_with_archived("/w", Some("next"), true),
+        json!({ "cwd": "/w", "cursor": "next", "archived": "include" })
+    );
+    assert_eq!(
+        session_options_params("/w", &[], None),
+        json!({ "cwd": "/w" })
+    );
+    assert_eq!(
+        session_options_params("/w", &["/extra".to_owned()], Some(" s1 ")),
+        json!({
+            "cwd": "/w",
+            "additionalDirectories": ["/extra"],
+            "sessionId": "s1"
+        })
     );
     let mcp = vec![json!({
         "name": "fs",
@@ -837,6 +873,129 @@ fn parses_capabilities_modes_and_config_options() {
     let _ = std::fs::remove_file(&file);
     assert_eq!(session_id_params("s1"), json!({ "sessionId": "s1" }));
     assert_eq!(authenticate_params("login"), json!({ "methodId": "login" }));
+}
+
+#[test]
+fn parses_extended_status_providers_and_options() {
+    let auth = auth_status(&json!({
+        "state": "authenticated",
+        "accounts": [{
+            "label": "Account label",
+            "description": "desc",
+            "active": true,
+            "name": "User Name",
+            "email": "a@example.test",
+            "organization": "Org"
+        }]
+    }));
+    assert_eq!(auth.state, "authenticated");
+    assert_eq!(auth.accounts.len(), 1);
+    assert_eq!(auth.accounts[0].label, "Account label");
+    assert!(auth.accounts[0].active);
+    assert_eq!(
+        auth_status_text(&json!({
+            "state": "authenticated",
+            "accounts": [{ "label": "Account label", "active": true }]
+        })),
+        "Authenticated · Account label (active)"
+    );
+    assert_eq!(
+        auth_status_text(&json!({ "state": "unauthenticated", "accounts": [] })),
+        "Unauthenticated"
+    );
+
+    let quota = quota_status(&json!({
+        "pools": [{
+            "poolId": "p1",
+            "label": "Plan",
+            "state": "ok",
+            "meters": [{
+                "meterId": "m1",
+                "label": "Requests",
+                "unit": "requests",
+                "used": 120,
+                "limit": 1000,
+                "remaining": 880,
+                "percent": 12,
+                "status": "ok",
+                "resetAt": "2027-01-03T00:00:00Z"
+            }]
+        }]
+    }));
+    assert_eq!(quota.pools.len(), 1);
+    assert_eq!(quota.pools[0].meters[0].used, Some(120.0));
+    let text = quota_status_text(&json!({
+        "pools": [{
+            "poolId": "p1",
+            "label": "Plan",
+            "state": "ok",
+            "meters": [{
+                "meterId": "m1",
+                "label": "Requests",
+                "unit": "requests",
+                "used": 120,
+                "limit": 1000,
+                "percent": 12,
+                "status": "ok"
+            }]
+        }]
+    }));
+    assert!(text.contains("Plan"), "{text}");
+    assert!(text.contains("Requests"), "{text}");
+    assert!(text.contains("120/1000 requests"), "{text}");
+    assert!(text.contains("(12%)"), "{text}");
+    assert!(text.contains("ok"), "{text}");
+
+    let list = providers(&json!({
+        "providers": [
+            {
+                "providerId": "p1",
+                "supported": ["api-key", "oauth", "api-key"],
+                "required": true,
+                "current": {
+                    "apiType": "api-key",
+                    "baseUrl": "https://api.test",
+                    "headers": { "X-Test": "1" }
+                }
+            },
+            {
+                "providerId": "p2",
+                "supported": ["api-key"],
+                "required": false,
+                "current": null
+            }
+        ]
+    }));
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].supported, vec!["api-key", "oauth"]);
+    assert!(list[0].required);
+    assert!(list[0].is_enabled());
+    assert_eq!(
+        list[0].current.as_ref().unwrap().base_url.as_deref(),
+        Some("https://api.test")
+    );
+    assert_eq!(
+        list[0].current.as_ref().unwrap().headers,
+        vec![("X-Test".to_owned(), "1".to_owned())]
+    );
+    assert!(!list[1].is_enabled());
+
+    let options = session_options(&json!({
+        "modes": {
+            "currentModeId": "code",
+            "availableModes": [{ "id": "ask", "name": "Ask" }, { "id": "code", "name": "Code" }]
+        },
+        "configOptions": [{
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "m1",
+            "options": [{ "value": "m1", "name": "M1" }]
+        }]
+    }));
+    assert_eq!(options.modes.unwrap().current_mode_id, "code");
+    assert_eq!(options.config_options.len(), 1);
+    assert_eq!(options.config_options[0].id, "model");
 }
 
 #[test]

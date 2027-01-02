@@ -8,6 +8,7 @@ mod common;
 mod config;
 mod http;
 mod mock;
+mod proxy;
 mod sse;
 mod stdio;
 mod tools;
@@ -31,25 +32,30 @@ mod tests_tools;
 pub use crate::mcp_oauth::McpOAuthConfig;
 #[allow(unused_imports)]
 pub use client::{
-    check_server, connect_servers_report, reconnect, refresh_server_tools, McpConnection,
-    McpConnections, McpPrompt, McpPromptArg, McpResource, McpResourceContent, McpResourceTemplate,
-    McpTool,
+    connect_servers_report, reconnect, McpConnection, McpConnections, McpPrompt, McpPromptArg,
+    McpResource, McpResourceContent, McpResourceTemplate, McpTool,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use client::connect_servers;
+pub use client::{connect_servers, refresh_server_tools};
 #[allow(unused_imports)]
 pub use common::CALL_TIMEOUT;
 #[allow(unused_imports)]
 pub use config::{
-    builtin_winc_server_config, builtin_winc_server_entry, load_configs, load_configs_from,
-    parse_config_file, user_config_path, workspace_mcp_servers,
-    workspace_mcp_servers_for_capabilities, McpServerConfig, McpTransport,
+    builtin_winc_server_config, builtin_winc_server_entry,
+    builtin_winc_server_entry_with_disabled, clean_exe_path, disabled_tool_names, load_configs,
+    load_configs_from, parse_config_file, stored_disabled_tools, user_config_path,
+    workspace_mcp_servers_for_acp, McpServerConfig, McpTransport,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use config::{workspace_mcp_servers, workspace_mcp_servers_for_capabilities};
 #[allow(unused_imports)]
 pub use http::HttpConnection;
 #[allow(unused_imports)]
 pub use mock::run_mock_server;
+#[allow(unused_imports)]
+pub use proxy::run_mcp_proxy;
 #[allow(unused_imports)]
 pub use sse::SseConnection;
 #[allow(unused_imports)]

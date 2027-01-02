@@ -43,6 +43,10 @@ async fn main() {
         mcp::run_mock_server();
         return;
     }
+    if std::env::args().any(|arg| arg == "--mcp-proxy") {
+        mcp::run_mcp_proxy();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--mcp-workspace") {
         workspace_mcp::run_from_args(std::env::args().skip(1));
         return;

@@ -146,6 +146,26 @@ impl Engine {
                     engine.chat_agent_subagent_progress_event(seq, call_id, step);
                 });
             }
+            WorkerEvent::AgentSubagentToolRequest {
+                tab_id,
+                seq,
+                parent_call_id,
+                sub_call_id,
+                name,
+                arguments,
+                reply,
+            } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_agent_subagent_tool_request_event(
+                        seq,
+                        parent_call_id,
+                        sub_call_id,
+                        name,
+                        arguments,
+                        reply,
+                    );
+                });
+            }
             WorkerEvent::McpReady {
                 generation,
                 configs,
@@ -517,6 +537,8 @@ impl Engine {
                 | PendingRpcRequest::ChatRename { .. }
                 | PendingRpcRequest::ChatPickAuthMethod { .. }
                 | PendingRpcRequest::ChatPickAcpAgent { .. }
+                | PendingRpcRequest::AcpMenuPick { .. }
+                | PendingRpcRequest::AcpMenuInput { .. }
                 | PendingRpcRequest::AcpAuthTerminalOpen { .. }
                 | PendingRpcRequest::EditorCommand { .. }
                 | PendingRpcRequest::EditorKeys { .. }
@@ -649,6 +671,8 @@ impl Engine {
             | PendingRpcRequest::ChatRename { .. }
             | PendingRpcRequest::ChatPickAuthMethod { .. }
             | PendingRpcRequest::ChatPickAcpAgent { .. }
+            | PendingRpcRequest::AcpMenuPick { .. }
+            | PendingRpcRequest::AcpMenuInput { .. }
             | PendingRpcRequest::AcpAuthTerminalOpen { .. }
             | PendingRpcRequest::EditorCommand { .. }
             | PendingRpcRequest::EditorKeys { .. }

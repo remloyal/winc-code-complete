@@ -313,13 +313,16 @@ pub fn tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "spawn_subagent",
-                "description": "Run a read-only research subagent in a separate context. It can inspect workspace files with read_file/list_dir/grep_search/file_glob and returns a concise summary. Use for focused parallel investigation without polluting the main conversation. Pass an optional `session` name to continue a previous named subagent conversation.",
+                "description": "Run a subagent in a separate context and return a concise summary. Read-only by default (read_file/list_dir/grep_search/file_glob); optional `mode: \"workspace\"` also allows edit_file/create_file/delete_file/move_file and enabled MCP tools, gated by one parent approval card. Use for focused independent or parallel investigation. Optional `role` selects a built-in prompt (explorer default, reviewer, tester, implementer, planner; unknown roles add `Act as <role>.`), `model` overrides the model id, and `session` continues a named subagent conversation.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "task": { "type": "string", "description": "Specific research question or task for the subagent." },
                         "max_steps": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Maximum model steps (default 4)." },
-                        "session": { "type": "string", "description": "Optional named session to continue a previous subagent conversation." }
+                        "session": { "type": "string", "description": "Optional named session to continue a previous subagent conversation." },
+                        "mode": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional execution mode: read_only (default) inspects files only; workspace allows workspace file writes/deletes/moves and enabled MCP tools with one parent approval." },
+                        "role": { "type": "string", "description": "Optional role prompt: explorer (default), reviewer, tester, implementer, planner; unknown non-empty roles add `Act as <role>.`." },
+                        "model": { "type": "string", "description": "Optional model id override for this subagent (uses the active provider, base URL and API key)." }
                     },
                     "required": ["task"]
                 }
