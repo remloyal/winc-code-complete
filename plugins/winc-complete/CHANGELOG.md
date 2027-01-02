@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Compact composer layout and contextual help (2027-01-02)
+- Removed the permanently displayed tip banner above the composer (`Tip: /help …` / `提示：/help …`); usage guidance now lives in a shorter input placeholder (`/ for commands, @ for context`), freeing vertical space in every conversation.
+- Split composer controls into two intentional rows instead of letting Winc wrap them arbitrarily: the secondary row holds ACP controls or model / reasoning / approval-policy selects, while the primary row holds attachment icons, the now subtle (non-primary) mode switch, optional Regenerate, and Send/Stop at the right. Quick-model option text keeps `Display name · model id` and the mode tooltip still documents the `Chat → Agent → Plan → Goal` cycle.
+- **Verification**: 363 unit + 148 e2e = 511 tests passing; `cargo clippy --all-targets -- -D warnings` clean; `winc plugin check` 0 errors / 0 warnings. Version stays 0.0.20.
+
 ### Plan and Goal modes (2027-01-02)
 - **Mode infrastructure**: replaced `agent_mode: bool` with `WorkMode { Chat, Agent, Plan, Goal }` (serde lowercase strings + legacy bool tab-state migration); the composer mode button cycles `Chat → Agent → Plan → Goal → Chat` (ACP backend cycles `Chat ↔ Agent`), and tabs persist `work_mode`; ACP session loading sets Agent.
 - **Plan mode**: read-only planning for the default Agent backend using `plan_tool_schemas()` (read/search/LSP/fetch/todo + `exit_plan_mode`; writes, commands, MCP, subagents and delegation excluded) plus plan-specific system prompt and runtime guards. `exit_plan_mode` validates a markdown plan and opens `plan_review_card` (`plan_review_plan`) with `plan_approve` (**Approve & execute**: switches to Agent, aborts the Plan rig worker, appends the approval tool result and restarts the rig turn with Agent tools) and `plan_keep` (**Keep planning**: returns the plan for revision); pending review blocks input/mode switch and Stop clears it. `/plan`, `/plan off` and `/plan <message>` are intercepted; `/plan` is listed in the local slash palette.

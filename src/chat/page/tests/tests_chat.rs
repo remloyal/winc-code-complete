@@ -845,9 +845,9 @@ fn renders_four_work_modes_with_cycle_tooltip() {
     let session = sample_session();
     for (mode, label, primary) in [
         (WorkMode::Chat, "Mode: Chat", false),
-        (WorkMode::Agent, "Mode: Agent", true),
-        (WorkMode::Plan, "Mode: Plan", true),
-        (WorkMode::Goal, "Mode: Goal", true),
+        (WorkMode::Agent, "Mode: Agent", false),
+        (WorkMode::Plan, "Mode: Plan", false),
+        (WorkMode::Goal, "Mode: Goal", false),
     ] {
         let mut opts = base_opts("mock/m", UiLocale::En);
         opts.work_mode = mode;
@@ -870,6 +870,57 @@ fn renders_four_work_modes_with_cycle_tooltip() {
     let zh = serde_json::to_string(&build_nodes(&session, &zh_opts)).unwrap();
     assert!(zh.contains("\"text\":\"模式：Goal\""), "{zh}");
     assert!(zh.contains("点击循环切换：Chat → Agent → Plan → Goal"), "{zh}");
+}
+
+#[test]
+fn composer_hint_is_not_persistent_and_controls_are_split_into_two_rows() {
+    let session = sample_session();
+    let quick = vec![crate::chat::panel_settings::QuickModelChoice {
+        profile_id: "p1".into(),
+        profile_name: "Service".into(),
+        model_id: "m1".into(),
+        label: "Model 1".into(),
+    }];
+    let mut opts = base_opts("mock/m", UiLocale::Zh);
+    opts.quick_models = &quick;
+    let nodes = Value::Array(build_nodes(&session, &opts));
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(!text.contains("提示：/help"), "{text}");
+    assert!(!text.contains("Tip: /help"), "{text}");
+    assert!(text.contains("描述要构建的内容…（Enter 发送，Shift+Enter 换行；/ 查看命令，@ 添加上下文）"), "{text}");
+    fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+        if value.get("id").and_then(Value::as_str) == Some(id) {
+            return Some(value);
+        }
+        match value {
+            Value::Object(map) => map.values().find_map(|child| find_node(child, id)),
+            Value::Array(items) => items.iter().find_map(|child| find_node(child, id)),
+            _ => None,
+        }
+    }
+    fn find_row_parent<'a>(value: &'a Value, id: &str, parent: Option<&'a Value>) -> Option<&'a Value> {
+        if value.get("id").and_then(Value::as_str) == Some(id) {
+            return parent;
+        }
+        match value {
+            Value::Object(map) => map.values().find_map(|child| find_row_parent(child, id, Some(value))),
+            Value::Array(items) => items.iter().find_map(|child| find_row_parent(child, id, parent)),
+            _ => None,
+        }
+    }
+    let attach = find_node(&nodes, "attach").expect("attach button");
+    let mode = find_node(&nodes, "mode").expect("mode button");
+    let quick = find_node(&nodes, "quick_model").expect("quick model select");
+    assert_eq!(mode["primary"], json!(false), "{mode}");
+    assert_eq!(mode["subtle"], json!(true), "{mode}");
+    let attach_row = find_row_parent(&nodes, "attach", None).expect("attach row");
+    let mode_row = find_row_parent(&nodes, "mode", None).expect("mode row");
+    let quick_row = find_row_parent(&nodes, "quick_model", None).expect("quick row");
+    assert_eq!(attach_row, mode_row, "attach icons and mode share the primary row");
+    assert_ne!(attach_row, quick_row, "model selection is on the secondary row");
+    assert!(find_node(&nodes, "send").is_some());
+    let _ = attach;
+    let _ = quick;
 }
 
 #[test]

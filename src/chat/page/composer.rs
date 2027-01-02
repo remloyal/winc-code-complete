@@ -209,20 +209,6 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         }
     }
 
-    children.push(json!({
-        "type": "box",
-        "style": "surface",
-        "gap": 2,
-        "children": [muted_text(match locale {
-            UiLocale::En => {
-                "Tip: /help lists commands, @file:path[:lines] and @image:path add context, /clear resets."
-            }
-            UiLocale::Zh => {
-                "提示：/help 查看命令，@file:路径[:行范围] 与 @image:路径 添加上下文，/clear 清空。"
-            }
-        })]
-    }));
-
     children.push(slash_panel_node(session, locale));
     children.push(mention_panel_node(session, opts.workspace_root, locale));
     children.push(acp_command_bar(session, locale));
@@ -320,15 +306,16 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
     let mut mode_button = button(
         "mode",
         &mode_label,
-        is_agent_mode,
-        !is_agent_mode,
+        false,
+        true,
         true,
         mode_tip,
     );
     mode_button["disabled"] = json!(session.streaming);
     actions.push(mode_button);
+    let mut secondary_actions = Vec::new();
     let has_acp_controls = !acp_controls.is_empty();
-    actions.append(&mut acp_controls);
+    secondary_actions.append(&mut acp_controls);
     if !has_acp_controls {
         if !opts.quick_models.is_empty() {
             let mut options: Vec<Value> = opts
@@ -362,7 +349,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
                 }
             });
             quick_select["disabled"] = json!(session.streaming);
-            actions.push(quick_select);
+            secondary_actions.push(quick_select);
         }
         if !opts.reasoning_levels.is_empty() {
             let default_label = match locale {
@@ -405,7 +392,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
                 },
             );
             reasoning_select["disabled"] = json!(session.streaming);
-            actions.push(reasoning_select);
+            secondary_actions.push(reasoning_select);
         }
     }
     if let Some(policy) = opts.approval_policy {
@@ -420,7 +407,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
             },
         );
         policy_select["disabled"] = json!(session.streaming);
-        actions.push(policy_select);
+        secondary_actions.push(policy_select);
     }
     let has_user_turn = session
         .current()
@@ -498,6 +485,14 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
                 UiLocale::Zh => "发送消息",
             },
         ));
+    }
+    if !secondary_actions.is_empty() {
+        children.push(json!({
+            "type": "box",
+            "direction": "row",
+            "gap": 4,
+            "children": secondary_actions
+        }));
     }
     children.push(json!({
         "type": "box",
@@ -607,30 +602,14 @@ pub fn input_node(session: &ChatSession, locale: UiLocale) -> Value {
             ),
         }
     } else {
-        let mut command_list =
-            "/explain /fix /test /doc /refactor /export /compact /clear /help".to_owned();
-        if !session.custom_commands.is_empty() {
-            let extra = session
-                .custom_commands
-                .iter()
-                .take(4)
-                .map(|name| format!("/{name}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            command_list.push(' ');
-            command_list.push_str(&extra);
-            if session.custom_commands.len() > 4 {
-                command_list.push_str(" …");
-            }
-        }
         match locale {
             UiLocale::En => {
-                format!(
-                    "Describe what to build… (Enter to send, Shift+Enter newline; {command_list})"
-                )
+                "Describe what to build… (Enter to send, Shift+Enter newline; / for commands, @ for context)"
+                    .to_owned()
             }
             UiLocale::Zh => {
-                format!("描述要构建的内容…（Enter 发送，Shift+Enter 换行；{command_list}）")
+                "描述要构建的内容…（Enter 发送，Shift+Enter 换行；/ 查看命令，@ 添加上下文）"
+                    .to_owned()
             }
         }
     };
