@@ -7,7 +7,6 @@ use super::commands::{acp_argument_choice_row, acp_command_detail};
 pub enum NewMenuAction {
     NewChat,
     UseRigAgent,
-    UseAcpAgent { preset: String },
     ChooseAcpAgent,
     NewAcpChat,
     RefreshAcpSessions,
@@ -61,19 +60,6 @@ pub fn new_menu_items(acp: Option<&AcpMenuView>, locale: UiLocale) -> Vec<NewMen
         note: (acp.is_some() && !acp.is_some_and(|view| view.enabled))
             .then(|| current_note.to_owned()),
     });
-    if let Some(view) = acp {
-        let preset = view.current_agent.trim();
-        if !preset.is_empty() {
-            items.push(NewMenuItem {
-                action: NewMenuAction::UseAcpAgent {
-                    preset: preset.to_owned(),
-                },
-                label: format!("ACP Agent · {}", acp_agent_label(preset, locale)),
-                group: Some(agent_group.to_owned()),
-                note: view.enabled.then(|| current_note.to_owned()),
-            });
-        }
-    }
     items.push(NewMenuItem {
         action: NewMenuAction::ChooseAcpAgent,
         label: match locale {

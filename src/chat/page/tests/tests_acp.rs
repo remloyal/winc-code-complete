@@ -423,8 +423,8 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels[0], "New chat");
     assert!(labels.contains(&"Default Agent (rig-agent)"));
-    assert!(labels.contains(&"ACP Agent · Claude Code"));
     assert!(labels.contains(&"Choose ACP agent…"));
+    assert!(!labels.contains(&"ACP Agent · Claude Code"));
     assert!(!labels.contains(&"Codex"));
     assert!(!labels.contains(&"OpenCode"));
     assert!(!labels.contains(&"Custom ACP"));
@@ -438,17 +438,6 @@ fn builds_header_new_menu_with_acp_sessions_auth_and_usage() {
     assert!(labels.contains(&"Delete current ACP session"));
     assert!(labels.contains(&"Fork current ACP session"));
     assert!(labels.contains(&"Sign in to ACP agent…"));
-    let claude = items
-        .iter()
-        .find(|item| item.label == "ACP Agent · Claude Code")
-        .unwrap();
-    assert_eq!(
-        claude.action,
-        NewMenuAction::UseAcpAgent {
-            preset: "claude".into()
-        }
-    );
-    assert_eq!(claude.note.as_deref(), Some("current"));
     assert!(items
         .iter()
         .find(|item| item.label == "Default Agent (rig-agent)")

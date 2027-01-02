@@ -101,12 +101,6 @@ impl Engine {
                 }
                 self.apply_agent_choice("rig", None);
             }
-            page::NewMenuAction::UseAcpAgent { preset } => {
-                if busy {
-                    return;
-                }
-                self.apply_agent_choice("acp", Some(&preset));
-            }
             page::NewMenuAction::ChooseAcpAgent => {
                 if busy {
                     return;

@@ -676,13 +676,10 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .await;
     assert!(menu_index(&first, "Default Agent (rig-agent)").is_some(), "{first}");
     assert!(
-        menu_index(&first, "ACP Agent · Custom ACP").is_some(),
-        "{first}"
-    );
-    assert!(
         menu_index(&first, "Choose ACP agent…").is_some(),
         "{first}"
     );
+    assert!(menu_index(&first, "ACP Agent · Custom ACP").is_none(), "{first}");
     assert!(menu_index(&first, "Claude Code").is_none(), "{first}");
     assert!(menu_index(&first, "Codex").is_none(), "{first}");
     assert!(menu_index(&first, "OpenCode").is_none(), "{first}");
@@ -720,11 +717,9 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .as_array()
         .unwrap()
         .clone();
-    let codex_option = codex_options
+    assert!(codex_options
         .iter()
-        .find(|option| option["label"] == "ACP Agent · Codex")
-        .unwrap();
-    assert_eq!(codex_option["note"], "current", "{codex}");
+        .all(|option| !option["label"].as_str().is_some_and(|label| label.starts_with("ACP Agent ·"))));
     let builtin_option = codex_options
         .iter()
         .find(|option| option["label"] == "Default Agent (rig-agent)")
@@ -754,11 +749,9 @@ async fn e2e_acp_menu_agent_switches_and_starts_conversation() {
         .as_array()
         .unwrap()
         .clone();
-    let opencode_option = opencode_options
+    assert!(opencode_options
         .iter()
-        .find(|option| option["label"] == "ACP Agent · OpenCode")
-        .unwrap();
-    assert_eq!(opencode_option["note"], "current", "{opencode}");
+        .all(|option| !option["label"].as_str().is_some_and(|label| label.starts_with("ACP Agent ·"))));
     assert!(opencode_options
         .iter()
         .all(|option| option["label"] != "Codex"));

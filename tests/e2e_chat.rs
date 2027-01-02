@@ -4575,8 +4575,8 @@ async fn e2e_chat_acp_header_menu_sessions_and_auth() {
     let first_text = first.to_string();
     assert!(first_text.contains("\"id\":\"new_menu\""), "{first_text}");
     assert!(first_text.contains("New ACP conversation"), "{first_text}");
-    assert!(first_text.contains("ACP Agent · Custom ACP"), "{first_text}");
     assert!(first_text.contains("Choose ACP agent…"), "{first_text}");
+    assert!(!first_text.contains("ACP Agent ·"), "{first_text}");
     assert!(!first_text.contains("\"label\":\"Claude Code\""), "{first_text}");
 
     // The New ACP conversation entry resets the chat and enters Agent mode.
