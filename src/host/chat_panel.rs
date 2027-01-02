@@ -19,11 +19,13 @@ use crate::chat::panel_settings::{
 };
 use crate::chat::rules;
 use crate::chat::session::{
-    extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, ToolCall, CHAT_SYSTEM_PROMPT,
+    extract_first_code_block, ApplyTarget, ChatMessage, ContextItem, GoalPhase, GoalState, ToolCall,
+    CHAT_SYSTEM_PROMPT, DEFAULT_GOAL_MAX_ROUNDS,
 };
 use crate::chat::tools;
 use crate::chat::{
-    commands, ChatEditorPurpose, ConnectionTest, EditedFile, PendingApproval, CHAT_FLUSH_INTERVAL,
+    commands, ChatEditorPurpose, ConnectionTest, EditedFile, PendingApproval, PendingPlanReview,
+    CHAT_FLUSH_INTERVAL,
 };
 use crate::config::{apply_autocomplete_role, PluginConfig};
 use crate::i18n::UiLocale;

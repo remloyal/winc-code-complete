@@ -372,8 +372,8 @@ pub(in crate::host) struct StoredTabsState {
 pub(in crate::host) struct StoredTabState {
     pub(in crate::host) id: u64,
     pub(in crate::host) conversation_id: u64,
-    #[serde(default)]
-    pub(in crate::host) agent_mode: bool,
+    #[serde(default, alias = "agent_mode")]
+    pub(in crate::host) work_mode: crate::chat::WorkMode,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(in crate::host) draft: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

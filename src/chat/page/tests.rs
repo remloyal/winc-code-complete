@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::session::ChatMessage;
+use crate::chat::WorkMode;
 
 mod tests_acp;
 mod tests_chat;
@@ -30,9 +31,11 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         locale,
         history_mode: false,
         settings_mode: false,
-        agent_mode: false,
+        work_mode: WorkMode::Chat,
         concise_chat: false,
         pending_approval: None,
+        pending_plan_review: None,
+        goal: None,
         tab_close_confirm: None,
         edited_paths: &[],
         settings_draft: None,

@@ -46,7 +46,7 @@ impl Engine {
             .unwrap_or(valid.len() - 1);
         let active_id = valid[active_index].id;
         let active_conversation = valid[active_index].conversation_id;
-        let active_mode = valid[active_index].agent_mode;
+        let active_mode = valid[active_index].work_mode;
         let active_draft = valid[active_index].draft.clone();
         let active_attached = valid[active_index]
             .attached
@@ -67,7 +67,7 @@ impl Engine {
             return;
         }
         self.chat.tab = crate::chat::TabState::default();
-        self.chat.tab.agent_mode = active_mode;
+        self.chat.tab.work_mode = active_mode;
         self.active_tab_id = active_id;
         self.restore_delegated_tasks_for_conversation();
         self.restore_subagent_tasks_for_conversation();
@@ -79,7 +79,7 @@ impl Engine {
                 id: tab.id,
                 conversation_id: tab.conversation_id,
                 tab: crate::chat::TabState {
-                    agent_mode: tab.agent_mode,
+                    work_mode: tab.work_mode,
                     ..Default::default()
                 },
                 ui: crate::chat::session::SessionUiState {
@@ -117,7 +117,7 @@ impl Engine {
                 tabs.push(StoredTabState {
                     id: *id,
                     conversation_id: self.chat.session.active_conversation_id(),
-                    agent_mode: self.chat.agent_mode,
+                    work_mode: self.chat.work_mode,
                     draft: self.chat.session.draft.clone(),
                     attached: self
                         .chat
@@ -132,7 +132,7 @@ impl Engine {
                 tabs.push(StoredTabState {
                     id: tab.id,
                     conversation_id: tab.conversation_id,
-                    agent_mode: tab.tab.agent_mode,
+                    work_mode: tab.tab.work_mode,
                     draft: tab.ui.draft.clone(),
                     attached: tab
                         .ui
@@ -446,7 +446,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.active_acp_backend() {
+        if self.chat.work_mode.is_agent() && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -506,7 +506,7 @@ impl Engine {
 
     pub(in crate::host) fn reuse_current_tab(
         &mut self,
-        agent_mode: bool,
+        work_mode: crate::chat::WorkMode,
         title_reset: bool,
         agent_choice: Option<(crate::config::AgentBackend, String)>,
     ) {
@@ -531,7 +531,7 @@ impl Engine {
             self.set_active_agent_choice(backend, &acp_agent);
         }
         self.chat.tab = crate::chat::TabState::default();
-        self.chat.tab.agent_mode = agent_mode;
+        self.chat.tab.work_mode = work_mode;
         self.clear_ui_modes();
         self.save_tabs_state();
         self.sync_acp_view();
@@ -539,28 +539,28 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.active_acp_backend() {
+        if self.chat.work_mode.is_agent() && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
 
     /// Creates a new session tab with a fresh conversation. When `reuse_empty` is true, a
     /// completely untouched empty tab is reset instead (used by backend switching).
-    pub(crate) fn open_new_chat_tab(&mut self, agent_mode: bool, reuse_empty: bool) {
-        self.open_new_chat_tab_with_agent(agent_mode, reuse_empty, None);
+    pub(crate) fn open_new_chat_tab(&mut self, work_mode: crate::chat::WorkMode, reuse_empty: bool) {
+        self.open_new_chat_tab_with_agent(work_mode, reuse_empty, None);
     }
 
     /// Like `open_new_chat_tab`, optionally applying an explicit agent backend/ACP preset to
     /// the new/reset conversation. Other tabs keep their own ACP agent and running session.
     pub(crate) fn open_new_chat_tab_with_agent(
         &mut self,
-        agent_mode: bool,
+        work_mode: crate::chat::WorkMode,
         reuse_empty: bool,
         agent_choice: Option<(crate::config::AgentBackend, String)>,
     ) {
         let inherited = agent_choice.unwrap_or_else(|| self.active_agent_choice());
         if reuse_empty && self.current_tab_is_reusable() {
-            self.reuse_current_tab(agent_mode, true, Some(inherited));
+            self.reuse_current_tab(work_mode, true, Some(inherited));
             return;
         }
         let old = self.capture_active_tab();
@@ -574,7 +574,7 @@ impl Engine {
         self.active_tab_id = id;
         self.tab_order.push(id);
         self.chat.tab = crate::chat::TabState::default();
-        self.chat.tab.agent_mode = agent_mode;
+        self.chat.tab.work_mode = work_mode;
         self.clear_ui_modes();
         self.save_tabs_state();
         self.sync_acp_view();
@@ -582,7 +582,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.active_acp_backend() {
+        if self.chat.work_mode.is_agent() && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -610,7 +610,7 @@ impl Engine {
             }
             return;
         }
-        let agent_mode = self.chat.agent_mode;
+        let work_mode = self.chat.work_mode;
         if self.current_tab_is_reusable() {
             self.chat_reset_acp();
             self.clear_background_terminals();
@@ -620,14 +620,14 @@ impl Engine {
                 .apply_ui_state(crate::chat::session::SessionUiState::default());
             self.chat.session.activate_conversation(conversation_id);
             self.chat.tab = crate::chat::TabState::default();
-            self.chat.tab.agent_mode = agent_mode;
+            self.chat.tab.work_mode = work_mode;
             self.restore_delegated_tasks_for_conversation();
         self.restore_subagent_tasks_for_conversation();
             self.clear_ui_modes();
             self.save_tabs_state();
             self.sync_acp_view();
             self.render_chat_full();
-            if self.chat.agent_mode && self.active_acp_backend() {
+            if self.chat.work_mode.is_agent() && self.active_acp_backend() {
                 self.prewarm_acp();
             }
             return;
@@ -638,7 +638,7 @@ impl Engine {
         self.active_tab_id = id;
         self.tab_order.push(id);
         self.chat.tab = crate::chat::TabState::default();
-        self.chat.tab.agent_mode = agent_mode;
+        self.chat.tab.work_mode = work_mode;
         self.chat
             .session
             .apply_ui_state(crate::chat::session::SessionUiState::default());
@@ -652,7 +652,7 @@ impl Engine {
         if self.chat.open {
             self.focus_chat_input();
         }
-        if self.chat.agent_mode && self.active_acp_backend() {
+        if self.chat.work_mode.is_agent() && self.active_acp_backend() {
             self.prewarm_acp();
         }
     }
@@ -823,7 +823,7 @@ impl Engine {
             return;
         };
         if tab_id == self.active_tab_id {
-            let agent_mode = self.chat.agent_mode;
+            let work_mode = self.chat.work_mode;
             self.reset_active_tab_for_discard();
             self.pending.retain(|_, entry| entry.tab_id != tab_id);
             self.tab_order.remove(position);
@@ -837,7 +837,7 @@ impl Engine {
                 self.active_tab_id = new_id;
                 self.tab_order.push(new_id);
                 self.chat.tab = crate::chat::TabState::default();
-                self.chat.tab.agent_mode = agent_mode;
+                self.chat.tab.work_mode = work_mode;
             } else {
                 let next_position = position.min(self.tab_order.len().saturating_sub(1));
                 let next_id = self.tab_order[next_position];
@@ -854,7 +854,7 @@ impl Engine {
             }
             if !self.chat.history_mode
                 && !self.chat.settings_mode
-                && self.chat.agent_mode
+                && self.chat.work_mode.is_agent()
                 && self.active_acp_backend()
             {
                 self.prewarm_acp();
@@ -1004,5 +1004,34 @@ impl Engine {
         if let Some(task) = self.chat.task.take() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_tab_state_reads_legacy_agent_mode_and_saves_work_mode() {
+        let legacy: StoredTabsState = serde_json::from_str(
+            r#"{"tabs":[{"id":1,"conversation_id":1,"agent_mode":true}],"active_tab_id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.tabs[0].work_mode, crate::chat::WorkMode::Agent);
+        let legacy_false: StoredTabsState = serde_json::from_str(
+            r#"{"tabs":[{"id":1,"conversation_id":1,"agent_mode":false}],"active_tab_id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_false.tabs[0].work_mode, crate::chat::WorkMode::Chat);
+
+        let saved = serde_json::to_string(&StoredTabState {
+            id: 1,
+            conversation_id: 1,
+            work_mode: crate::chat::WorkMode::Plan,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(saved.contains("\"work_mode\":\"plan\""), "{saved}");
+        assert!(!saved.contains("agent_mode"), "{saved}");
     }
 }

@@ -5,7 +5,7 @@ use crate::chat::session::{ChatMessage, ChatSession};
 use crate::chat::{EditedFile, EditedFileKind};
 use crate::i18n::UiLocale;
 
-use super::super::helpers::{button, clip_chars, muted_text};
+use super::super::helpers::{button, clip_chars, markdown, muted_text};
 use super::super::{acp_view, stream_markdown_node};
 use super::cards::chunked_thought_nodes;
 
@@ -71,24 +71,42 @@ pub(super) fn pinned_messages_card(
 
 pub(super) fn empty_state_nodes(
     session: &ChatSession,
-    agent_mode: bool,
+    work_mode: crate::chat::WorkMode,
     locale: UiLocale,
 ) -> Vec<Value> {
-    let mut children = vec![muted_text(match (agent_mode, locale) {
-        (false, UiLocale::En) => {
+    let hint = match (
+        work_mode.is_plan(),
+        work_mode.is_goal(),
+        work_mode.is_agent(),
+        locale,
+    ) {
+        (true, _, _, UiLocale::En) => {
+            "Plan mode: explore read-only and present a plan before editing."
+        }
+        (true, _, _, UiLocale::Zh) => {
+            "Plan 模式：只读探索，在修改前提交计划供审阅。"
+        }
+        (false, true, _, UiLocale::En) => {
+            "Goal mode: type an objective (or use /goal <objective>); the agent continues autonomously until the goal is complete or paused."
+        }
+        (false, true, _, UiLocale::Zh) => {
+            "Goal 模式：输入目标（或使用 /goal <目标>）；智能体会自动持续推进，直到目标完成或暂停。"
+        }
+        (false, false, false, UiLocale::En) => {
             "Ask about your code. Commands: /explain /fix /test /doc /refactor /compact /clear"
         }
-        (false, UiLocale::Zh) => {
+        (false, false, false, UiLocale::Zh) => {
             "向模型提问代码问题。可用命令：/explain /fix /test /doc /refactor /compact /clear"
         }
-        (true, UiLocale::En) => {
+        (false, false, true, UiLocale::En) => {
             "Agent mode: the model can inspect and edit workspace files. Writes and commands need your approval."
         }
-        (true, UiLocale::Zh) => {
+        (false, false, true, UiLocale::Zh) => {
             "Agent 模式：模型可读取和修改工作区文件；写文件与运行命令需你批准。"
         }
-    })];
-    if !session.custom_commands.is_empty() && !agent_mode {
+    };
+    let mut children = vec![muted_text(hint)];
+    if !session.custom_commands.is_empty() && !work_mode.is_agent() {
         let names = session
             .custom_commands
             .iter()
@@ -231,6 +249,50 @@ pub(super) fn streaming_node(
             stream_markdown_node(initial)
         ]
     }))
+}
+
+pub(super) fn plan_review_card(plan: &str, locale: UiLocale) -> Value {
+    let (title, approve_label, keep_label, approve_tip, keep_tip, hint) = match locale {
+        UiLocale::En => (
+            "Plan review",
+            "Approve & execute",
+            "Keep planning",
+            "Approve the plan and switch to Agent mode to execute it",
+            "Ask the model to keep refining the plan",
+            "Approving switches to Agent mode and starts executing the plan.",
+        ),
+        UiLocale::Zh => (
+            "计划审阅",
+            "批准并执行",
+            "继续规划",
+            "批准计划并切换到 Agent 模式执行",
+            "让模型继续完善计划",
+            "批准后将切换到 Agent 模式并开始执行计划。",
+        ),
+    };
+    json!({
+        "type": "box",
+        "id": "plan_review_card",
+        "style": "card",
+        "gap": 8,
+        "children": [
+            {
+                "type": "text",
+                "spans": [{ "text": title, "bold": true }]
+            },
+            markdown("plan_review_plan", plan),
+            muted_text(hint),
+            {
+                "type": "box",
+                "direction": "row",
+                "gap": 6,
+                "children": [
+                    button("plan_approve", approve_label, true, false, false, approve_tip),
+                    button("plan_keep", keep_label, false, true, false, keep_tip)
+                ]
+            }
+        ]
+    })
 }
 
 pub(super) fn approval_card(summary: &str, detail: &str, locale: UiLocale) -> Value {

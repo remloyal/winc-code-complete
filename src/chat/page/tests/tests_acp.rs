@@ -47,7 +47,7 @@ fn builds_acp_session_search_popup_and_filters() {
 
     let s = sample_session();
     let mut opts = base_opts("ACP · Mock", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.acp_menu = Some(&menu);
     opts.acp_session_picker = Some(&picker);
     let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
@@ -93,7 +93,7 @@ fn builds_acp_option_picker_for_many_choices() {
     }));
     let s = sample_session();
     let mut opts = base_opts("ACP · Mock", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
     assert!(text.contains("\"id\":\"acp_config_pick:model\""), "{text}");
     assert!(!text.contains("\"id\":\"acp_config:model\""), "{text}");
@@ -198,7 +198,7 @@ fn builds_acp_mode_config_commands_and_thought() {
     let mut s = sample_session();
     s.streaming = true;
     let mut opts = base_opts("ACP · Claude", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let quick = vec![QuickModelChoice {
         profile_id: "p1".into(),
         profile_name: "Service".into(),
@@ -225,13 +225,13 @@ fn builds_acp_mode_config_commands_and_thought() {
     assert!(text.contains("Checking the files"), "{text}");
     assert!(text.contains("\"disabled\":true"), "{text}");
 
-    opts.agent_mode = false;
+    opts.work_mode = WorkMode::Chat;
     let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
     assert!(!text.contains("acp_mode"), "{text}");
     assert!(!text.contains("acp_config:model"), "{text}");
     assert!(!text.contains("acp_thought"), "{text}");
 
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     s.streaming = false;
     s.show_help = true;
     s.draft.clear();
@@ -353,7 +353,7 @@ fn dedupes_acp_thinking_modes_and_localizes_option_labels() {
     let mut s = sample_session();
     s.show_help = true;
     let mut opts = base_opts("ACP · pi", UiLocale::Zh);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
     assert!(!text.contains("\"id\":\"acp_mode\""), "{text}");
     assert!(text.contains("\"id\":\"acp_config:model\""), "{text}");
@@ -927,7 +927,7 @@ fn renders_acp_queue_card_with_actions_and_queue_placeholder() {
     let mut session = sample_session();
     session.streaming = true;
     let mut opts = base_opts("ACP · Mock", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.acp_queue = &queue;
     let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(text.contains("Queue a follow-up"), "{text}");

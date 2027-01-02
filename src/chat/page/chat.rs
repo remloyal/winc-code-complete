@@ -9,20 +9,22 @@ mod usage;
 
 pub(crate) use usage::format_duration_ms;
 
-use cards::{acp_compaction_card, background_terminals_card, summary_card, todo_card};
+use cards::{acp_compaction_card, background_terminals_card, goal_card, summary_card, todo_card};
 use messages::{message_matches_search, push_messages};
 use sections::{
     acp_thought_node, approval_card, edited_files_card, empty_state_nodes, pinned_messages_card,
-    streaming_node, streaming_thought_node,
+    plan_review_card, streaming_node, streaming_thought_node,
 };
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_chat(
     session: &ChatSession,
     locale: UiLocale,
-    agent_mode: bool,
+    work_mode: crate::chat::WorkMode,
     concise_chat: bool,
     pending_approval: Option<(&str, &str)>,
+    pending_plan_review: Option<&str>,
+    goal: Option<&crate::chat::session::GoalState>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
     acp_compaction: Option<&AcpCompactionState>,
@@ -35,11 +37,15 @@ pub(super) fn build_chat(
     tool_details_open: &std::collections::HashSet<String>,
     stream_thought: &str,
 ) -> Value {
+    let agent_mode = work_mode.is_agent();
     let current_model = model_label
         .split_once('/')
         .map(|(_, m)| m)
         .unwrap_or(model_label);
     let mut children = Vec::new();
+    if let Some(goal) = goal {
+        children.push(goal_card(goal, locale));
+    }
     if let Some(card) = todo_card(todo_items, locale) {
         children.push(card);
     }
@@ -93,7 +99,7 @@ pub(super) fn build_chat(
         children.push(card);
     }
     if current.messages.is_empty() && !session.streaming {
-        children.extend(empty_state_nodes(session, agent_mode, locale));
+        children.extend(empty_state_nodes(session, work_mode, locale));
     }
     push_messages(
         &mut children,
@@ -118,6 +124,9 @@ pub(super) fn build_chat(
     }
     if let Some(node) = streaming_node(session, agent_mode, locale) {
         children.push(node);
+    }
+    if let Some(plan) = pending_plan_review {
+        children.push(plan_review_card(plan, locale));
     }
     if let Some((summary, detail)) = pending_approval {
         children.push(approval_card(summary, detail, locale));
@@ -145,9 +154,11 @@ pub(super) fn build_chat(
 pub fn chat_root_node(
     session: &ChatSession,
     locale: UiLocale,
-    agent_mode: bool,
+    work_mode: crate::chat::WorkMode,
     concise_chat: bool,
     pending_approval: Option<(&str, &str)>,
+    pending_plan_review: Option<&str>,
+    goal: Option<&crate::chat::session::GoalState>,
     edited_paths: &[EditedFile],
     todo_items: &[TodoItem],
     acp_compaction: Option<&AcpCompactionState>,
@@ -162,9 +173,11 @@ pub fn chat_root_node(
     build_chat(
         session,
         locale,
-        agent_mode,
+        work_mode,
         concise_chat,
         pending_approval,
+        pending_plan_review,
+        goal,
         edited_paths,
         todo_items,
         acp_compaction,

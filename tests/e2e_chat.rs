@@ -5592,8 +5592,8 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
         .expect("tab state should be saved");
     assert_eq!(saved["tabs"].as_array().map(Vec::len), Some(2), "{saved}");
     assert_eq!(saved["active_tab_id"], json!(2), "{saved}");
-    assert_eq!(saved["tabs"][1]["agent_mode"], json!(true), "{saved}");
-    assert_eq!(saved["tabs"][0]["agent_mode"], json!(false), "{saved}");
+    assert_eq!(saved["tabs"][1]["work_mode"], json!("agent"), "{saved}");
+    assert_eq!(saved["tabs"][0]["work_mode"], json!("chat"), "{saved}");
     assert_eq!(saved["tabs"][1]["draft"], json!("draft on tab two"), "{saved}");
     assert!(
         saved["tabs"][1]["attached"][0]["label"]

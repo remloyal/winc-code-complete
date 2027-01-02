@@ -521,6 +521,7 @@ mod tests {
             delegated_tasks: Vec::new(),
             subagent_tasks: Vec::new(),
             subagent_sessions: Vec::new(),
+            goal: None,
         }
     }
 

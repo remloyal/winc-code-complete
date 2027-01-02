@@ -6,7 +6,7 @@ impl Engine {
         let mut view = page::AcpMenuView {
             enabled,
             current_agent: self.active_acp_agent(),
-            agent_mode: self.chat.agent_mode,
+            agent_mode: self.chat.work_mode.is_agent(),
             ..Default::default()
         };
         if let Some(rt) = &self.chat.acp {
@@ -95,13 +95,13 @@ impl Engine {
                 if busy {
                     return;
                 }
-                self.open_new_chat_tab(self.chat.agent_mode, false);
+                self.open_new_chat_tab(self.chat.work_mode, false);
             }
             page::NewMenuAction::NewAcpChat => {
                 if busy {
                     return;
                 }
-                self.open_new_chat_tab(true, false);
+                self.open_new_chat_tab(crate::chat::WorkMode::Agent, false);
             }
             page::NewMenuAction::UseRigAgent => {
                 if busy {

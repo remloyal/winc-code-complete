@@ -9,7 +9,7 @@ impl Engine {
         if self.chat.session.streaming || self.chat.agent_turn_active {
             return;
         }
-        if !(self.chat.agent_mode && self.active_acp_backend())
+        if !(self.chat.work_mode.is_agent() && self.active_acp_backend())
         {
             return;
         }
@@ -57,7 +57,7 @@ impl Engine {
         if self.chat.session.streaming || self.chat.agent_turn_active {
             return;
         }
-        if !(self.chat.agent_mode && self.active_acp_backend())
+        if !(self.chat.work_mode.is_agent() && self.active_acp_backend())
         {
             return;
         }
@@ -154,7 +154,7 @@ impl Engine {
     }
 
     pub(super) fn acp_can_queue(&self) -> bool {
-        self.chat.agent_mode
+        self.chat.work_mode.is_agent()
             && self.active_acp_backend()
             && (self.chat.acp.is_some() || self.chat.acp_prewarm_seq.is_some())
     }
@@ -358,6 +358,8 @@ impl Engine {
                 | "test_connection"
                 | "route_use"
                 | "route_use_default"
+                | "plan_approve"
+                | "plan_keep"
         );
         if dedupe && self.chat_action_recent(id) {
             return;
@@ -374,6 +376,7 @@ impl Engine {
         let busy = self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
+            || self.chat.pending_plan_review.is_some()
             || self.chat.subagents_active();
         match id {
             "find" => {
@@ -393,10 +396,10 @@ impl Engine {
                 self.render_chat_full();
             }
             "new" => {
-                self.open_new_chat_tab(self.chat.agent_mode, false);
+                self.open_new_chat_tab(self.chat.work_mode, false);
             }
             "session_tab_new" => {
-                self.open_new_chat_tab(self.chat.agent_mode, false);
+                self.open_new_chat_tab(self.chat.work_mode, false);
             }
             "clear" => {
                 if busy {
@@ -539,16 +542,21 @@ impl Engine {
                 if busy {
                     return;
                 }
+                let next = if self.active_acp_backend() {
+                    self.chat.work_mode.next_for_acp()
+                } else {
+                    self.chat.work_mode.next()
+                };
                 self.chat_reset_acp();
                 self.clear_acp_queue();
-                self.chat.agent_mode = !self.chat.agent_mode;
+                self.chat.work_mode = next;
                 self.save_tabs_state();
                 self.clear_background_terminals();
                 self.chat.agent_always_allow.clear();
                 self.chat.session.last_error = None;
                 self.chat.session.notice = None;
                 self.render_chat_full();
-                if self.chat.agent_mode {
+                if matches!(next, crate::chat::WorkMode::Agent) && self.active_acp_backend() {
                     self.prewarm_acp();
                 }
             }
@@ -592,6 +600,11 @@ impl Engine {
             }
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
+            "plan_approve" => self.approve_plan_review(),
+            "plan_keep" => self.keep_planning(),
+            "goal_pause" => self.pause_goal_action(),
+            "goal_resume" => self.resume_goal(),
+            "goal_clear" => self.clear_goal(),
             "acp_thought_toggle" | "stream_thought_toggle" => {
                 let key = id.strip_suffix("_toggle").unwrap_or(id);
                 let opened = if self.chat.tool_details_open.remove(key) {
@@ -934,6 +947,132 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Approves the pending plan: switches to Agent mode and resumes the turn with execution.
+    pub(super) fn approve_plan_review(&mut self) {
+        let Some(review) = self.chat.pending_plan_review.take() else {
+            return;
+        };
+        self.chat.work_mode = crate::chat::WorkMode::Agent;
+        self.save_tabs_state();
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => "Plan approved — switched to Agent mode.".to_owned(),
+            UiLocale::Zh => "计划已批准，已切换到 Agent 模式。".to_owned(),
+        });
+        // Detach the Plan rig worker before returning the tool result so it cannot continue with
+        // stale Plan tool schemas; the restarted rig turn below uses Agent tools.
+        if let Some(task) = self.chat.task.take() {
+            task.abort();
+        }
+        self.chat.rig_turn = None;
+        self.append_agent_tool_result(
+            &review.call_id,
+            "Plan approved. You may now execute the plan.",
+        );
+        self.process_next_tool_call();
+        self.restart_rig_turn_for_mode();
+        self.render_chat_full();
+    }
+
+    /// Pauses the active conversation's goal; returns true when it transitioned to Paused.
+    pub(in crate::host) fn pause_active_goal(&mut self) -> bool {
+        let Some(mut goal) = self.chat.session.current_goal().cloned() else {
+            return false;
+        };
+        if !goal.is_active() {
+            return false;
+        }
+        goal.phase = GoalPhase::Paused;
+        self.chat.session.set_goal(Some(goal));
+        true
+    }
+
+    pub(super) fn pause_goal_action(&mut self) {
+        if self.pause_active_goal() {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Goal paused.".to_owned(),
+                UiLocale::Zh => "目标已暂停。".to_owned(),
+            });
+        }
+        self.render_chat_full();
+    }
+
+    /// Resumes the current goal, switching to Goal mode and continuing when idle.
+    pub(super) fn resume_goal(&mut self) {
+        let Some(mut goal) = self.chat.session.current_goal().cloned() else {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "No goal set. Use /goal <objective>.".to_owned(),
+                UiLocale::Zh => "尚未设置目标。使用 /goal <目标> 创建。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        };
+        if goal.phase == GoalPhase::Complete {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Goal is already complete.".to_owned(),
+                UiLocale::Zh => "目标已完成。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        if goal.rounds >= goal.max_rounds {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => format!(
+                    "Goal has reached its round limit ({}/{}). Use /goal clear or /goal <objective> to start a new goal.",
+                    goal.rounds, goal.max_rounds
+                ),
+                UiLocale::Zh => format!(
+                    "目标已达到轮次上限（{}/{}）。请使用 /goal clear 或 /goal <目标> 重新开始。",
+                    goal.rounds, goal.max_rounds
+                ),
+            });
+            self.render_chat_full();
+            return;
+        }
+        goal.phase = GoalPhase::Active;
+        goal.blocker = None;
+        self.chat.session.set_goal(Some(goal));
+        if !self.chat.work_mode.is_goal() {
+            self.chat.work_mode = crate::chat::WorkMode::Goal;
+            self.save_tabs_state();
+        }
+        self.chat.session.notice = Some(match self.locale {
+            UiLocale::En => "Goal resumed.".to_owned(),
+            UiLocale::Zh => "目标已恢复。".to_owned(),
+        });
+        self.render_chat_full();
+        self.maybe_continue_goal_turn();
+    }
+
+    pub(super) fn clear_goal(&mut self) {
+        let cleared = self.chat.session.current_goal().is_some();
+        self.chat.session.set_goal(None);
+        self.chat.session.notice = Some(if cleared {
+            match self.locale {
+                UiLocale::En => "Goal cleared.".to_owned(),
+                UiLocale::Zh => "目标已清除。".to_owned(),
+            }
+        } else {
+            match self.locale {
+                UiLocale::En => "No goal set. Use /goal <objective>.".to_owned(),
+                UiLocale::Zh => "尚未设置目标。使用 /goal <目标> 创建。".to_owned(),
+            }
+        });
+        self.render_chat_full();
+    }
+
+    /// Keeps planning: returns the pending plan to the model for revision.
+    pub(super) fn keep_planning(&mut self) {
+        let Some(review) = self.chat.pending_plan_review.take() else {
+            return;
+        };
+        self.append_agent_tool_result(
+            &review.call_id,
+            "User asked to keep planning before execution. Revise the plan and call exit_plan_mode again.",
+        );
+        self.process_next_tool_call();
+        self.render_chat_full();
     }
 
     pub(super) fn chat_action_recent(&mut self, id: &str) -> bool {

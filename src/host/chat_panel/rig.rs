@@ -30,6 +30,27 @@ impl Engine {
         }
     }
 
+    /// Restarts the in-flight rig turn from session history so the next model request uses the
+    /// current mode's system prompt and tool schemas (used after approving a Plan).
+    pub(super) fn restart_rig_turn_for_mode(&mut self) {
+        if let Some(task) = self.chat.task.take() {
+            task.abort();
+        }
+        self.chat.stream_seq = self.chat.stream_seq.wrapping_add(1);
+        let seq = self.chat.stream_seq;
+        self.chat.agent_turn_active = true;
+        self.chat.pending_tool_calls.clear();
+        self.chat.agent_in_flight.clear();
+        self.chat.pending_approval = None;
+        self.chat.rig_turn = None;
+        self.chat.tool_batch_started_at = None;
+        self.chat.stream_thought.clear();
+        self.chat.session.stream_buf.clear();
+        let cfg = ChatModelConfig::resolve(&self.config);
+        self.dispatch_rig_turn(seq, cfg);
+        self.render_chat_full();
+    }
+
     pub(super) fn spawn_rig_task(
         &mut self,
         seq: u64,
@@ -61,7 +82,7 @@ impl Engine {
             tx: self.worker_tx.clone(),
             messages,
             tool_defs,
-            agent_mode: self.chat.agent_mode,
+            agent_mode: self.chat.work_mode.is_agent(),
             reasoning_effort: self.reasoning_effort_for_request(),
         };
         self.chat.task = Some(tokio::spawn(run_rig_turn(input)));

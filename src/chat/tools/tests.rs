@@ -122,6 +122,110 @@ fn schemas_and_approval_flags() {
 }
 
 #[test]
+fn plan_mode_tools_are_read_only_plus_exit_plan_mode() {
+    let plan_schemas = plan_tool_schemas();
+    let names: Vec<&str> = plan_schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(names.contains(&"read_file"));
+    assert!(names.contains(&"grep_search"));
+    assert!(names.contains(&"search_codebase"));
+    assert!(names.contains(&"update_todo"));
+    assert!(names.contains(&"exit_plan_mode"));
+    assert!(!names.contains(&"edit_file"));
+    assert!(!names.contains(&"create_file"));
+    assert!(!names.contains(&"run_command"));
+    assert!(!names.contains(&"spawn_subagent"));
+    assert!(!names.contains(&"delegate_to_acp"));
+    assert_eq!(names.len(), 11, "{names:?}");
+    assert!(is_known_tool("exit_plan_mode"));
+    assert!(!needs_approval("exit_plan_mode"));
+    assert!(plan_mode_allows_tool("exit_plan_mode"));
+    assert!(plan_mode_allows_tool("fetch_url"));
+    assert!(!plan_mode_allows_tool("edit_file"));
+    assert!(!plan_mode_allows_tool("run_command"));
+    assert_eq!(
+        summarize_args("exit_plan_mode", &json!({ "plan": "# Plan\n1. Do it" })),
+        "plan # Plan 1. Do it"
+    );
+    let regular_schemas = tool_schemas();
+    let regular: Vec<&str> = regular_schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(regular.len(), 22, "{regular:?}");
+    assert!(!regular.contains(&"exit_plan_mode"));
+}
+
+#[test]
+fn goal_update_tool_schema_and_policy() {
+    let goal_schema = goal_tool_schema();
+    assert_eq!(
+        goal_schema
+            .pointer("/function/name")
+            .and_then(Value::as_str),
+        Some("update_goal")
+    );
+    let required = goal_schema
+        .pointer("/function/parameters/required")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(required.contains(&json!("action")));
+    let actions = goal_schema
+        .pointer("/function/parameters/properties/action/enum")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert!(actions.contains(&json!("complete")));
+    assert!(actions.contains(&json!("block")));
+
+    // Default Agent mode keeps its regular tool set (delegate_to_acp filtered out); Goal adds
+    // update_goal and Plan never exposes it.
+    let regular = tool_schemas();
+    let mut agent_names: Vec<&str> = regular
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+        .filter(|name| *name != "delegate_to_acp")
+        .collect();
+    assert_eq!(agent_names.len(), 21, "{agent_names:?}");
+    assert!(!agent_names.contains(&"update_goal"));
+    agent_names.push("update_goal");
+    assert_eq!(agent_names.len(), 22);
+    let plan_schemas = plan_tool_schemas();
+    let plan_names: Vec<&str> = plan_schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(!plan_names.contains(&"update_goal"));
+
+    assert!(is_known_tool("update_goal"));
+    assert!(!needs_approval("update_goal"));
+    assert_eq!(
+        summarize_args("update_goal", &json!({ "action": "complete" })),
+        "goal complete"
+    );
+    assert_eq!(
+        summarize_args(
+            "update_goal",
+            &json!({ "action": "block", "reason": "Need credentials" })
+        ),
+        "goal block Need credentials"
+    );
+    assert_eq!(
+        summarize_args("update_goal", &json!({ "action": "block" })),
+        "goal block"
+    );
+}
+
+#[test]
 fn parses_todo_items_and_statuses() {
     let items = parse_todo_items(&json!({
         "items": [

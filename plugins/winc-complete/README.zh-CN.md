@@ -72,6 +72,9 @@ globs: ["src/**/*.rs", "tests/**"]
 
 默认 Chat 与 Agent 回合由 **rig-agent** 循环编排（`AgentRun`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责。外部 ACP 会话（`agentBackend=acp`）不受影响。Agent 回合没有固定的模型/工具步骤上限：会一直执行直到模型给出最终回答或你点击停止。
 
+**模式**：模式按钮循环 `Chat → Agent → Plan → Goal → Chat`（ACP 后端下只循环 `Chat ↔ Agent`），模式按标签页保存（`work_mode`，兼容旧 `agent_mode` 布尔状态迁移）。
+- **Plan**（`/plan`、`/plan off`、`/plan <message>`）：默认 Agent 后端的只读规划模式。只暴露读取/搜索/LSP/抓取/todo 工具和 `exit_plan_mode`，写文件、运行命令、MCP 与委派均不可用。模型通过 `exit_plan_mode` 提交完整 markdown 计划，在 **计划审阅** 卡片中提供 **批准并执行**（切换到 Agent 模式并用 Agent 工具继续执行）或 **继续规划**（把计划退回修订）；停止可取消待审阅计划。
+- **Goal**（`/goal <目标>`、`/goal` 状态、`/goal edit <目标>`、`/goal pause`、`/goal resume`、`/goal clear`）：每个对话一个持久化目标（`Conversation.goal`，默认最多 50 轮）。顶部 **目标** 卡片显示目标内容、阶段（进行中/已暂停/已阻塞/已完成）、轮次进度以及暂停/继续/清除按钮。Goal 模式增加 `update_goal` 工具（`complete` 或带原因的 `block`），每轮成功完成后自动以 `Goal round N/M — …` 提示续跑，直到目标完成/阻塞、达到轮次上限，或用户暂停/停止/切换模式。停止或回合失败会将进行中的目标暂停；切离 Goal 模式保留目标但停止自动续跑。路由建议仅在 Agent 模式下触发。
 
 | 工具 | 审批 | 说明 |
 | --- | --- | --- |

@@ -24,7 +24,7 @@ fn renders_acp_subagent_cards_and_expanded_log() {
     let subs = vec![sub];
     let session = sample_session();
     let mut opts = base_opts("ACP · Mock", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.acp_subagents = &subs;
     opts.acp_subagent_open = Some(0);
     let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();

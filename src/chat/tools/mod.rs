@@ -13,7 +13,8 @@ mod trash;
 mod tests;
 
 pub use definitions::{
-    agent_system_prompt, read_only_tool_schemas, subagent_system_prompt, tool_schemas,
+    agent_system_prompt, goal_tool_schema, plan_mode_allows_tool, plan_system_prompt,
+    plan_tool_schemas, read_only_tool_schemas, subagent_system_prompt, tool_schemas,
     MAX_TOOL_RESULT_CHARS,
 };
 pub use files::{apply_edit_text, display_rel, execute_read_tool, read_file_text, resolve_path};

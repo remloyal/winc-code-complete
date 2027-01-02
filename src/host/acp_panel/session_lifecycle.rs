@@ -230,7 +230,7 @@ impl Engine {
 
     /// Called when the Stop watchdog deadline passes while the turn is still in flight.
     pub(in crate::host) fn acp_stop_watchdog(&mut self) {
-        if !self.chat.agent_mode
+        if !self.chat.work_mode.is_agent()
             || !self.active_acp_backend()
             || self.chat.acp.is_none()
         {

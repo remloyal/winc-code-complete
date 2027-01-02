@@ -13,7 +13,7 @@ impl Engine {
                 page::set_chat_search(false, String::new());
                 self.refresh_chat_commands();
                 self.render_chat_full();
-                if self.chat.agent_mode
+                if self.chat.work_mode.is_agent()
                     && self.active_acp_backend()
                 {
                     self.prewarm_acp();

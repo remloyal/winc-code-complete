@@ -460,7 +460,7 @@ impl Engine {
         let mut assistant = ChatMessage::new("assistant", output);
         assistant.images = task.images.clone();
         let messages = vec![ChatMessage::new("user", prompt), assistant];
-        let agent_mode = self.chat.agent_mode;
+        let work_mode = self.chat.work_mode;
         let old_tab = self.capture_active_tab();
         self.tabs.push(old_tab);
         self.chat.session.push_empty_conversation();
@@ -482,7 +482,7 @@ impl Engine {
         self.active_tab_id = new_tab_id;
         self.tab_order.push(new_tab_id);
         self.chat.tab = crate::chat::TabState::default();
-        self.chat.tab.agent_mode = agent_mode;
+        self.chat.tab.work_mode = work_mode;
         self.chat.session.save();
         self.save_tabs_state();
         self.sync_acp_view();

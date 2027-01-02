@@ -2,6 +2,26 @@ use super::*;
 use crate::chat::subagent::SYNTHETIC_WRITE_CALL_PREFIX;
 use crate::host::agent_backend::ApprovalAction;
 
+/// Extra guidance and current state appended to the agent prompt in Goal mode.
+fn goal_system_prompt(goal: Option<&GoalState>) -> String {
+    match goal {
+        Some(goal) => format!(
+            "Goal mode (autonomous long-running goal):\n\
+             - Objective: {}\n\
+             - Phase: {}\n\
+             - Round: {}/{}\n\
+             - Keep working autonomously toward the objective across rounds and take concrete next steps with tools.\n\
+             - When the objective is fully achieved, call update_goal with action \"complete\".\n\
+             - If you cannot proceed, call update_goal with action \"block\" and a concise reason.",
+            goal.objective,
+            goal.phase.as_str(),
+            goal.rounds,
+            goal.max_rounds
+        ),
+        None => "Goal mode: no goal is set yet. Treat the user's message as the objective and work toward it; call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed.".to_owned(),
+    }
+}
+
 impl Engine {
     /// Builds the system prompt, history window, and tool schemas shared by built-in and rig
     /// model requests.
@@ -9,7 +29,10 @@ impl Engine {
         &self,
         cfg: &ChatModelConfig,
     ) -> (Vec<ChatMessage>, Option<Value>) {
-        let base_system = if self.chat.agent_mode {
+        let plan_mode = self.chat.work_mode.is_plan();
+        let base_system = if plan_mode {
+            tools::plan_system_prompt(self.workspace_root.as_deref())
+        } else if self.chat.work_mode.is_agent() {
             tools::agent_system_prompt(self.workspace_root.as_deref())
         } else {
             CHAT_SYSTEM_PROMPT.to_owned()
@@ -21,26 +44,41 @@ impl Engine {
             active_rel.as_deref(),
         );
         let system = rules::append_rules(base_system, loaded_rules.as_ref());
-        let (max_messages, tools) = if self.chat.agent_mode {
+        let system = if self.chat.work_mode.is_goal() {
+            format!(
+                "{system}\n\n{}",
+                goal_system_prompt(self.chat.session.current_goal())
+            )
+        } else {
+            system
+        };
+        let (max_messages, tools) = if self.chat.work_mode.is_agent() {
             let tools_supported = cfg.supported_parameters.is_empty()
                 || cfg
                     .supported_parameters
                     .iter()
                     .any(|parameter| parameter.eq_ignore_ascii_case("tools"));
             if tools_supported {
-                let mut schemas = tools::tool_schemas();
-                if let Some(array) = schemas.as_array_mut() {
-                    if !self.delegated_acp_available() {
-                        array.retain(|tool| {
-                            tool.pointer("/function/name").and_then(Value::as_str)
-                                != Some("delegate_to_acp")
-                        });
+                if plan_mode {
+                    (200usize, Some(tools::plan_tool_schemas()))
+                } else {
+                    let mut schemas = tools::tool_schemas();
+                    if let Some(array) = schemas.as_array_mut() {
+                        if !self.delegated_acp_available() {
+                            array.retain(|tool| {
+                                tool.pointer("/function/name").and_then(Value::as_str)
+                                    != Some("delegate_to_acp")
+                            });
+                        }
+                        for tool in &self.chat.mcp_tools {
+                            array.push(crate::mcp::tool_schema(tool));
+                        }
+                        if self.chat.work_mode.is_goal() {
+                            array.push(tools::goal_tool_schema());
+                        }
                     }
-                    for tool in &self.chat.mcp_tools {
-                        array.push(crate::mcp::tool_schema(tool));
-                    }
+                    (200usize, Some(schemas))
                 }
-                (200usize, Some(schemas))
             } else {
                 (60usize, None)
             }
@@ -67,6 +105,9 @@ impl Engine {
 
     pub(in crate::host) fn finish_chat_error(&mut self, err: String) {
         self.chat.session.finish_stream(Err(err));
+        if self.chat.work_mode.is_goal() {
+            self.pause_active_goal();
+        }
         self.chat.clear_turn_state();
         self.acp_pause_queue();
         self.render_chat_full();
@@ -134,6 +175,48 @@ impl Engine {
                 return;
             };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            if self.chat.work_mode.is_plan() {
+                if call.name == "exit_plan_mode" {
+                    let plan = if args.is_object() {
+                        args.get("plan")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    if plan.is_empty() {
+                        self.chat.pending_tool_calls.pop_front();
+                        self.append_agent_tool_result(
+                            &call.id,
+                            "Error: exit_plan_mode requires a non-empty `plan` string with the complete markdown plan.",
+                        );
+                        continue;
+                    }
+                    if !self.chat.agent_in_flight.is_empty() {
+                        return;
+                    }
+                    self.chat.pending_tool_calls.pop_front();
+                    self.chat.pending_plan_review = Some(PendingPlanReview {
+                        call_id: call.id.clone(),
+                        plan: plan.to_owned(),
+                    });
+                    self.render_chat_full();
+                    self.reveal_chat_node("plan_review_card");
+                    return;
+                }
+                if !tools::plan_mode_allows_tool(&call.name) {
+                    self.chat.pending_tool_calls.pop_front();
+                    self.append_agent_tool_result(
+                        &call.id,
+                        &format!(
+                            "Error: tool {} is disabled in Plan mode. Explore read-only and call exit_plan_mode with the plan.",
+                            call.name
+                        ),
+                    );
+                    continue;
+                }
+            }
             let mcp_tool = self
                 .chat
                 .mcp_tools
@@ -370,6 +453,7 @@ impl Engine {
             "spawn_subagent" => self.execute_subagent_tool(call, args),
             "delegate_to_acp" => self.execute_delegated_acp_tool(call, args),
             "update_todo" => self.execute_todo_tool(call, args),
+            "update_goal" => self.execute_goal_tool(call, args),
             other => {
                 let name = other.to_owned();
                 if self
@@ -384,6 +468,51 @@ impl Engine {
                     self.process_next_tool_call();
                 }
             }
+        }
+    }
+
+    /// Handles `update_goal` by marking the active goal complete or blocked.
+    pub(super) fn execute_goal_tool(&mut self, call: ToolCall, args: Value) {
+        let result = self.apply_update_goal(&args);
+        self.append_agent_tool_result(&call.id, &result);
+        self.process_next_tool_call();
+    }
+
+    fn apply_update_goal(&mut self, args: &Value) -> String {
+        let Some(mut goal) = self.chat.session.current_goal().cloned() else {
+            return "Error: no goal is set. Start a goal with /goal <objective> first.".to_owned();
+        };
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "complete" => {
+                goal.phase = GoalPhase::Complete;
+                goal.blocker = None;
+                self.chat.session.set_goal(Some(goal));
+                "Goal marked complete.".to_owned()
+            }
+            "block" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if reason.is_empty() {
+                    return "Error: update_goal action \"block\" requires a non-empty \"reason\"."
+                        .to_owned();
+                }
+                goal.phase = GoalPhase::Blocked;
+                goal.blocker = Some(reason.to_owned());
+                self.chat.session.set_goal(Some(goal));
+                format!("Goal marked blocked: {reason}")
+            }
+            other => format!(
+                "Error: unknown update_goal action \"{other}\". Use \"complete\" or \"block\"."
+            ),
         }
     }
 

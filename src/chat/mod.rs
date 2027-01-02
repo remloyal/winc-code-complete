@@ -12,6 +12,7 @@ pub mod hunks;
 pub mod image;
 pub mod llm;
 pub mod mcp_browse;
+mod mode;
 pub mod mentions;
 pub mod page;
 pub mod panel_settings;
@@ -32,6 +33,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use session::{ApplyTarget, ChatSession, ContextItem, ToolCall};
+pub use mode::WorkMode;
 pub use subagent::{SubagentHandle, SubagentSession, SubagentTask};
 
 /// Tool call waiting for the user's allow/deny decision.
@@ -40,6 +42,13 @@ pub struct PendingApproval {
     pub call: ToolCall,
     pub args: Value,
     pub summary: String,
+}
+
+/// Plan submitted through `exit_plan_mode`, waiting for user approval or continued planning.
+#[derive(Debug, Clone)]
+pub struct PendingPlanReview {
+    pub call_id: String,
+    pub plan: String,
 }
 
 /// Session fields saved before a `session/load`/`session/resume` request so a failure can
@@ -617,12 +626,14 @@ pub struct TabState {
     pub task: Option<JoinHandle<()>>,
 
     // Agent state
-    pub agent_mode: bool,
+    pub work_mode: WorkMode,
     pub agent_turn_active: bool,
     pub pending_tool_calls: VecDeque<ToolCall>,
     /// Call ids of parallel read-only tool workers currently in flight.
     pub agent_in_flight: HashSet<String>,
     pub pending_approval: Option<PendingApproval>,
+    /// Plan awaiting user approval (`exit_plan_mode`) in Plan mode.
+    pub pending_plan_review: Option<PendingPlanReview>,
     /// Active rig-agent tool batch bridge (None for ACP turns).
     pub rig_turn: Option<RigTurnState>,
     /// Keys of tool-call cards whose full arguments/results are expanded in the chat view.
@@ -735,11 +746,12 @@ impl Default for TabState {
             apply_targets: HashMap::new(),
             pending_apply_target: None,
             task: None,
-            agent_mode: false,
+            work_mode: WorkMode::Chat,
             agent_turn_active: false,
             pending_tool_calls: VecDeque::new(),
             agent_in_flight: HashSet::new(),
             pending_approval: None,
+            pending_plan_review: None,
             rig_turn: None,
             tool_details_open: HashSet::new(),
             stream_thought: String::new(),
@@ -791,6 +803,11 @@ impl Default for TabState {
 }
 
 impl TabState {
+    /// Convenience check for the agent family (Agent, Plan and Goal).
+    pub fn is_agent_mode(&self) -> bool {
+        self.work_mode.is_agent()
+    }
+
     /// Aborts detached tool tasks belonging to this tab.
     pub fn abort_detached_tools(&mut self) {
         for handle in self.tool_abort_handles.drain(..) {
@@ -806,6 +823,7 @@ impl TabState {
         self.abort_detached_tools();
         self.subagent_handles.clear();
         self.pending_approval = None;
+        self.pending_plan_review = None;
         self.rig_turn = None;
         self.stream_thought.clear();
         self.turn_started_at = None;

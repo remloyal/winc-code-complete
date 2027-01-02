@@ -364,6 +364,88 @@ pub fn read_only_tool_schemas() -> Value {
     json!(filtered)
 }
 
+/// Read-only tools allowed while exploring in Plan mode (in addition to `exit_plan_mode`).
+const PLAN_READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep_search",
+    "file_glob",
+    "get_diagnostics",
+    "get_symbols",
+    "find_references",
+    "search_codebase",
+    "fetch_url",
+    "update_todo",
+];
+
+fn exit_plan_mode_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "exit_plan_mode",
+            "description": "Submit the completed implementation plan for user review and leave Plan mode. Provide a complete, concrete, executable markdown plan; approval switches to Agent mode to execute it, otherwise you continue planning.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plan": {
+                        "type": "string",
+                        "description": "Complete markdown implementation plan: goals, affected files, ordered steps, verification and risks."
+                    }
+                },
+                "required": ["plan"]
+            }
+        }
+    })
+}
+
+/// Tool schema offered in Goal mode to mark the persistent goal complete or blocked.
+pub fn goal_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "update_goal",
+            "description": "Update the current persistent goal: mark it complete when the objective is fully achieved, or block it when you cannot proceed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["complete", "block"],
+                        "description": "complete when fully achieved; block when progress is blocked."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why the goal is blocked (required for action block)."
+                    }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+/// Tool schemas offered in Plan mode: read-only exploration tools plus `exit_plan_mode`.
+pub fn plan_tool_schemas() -> Value {
+    let mut filtered: Vec<Value> = tool_schemas()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| PLAN_READ_ONLY_TOOLS.contains(&name))
+        })
+        .cloned()
+        .collect();
+    filtered.push(exit_plan_mode_schema());
+    json!(filtered)
+}
+
+/// True when the tool may run in Plan mode (read-only tools and `exit_plan_mode`).
+pub fn plan_mode_allows_tool(name: &str) -> bool {
+    name == "exit_plan_mode" || PLAN_READ_ONLY_TOOLS.contains(&name)
+}
+
 /// System prompt for the built-in read-only research subagent.
 pub fn subagent_system_prompt(workspace_root: Option<&Path>) -> String {
     let root_line = match workspace_root {
@@ -378,6 +460,19 @@ pub fn subagent_system_prompt(workspace_root: Option<&Path>) -> String {
          - Work in a small number of steps, verify findings with tools, and then return a concise, concrete summary for the parent agent.\n\
          - Include file paths and line numbers for important findings.\n\
          - Do not ask the user questions; return your best evidence-based answer."
+    )
+}
+
+/// Extra guidance appended to the agent prompt in Plan mode.
+pub fn plan_system_prompt(workspace_root: Option<&Path>) -> String {
+    format!(
+        "{}\n\
+         Plan mode (read-only planning):\n\
+         - Explore the codebase read-only with the available inspection tools; never modify files or run commands.\n\
+         - Write, edit, delete, move, shell/editor command, subagent, delegation and MCP tools are disabled in Plan mode.\n\
+         - When research is complete, you must call exit_plan_mode with a complete, concrete, executable markdown plan in the `plan` argument.\n\
+         - The plan should cover goals, affected files, ordered steps, verification and risks. The user can approve it to switch to Agent mode for execution, or ask you to keep planning.",
+        agent_system_prompt(workspace_root)
     )
 }
 

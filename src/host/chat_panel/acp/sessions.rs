@@ -61,7 +61,7 @@ impl Engine {
         self.clear_background_terminals();
         self.chat.history_mode = false;
         self.chat.settings_mode = false;
-        self.chat.agent_mode = true;
+        self.chat.work_mode = crate::chat::WorkMode::Agent;
         self.save_tabs_state();
         let cwd = if cwd.trim().is_empty() {
             self.workspace_root

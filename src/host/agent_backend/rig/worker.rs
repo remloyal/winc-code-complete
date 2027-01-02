@@ -91,8 +91,14 @@ async fn drive_rig_turn(
     reasoning_effort: Option<&str>,
 ) -> Result<ChatTurnResult, FimError> {
     let mut converted = convert::messages_to_rig(messages);
-    // Always pass an actual user message as the rig prompt; trailing tool results stay in history.
-    let Some(prompt_idx) = messages.iter().rposition(|m| m.role == "user") else {
+    // A resumed run (after Plan approval) starts from a trailing tool result; otherwise the
+    // newest user message is the rig prompt and trailing tool results stay in history.
+    let prompt_idx = if messages.last().is_some_and(|m| m.role == "tool") {
+        Some(messages.len() - 1)
+    } else {
+        messages.iter().rposition(|m| m.role == "user")
+    };
+    let Some(prompt_idx) = prompt_idx else {
         return Err(FimError::Network(
             "rig: conversation has no user prompt message".to_owned(),
         ));

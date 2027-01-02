@@ -6,7 +6,7 @@ impl Engine {
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
-            || !self.chat.agent_mode
+            || !self.chat.work_mode.is_agent()
             || !self.active_acp_backend()
         {
             self.chat.acp_auth_retry = Some(blocks);
@@ -85,7 +85,7 @@ impl Engine {
     /// Connects to the configured ACP agent and creates a session before the first prompt so
     /// model/mode/configOptions are available in the composer.
     pub(in crate::host) fn prewarm_acp(&mut self) {
-        if !(self.chat.agent_mode && self.active_acp_backend()) {
+        if !(self.chat.work_mode.is_agent() && self.active_acp_backend()) {
             return;
         }
         if self.chat.session.streaming

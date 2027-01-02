@@ -605,7 +605,7 @@ impl Engine {
                 self.panel_settings = saved;
                 self.rebuild_config_with_overrides();
                 self.open_new_chat_tab_with_agent(
-                    true,
+                    crate::chat::WorkMode::Agent,
                     true,
                     Some((backend_eff, agent_eff.clone())),
                 );

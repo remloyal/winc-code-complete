@@ -13,6 +13,14 @@ pub(super) fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static st
                 "Export current conversation: /export md or /export html",
             ),
             ("compact", "Summarize older messages locally"),
+            (
+                "plan",
+                "Enter plan mode (read-only planning); /plan off exits",
+            ),
+            (
+                "goal",
+                "Set, inspect, pause, resume or clear the persistent goal",
+            ),
             ("clear", "Clear the current conversation"),
             ("help", "Show commands and mention syntax"),
         ],
@@ -24,6 +32,8 @@ pub(super) fn builtin_command_descriptions(locale: UiLocale) -> Vec<(&'static st
             ("refactor", "重构附加代码"),
             ("export", "导出当前对话：/export md 或 /export html"),
             ("compact", "本地压缩较早对话为摘要"),
+            ("plan", "进入 Plan 模式（只读规划）；/plan off 退出"),
+            ("goal", "设置、查看、暂停、继续或清除持久目标"),
             ("clear", "清空当前对话"),
             ("help", "显示可用命令与引用语法"),
         ],

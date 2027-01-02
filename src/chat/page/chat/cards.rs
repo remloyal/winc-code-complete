@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::chat::session::ToolCall;
+use crate::chat::session::{GoalPhase, GoalState, ToolCall};
 use crate::chat::tools;
 use crate::chat::{AcpCompactionState, TodoItem, TodoStatus};
 use crate::i18n::UiLocale;
 
-use super::super::helpers::{bold_text, button, clip_chars, error_text, muted_text};
+use super::super::helpers::{bold_text, button, clip_chars, error_text, markdown, muted_text};
 use super::super::format_duration_ms;
 
 const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
@@ -391,6 +391,131 @@ pub(super) fn tool_result_card(
         "children": children
     })
 }
+pub(super) fn goal_card(goal: &GoalState, locale: UiLocale) -> Value {
+    let (
+        title,
+        phase_label,
+        round_label,
+        blocker_prefix,
+        pause_label,
+        pause_tip,
+        resume_label,
+        resume_tip,
+        clear_label,
+        clear_tip,
+    ) = match locale {
+        UiLocale::En => (
+            "Goal",
+            format!(
+                "Phase: {}",
+                match goal.phase {
+                    GoalPhase::Active => "Active",
+                    GoalPhase::Paused => "Paused",
+                    GoalPhase::Blocked => "Blocked",
+                    GoalPhase::Complete => "Complete",
+                }
+            ),
+            format!("Round {}/{}", goal.rounds, goal.max_rounds),
+            "Blocked: ",
+            "Pause",
+            "Pause the goal after the current round",
+            "Resume",
+            "Resume the goal and continue autonomously",
+            "Clear",
+            "Clear the persisted goal",
+        ),
+        UiLocale::Zh => (
+            "目标",
+            format!(
+                "阶段：{}",
+                match goal.phase {
+                    GoalPhase::Active => "进行中",
+                    GoalPhase::Paused => "已暂停",
+                    GoalPhase::Blocked => "已阻塞",
+                    GoalPhase::Complete => "已完成",
+                }
+            ),
+            format!("轮次 {}/{}", goal.rounds, goal.max_rounds),
+            "阻塞：",
+            "暂停",
+            "暂停目标",
+            "继续",
+            "恢复目标并自动继续",
+            "清除",
+            "清除目标",
+        ),
+    };
+    let mut children = vec![json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            bold_text(title),
+            muted_text(&phase_label),
+            muted_text(&round_label)
+        ]
+    })];
+    let objective = goal.objective.trim();
+    if !objective.is_empty() {
+        children.push(markdown("goal_objective", &clip_chars(objective, 2000)));
+    }
+    if let Some(reason) = goal
+        .blocker
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        children.push(muted_text(&clip_chars(
+            &format!("{blocker_prefix}{reason}"),
+            400,
+        )));
+    }
+    let mut buttons = Vec::new();
+    if goal.phase == GoalPhase::Active {
+        buttons.push(button(
+            "goal_pause",
+            pause_label,
+            false,
+            true,
+            true,
+            pause_tip,
+        ));
+    }
+    if matches!(goal.phase, GoalPhase::Paused | GoalPhase::Blocked)
+        && goal.rounds < goal.max_rounds
+    {
+        buttons.push(button(
+            "goal_resume",
+            resume_label,
+            false,
+            true,
+            true,
+            resume_tip,
+        ));
+    }
+    buttons.push(button(
+        "goal_clear",
+        clear_label,
+        false,
+        true,
+        true,
+        clear_tip,
+    ));
+    children.push(json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": buttons
+    }));
+    json!({
+        "type": "box",
+        "id": "goal_card",
+        "style": "card",
+        "gap": 6,
+        "children": children
+    })
+}
+
 pub(super) fn todo_card(items: &[TodoItem], locale: UiLocale) -> Option<Value> {
     if items.is_empty() {
         return None;

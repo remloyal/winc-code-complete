@@ -47,6 +47,7 @@ impl ChatSession {
                 delegated_tasks: Vec::new(),
                 subagent_tasks: Vec::new(),
                 subagent_sessions: Vec::new(),
+                goal: None,
             },
         );
         self.next_id += 1;
@@ -268,6 +269,7 @@ impl ChatSession {
                 delegated_tasks: Vec::new(),
                 subagent_tasks: Vec::new(),
                 subagent_sessions: Vec::new(),
+                goal: None,
             },
         );
         self.active = 0;

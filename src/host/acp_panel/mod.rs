@@ -239,7 +239,7 @@ impl Engine {
 
     /// Mirrors the active ACP session state into the page snapshot used by the renderer.
     pub(super) fn sync_acp_view(&self) {
-        let view = if self.active_acp_backend() && self.chat.agent_mode {
+        let view = if self.active_acp_backend() && self.chat.work_mode.is_agent() {
             self.chat
                 .acp
                 .as_ref()
@@ -258,7 +258,7 @@ impl Engine {
 
     /// True when the input starts with a slash command advertised by the active ACP agent.
     pub(super) fn acp_advertises_command(&self, input: &str) -> bool {
-        if !(self.chat.agent_mode && self.active_acp_backend()) {
+        if !(self.chat.work_mode.is_agent() && self.active_acp_backend()) {
             return false;
         }
         let Some(name) = input

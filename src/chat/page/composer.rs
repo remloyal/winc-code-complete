@@ -10,7 +10,7 @@ use super::settings::settings_labels::approval_labels;
 pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
-    let acp = if opts.agent_mode { acp_view() } else { None };
+    let acp = if opts.work_mode.is_agent() { acp_view() } else { None };
     let mut acp_controls = Vec::new();
 
     if !session.attached.is_empty() || !session.attached_images.is_empty() {
@@ -302,21 +302,26 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
             },
         ),
     ];
-    let mode_label = match (opts.agent_mode, locale) {
-        (true, UiLocale::En) => "Mode: Agent",
-        (false, UiLocale::En) => "Mode: Chat",
-        (true, UiLocale::Zh) => "模式：Agent",
-        (false, UiLocale::Zh) => "模式：Chat",
+    let mode_name = match opts.work_mode {
+        crate::chat::WorkMode::Chat => "Chat",
+        crate::chat::WorkMode::Agent => "Agent",
+        crate::chat::WorkMode::Plan => "Plan",
+        crate::chat::WorkMode::Goal => "Goal",
+    };
+    let mode_label = match locale {
+        UiLocale::En => format!("Mode: {mode_name}"),
+        UiLocale::Zh => format!("模式：{mode_name}"),
     };
     let mode_tip = match locale {
-        UiLocale::En => "Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals)",
-        UiLocale::Zh => "Chat：纯对话，不调用工具；Agent：可读写文件、运行命令、使用 MCP（需审批）",
+        UiLocale::En => "Click to cycle: Chat → Agent → Plan → Goal · Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals) · Plan: read-only exploration and a plan for approval before editing · Goal: goal-driven agent workflow",
+        UiLocale::Zh => "点击循环切换：Chat → Agent → Plan → Goal · Chat：纯对话，不调用工具 · Agent：可读写文件、运行命令、使用 MCP（需审批） · Plan：只读探索并提交计划，批准后再执行 · Goal：围绕目标推进的 Agent 模式",
     };
+    let is_agent_mode = opts.work_mode.is_agent();
     let mut mode_button = button(
         "mode",
-        mode_label,
-        opts.agent_mode,
-        !opts.agent_mode,
+        &mode_label,
+        is_agent_mode,
+        !is_agent_mode,
         true,
         mode_tip,
     );
@@ -448,7 +453,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
     }
     actions.push(json!({ "type": "box", "grow": true, "children": [] }));
     if session.streaming {
-        if opts.agent_mode && acp.is_some() {
+        if is_agent_mode && acp.is_some() {
             actions.push(button(
                 "send",
                 match locale {

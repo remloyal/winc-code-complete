@@ -15,7 +15,7 @@ use crate::log_debug;
 
 pub(super) fn start_turn(engine: &mut Engine, seq: u64) {
     let cfg = ChatModelConfig::resolve(&engine.config);
-    if engine.chat.agent_mode {
+    if engine.chat.work_mode.is_agent() {
         engine.chat.agent_turn_active = true;
         engine.chat.pending_tool_calls.clear();
         engine.chat.agent_in_flight.clear();
@@ -27,7 +27,7 @@ pub(super) fn start_turn(engine: &mut Engine, seq: u64) {
     log_debug!(
         "rig turn seq={} agent={} model={}",
         seq,
-        engine.chat.agent_mode,
+        engine.chat.work_mode.is_agent(),
         cfg.model
     );
     engine.dispatch_rig_turn(seq, cfg);

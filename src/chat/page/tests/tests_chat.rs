@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::autocomplete::generate::TokenUsage;
-use crate::chat::session::{ChatMessage, ContextItem, ToolCall};
+use crate::chat::session::{ChatMessage, ContextItem, GoalPhase, GoalState, ToolCall};
 
 #[test]
 fn builds_tree_with_messages_attachments_and_buttons() {
@@ -138,7 +138,7 @@ fn builds_agent_tool_cards_approval_and_review() {
         "fn a() { return 1; }".into(),
     )];
     let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.pending_approval = Some(("edit src/a.rs", "{\n  \"path\": \"src/a.rs\"\n}"));
     opts.edited_paths = &edited;
     opts.approval_policy = None;
@@ -184,7 +184,7 @@ fn builds_agent_tool_cards_approval_and_review() {
     let mut reverted = edited.clone();
     reverted[0].hunks[0].active = false;
     let mut opts = base_opts("deepseek/deepseek-chat", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.edited_paths = &reverted;
     let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
     assert!(text.contains("redohunk:0:0"), "{text}");
@@ -307,7 +307,7 @@ fn concise_chat_hides_thoughts_tool_calls_and_results() {
         ..Default::default()
     }));
     let mut opts = base_opts("model", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.concise_chat = true;
     let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(text.contains("Visible assistant answer."), "{text}");
@@ -378,7 +378,7 @@ fn persisted_thought_is_collapsible_with_header_ids() {
     session.current_mut().messages.push(tool_only);
     let idx = session.current().messages.len() - 1;
     let mut opts = base_opts("m", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(
         text.contains(&format!("thought_head:{conv_id}:{idx}")),
@@ -410,7 +410,7 @@ fn streaming_thought_is_rendered_only_when_present() {
     set_acp_view(None);
     let session = sample_session();
     let mut opts = base_opts("m", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let empty = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(!empty.contains("stream_thought"), "{empty}");
     assert!(!empty.contains("Thinking…"), "{empty}");
@@ -761,7 +761,7 @@ fn acp_thought_is_collapsed_with_single_line_preview_and_expands() {
     session.streaming = true;
     let mut opts = base_opts("model", UiLocale::En);
 
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
     assert!(collapsed.contains("\"id\":\"acp_thought\""), "{collapsed}");
     assert!(collapsed.contains("acp_thought_toggle"), "{collapsed}");
@@ -807,7 +807,7 @@ fn review_card_renders_deleted_and_moved_with_file_undo_only() {
     );
     let edited = vec![deleted, moved, modified];
     let mut opts = base_opts("m", UiLocale::En);
-    opts.agent_mode = true;
+    opts.work_mode = WorkMode::Agent;
     opts.edited_paths = &edited;
     let text = serde_json::to_string(&build_nodes(&sample_session(), &opts)).unwrap();
     assert!(text.contains("Deleted · a.txt"), "{text}");
@@ -827,4 +827,252 @@ fn review_card_renders_deleted_and_moved_with_file_undo_only() {
     let zh = serde_json::to_string(&build_nodes(&sample_session(), &opts)).unwrap();
     assert!(zh.contains("已删除"), "{zh}");
     assert!(zh.contains("edit_undo_file:0"), "{zh}");
+}
+
+#[test]
+fn renders_four_work_modes_with_cycle_tooltip() {
+    fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+        if value.get("id").and_then(Value::as_str) == Some(id) {
+            return Some(value);
+        }
+        match value {
+            Value::Object(map) => map.values().find_map(|child| find_node(child, id)),
+            Value::Array(items) => items.iter().find_map(|child| find_node(child, id)),
+            _ => None,
+        }
+    }
+
+    let session = sample_session();
+    for (mode, label, primary) in [
+        (WorkMode::Chat, "Mode: Chat", false),
+        (WorkMode::Agent, "Mode: Agent", true),
+        (WorkMode::Plan, "Mode: Plan", true),
+        (WorkMode::Goal, "Mode: Goal", true),
+    ] {
+        let mut opts = base_opts("mock/m", UiLocale::En);
+        opts.work_mode = mode;
+        let nodes = build_nodes(&session, &opts);
+        let text = serde_json::to_string(&nodes).unwrap();
+        assert!(text.contains(&format!("\"text\":\"{label}\"")), "missing {label}: {text}");
+        let button = find_node(&nodes[0], "mode").expect("mode button");
+        assert_eq!(button["primary"], json!(primary), "mode {mode:?}: {button}");
+        assert_eq!(button["disabled"], json!(false), "mode {mode:?}: {button}");
+        let tip = button["tooltip"].as_str().unwrap_or("");
+        assert!(tip.contains("Chat → Agent → Plan → Goal"), "{tip}");
+        assert!(
+            tip.contains("Plan: read-only exploration and a plan for approval before editing"),
+            "{tip}"
+        );
+        assert!(tip.contains("Goal: goal-driven agent workflow"), "{tip}");
+    }
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Goal;
+    let zh = serde_json::to_string(&build_nodes(&session, &zh_opts)).unwrap();
+    assert!(zh.contains("\"text\":\"模式：Goal\""), "{zh}");
+    assert!(zh.contains("点击循环切换：Chat → Agent → Plan → Goal"), "{zh}");
+}
+
+#[test]
+fn renders_plan_review_card_and_plan_empty_state() {
+    let mut s = sample_session();
+    s.current_mut().messages.clear();
+    let mut opts = base_opts("mock/m", UiLocale::En);
+    opts.work_mode = WorkMode::Plan;
+    let empty = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+    assert!(
+        empty.contains("Plan mode: explore read-only and present a plan before editing."),
+        "{empty}"
+    );
+    assert!(!empty.contains("Ask about your code."), "{empty}");
+
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Plan;
+    let zh_empty = serde_json::to_string(&build_nodes(&s, &zh_opts)).unwrap();
+    assert!(
+        zh_empty.contains("Plan 模式：只读探索，在修改前提交计划供审阅。"),
+        "{zh_empty}"
+    );
+
+    let plan = "# Plan\n\n- Change greeting";
+    let mut opts = base_opts("mock/m", UiLocale::En);
+    opts.work_mode = WorkMode::Plan;
+    opts.pending_plan_review = Some(plan);
+    let nodes = build_nodes(&s, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("\"id\":\"plan_review_card\""), "{text}");
+    assert!(text.contains("\"id\":\"plan_review_plan\""), "{text}");
+    assert!(text.contains("Plan review"), "{text}");
+    assert!(text.contains("Approve & execute"), "{text}");
+    assert!(text.contains("Keep planning"), "{text}");
+    assert!(text.contains("plan_approve"), "{text}");
+    assert!(text.contains("plan_keep"), "{text}");
+    assert!(text.contains("Change greeting"), "{text}");
+    assert!(text.contains("switches to Agent mode"), "{text}");
+
+    // The card lives inside chat_root so in-place root updates keep it.
+    let open = std::collections::HashSet::new();
+    let root = chat_root_node(
+        &s,
+        UiLocale::En,
+        WorkMode::Plan,
+        false,
+        None,
+        Some(plan),
+        None,
+        &[],
+        &[],
+        None,
+        &[],
+        &EMPTY_TERMINAL_EXITS,
+        &[],
+        None,
+        "mock/m",
+        &EMPTY_PRICING,
+        &open,
+    );
+    let root_text = serde_json::to_string(&root).unwrap();
+    assert!(root_text.contains("\"id\":\"plan_review_card\""), "{root_text}");
+    assert!(root_text.contains("plan_approve"), "{root_text}");
+    assert!(root_text.contains("plan_keep"), "{root_text}");
+
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Plan;
+    zh_opts.pending_plan_review = Some(plan);
+    let zh = serde_json::to_string(&build_nodes(&s, &zh_opts)).unwrap();
+    assert!(zh.contains("计划审阅"), "{zh}");
+    assert!(zh.contains("批准并执行"), "{zh}");
+    assert!(zh.contains("继续规划"), "{zh}");
+    assert!(zh.contains("切换到 Agent 模式"), "{zh}");
+}
+
+#[test]
+fn renders_goal_card_phases_and_goal_empty_state() {
+    let mut s = sample_session();
+    s.current_mut().messages.clear();
+    let mut opts = base_opts("mock/m", UiLocale::En);
+    opts.work_mode = WorkMode::Goal;
+    let empty = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+    assert!(
+        empty.contains(
+            "Goal mode: type an objective (or use /goal <objective>); the agent continues autonomously until the goal is complete or paused."
+        ),
+        "{empty}"
+    );
+    assert!(!empty.contains("Agent mode:"), "{empty}");
+
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Goal;
+    let zh_empty = serde_json::to_string(&build_nodes(&s, &zh_opts)).unwrap();
+    assert!(
+        zh_empty.contains(
+            "Goal 模式：输入目标（或使用 /goal <目标>）；智能体会自动持续推进，直到目标完成或暂停。"
+        ),
+        "{zh_empty}"
+    );
+
+    for (phase, expected_phase, expect_pause, expect_resume) in [
+        (GoalPhase::Active, "Phase: Active", true, false),
+        (GoalPhase::Paused, "Phase: Paused", false, true),
+        (GoalPhase::Blocked, "Phase: Blocked", false, true),
+        (GoalPhase::Complete, "Phase: Complete", false, false),
+    ] {
+        let mut goal = GoalState::new("Ship the feature", 50);
+        goal.phase = phase;
+        goal.rounds = 3;
+        if phase == GoalPhase::Blocked {
+            goal.blocker = Some("Missing credentials".into());
+        }
+        let mut opts = base_opts("mock/m", UiLocale::En);
+        opts.work_mode = WorkMode::Goal;
+        opts.goal = Some(&goal);
+        let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+        assert!(text.contains("\"id\":\"goal_card\""), "{text}");
+        assert!(text.contains("\"id\":\"goal_objective\""), "{text}");
+        assert!(text.contains("Ship the feature"), "{text}");
+        assert!(text.contains(expected_phase), "{text}");
+        assert!(text.contains("Round 3/50"), "{text}");
+        assert!(text.contains("\"id\":\"goal_clear\""), "{text}");
+        assert_eq!(
+            text.contains("\"id\":\"goal_pause\""),
+            expect_pause,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("\"id\":\"goal_resume\""),
+            expect_resume,
+            "{text}"
+        );
+        if phase == GoalPhase::Blocked {
+            assert!(text.contains("Blocked: Missing credentials"), "{text}");
+        }
+    }
+
+    // Reaching the round limit disables Resume on the card.
+    let goal = GoalState {
+        objective: "Ship the feature".into(),
+        phase: GoalPhase::Blocked,
+        rounds: 50,
+        max_rounds: 50,
+        blocker: Some("Round limit reached.".into()),
+        updated_at: 0,
+    };
+    let mut opts = base_opts("mock/m", UiLocale::En);
+    opts.work_mode = WorkMode::Goal;
+    opts.goal = Some(&goal);
+    let text = serde_json::to_string(&build_nodes(&s, &opts)).unwrap();
+    assert!(text.contains("Blocked: Round limit reached."), "{text}");
+    assert!(!text.contains("\"id\":\"goal_resume\""), "{text}");
+    assert!(text.contains("\"id\":\"goal_clear\""), "{text}");
+
+    let mut zh_goal = GoalState::new("发布功能", 50);
+    zh_goal.phase = GoalPhase::Complete;
+    zh_goal.rounds = 2;
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Goal;
+    zh_opts.goal = Some(&zh_goal);
+    let zh = serde_json::to_string(&build_nodes(&s, &zh_opts)).unwrap();
+    assert!(zh.contains("\"id\":\"goal_card\""), "{zh}");
+    assert!(zh.contains("目标"), "{zh}");
+    assert!(zh.contains("阶段：已完成"), "{zh}");
+    assert!(zh.contains("轮次 2/50"), "{zh}");
+    assert!(zh.contains("清除"), "{zh}");
+    assert!(!zh.contains("\"id\":\"goal_pause\""), "{zh}");
+    assert!(!zh.contains("\"id\":\"goal_resume\""), "{zh}");
+
+    let mut zh_paused = GoalState::new("发布功能", 50);
+    zh_paused.phase = GoalPhase::Paused;
+    zh_paused.rounds = 3;
+    let mut zh_paused_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_paused_opts.work_mode = WorkMode::Goal;
+    zh_paused_opts.goal = Some(&zh_paused);
+    let zh = serde_json::to_string(&build_nodes(&s, &zh_paused_opts)).unwrap();
+    assert!(zh.contains("阶段：已暂停"), "{zh}");
+    assert!(zh.contains("继续"), "{zh}");
+    assert!(zh.contains("\"id\":\"goal_resume\""), "{zh}");
+    assert!(!zh.contains("\"id\":\"goal_pause\""), "{zh}");
+
+    // The card lives inside chat_root so in-place root updates keep it.
+    let open = std::collections::HashSet::new();
+    let root = chat_root_node(
+        &s,
+        UiLocale::En,
+        WorkMode::Goal,
+        false,
+        None,
+        None,
+        Some(&goal),
+        &[],
+        &[],
+        None,
+        &[],
+        &EMPTY_TERMINAL_EXITS,
+        &[],
+        None,
+        "mock/m",
+        &EMPTY_PRICING,
+        &open,
+    );
+    let root_text = serde_json::to_string(&root).unwrap();
+    assert!(root_text.contains("\"id\":\"goal_card\""), "{root_text}");
+    assert!(root_text.contains("Ship the feature"), "{root_text}");
 }

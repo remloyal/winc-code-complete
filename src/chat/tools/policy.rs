@@ -49,6 +49,8 @@ pub fn is_known_tool(name: &str) -> bool {
             | "search_codebase"
             | "spawn_subagent"
             | "delegate_to_acp"
+            | "exit_plan_mode"
+            | "update_goal"
     )
 }
 
@@ -127,6 +129,24 @@ pub fn summarize_args(name: &str, args: &Value) -> String {
                 clip_preview(&target, 80)
             )
         }
+        "exit_plan_mode" => format!("plan {}", clip_preview(&str_arg(args, "plan"), 80)),
+        "update_goal" => match str_arg(args, "action")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "complete" => "goal complete".to_owned(),
+            "block" => {
+                let reason = clip_preview(&str_arg(args, "reason"), 120);
+                if reason.trim().is_empty() {
+                    "goal block".to_owned()
+                } else {
+                    format!("goal block {reason}")
+                }
+            }
+            "" => "goal".to_owned(),
+            other => format!("goal {other}"),
+        },
         other => other.to_owned(),
     }
 }

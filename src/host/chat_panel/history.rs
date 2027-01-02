@@ -102,7 +102,7 @@ impl Engine {
         };
         let acp_backend = crate::host::agent_backend::acp_backend_active(self);
         if !acp_backend
-            && !self.validate_turn_model_support(plan.has_images, self.chat.agent_mode)
+            && !self.validate_turn_model_support(plan.has_images, self.chat.work_mode.is_agent())
         {
             return;
         }

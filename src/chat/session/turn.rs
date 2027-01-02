@@ -2,6 +2,23 @@ use super::persistence::unix_millis;
 use super::*;
 
 impl ChatSession {
+    /// Goal attached to the active conversation, if any.
+    pub fn current_goal(&self) -> Option<&GoalState> {
+        self.current().goal.as_ref()
+    }
+
+    /// Updates the active conversation's goal (or clears it), refreshes timestamps and saves.
+    pub fn set_goal(&mut self, goal: Option<GoalState>) {
+        let now = unix_millis();
+        let conv = self.current_mut();
+        conv.goal = goal.map(|mut goal| {
+            goal.updated_at = now;
+            goal
+        });
+        conv.updated_at = now;
+        self.save();
+    }
+
     /// Moves the active tab's UI/stream state out, leaving empty defaults behind.
     pub fn take_ui_state(&mut self) -> SessionUiState {
         SessionUiState {

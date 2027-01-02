@@ -245,10 +245,14 @@ pub struct ChatViewOptions<'a> {
     pub locale: UiLocale,
     pub history_mode: bool,
     pub settings_mode: bool,
-    pub agent_mode: bool,
+    pub work_mode: crate::chat::WorkMode,
     /// Hide thoughts and tool calls in the main chat transcript.
     pub concise_chat: bool,
     pub pending_approval: Option<(&'a str, &'a str)>,
+    /// Plan submitted through `exit_plan_mode` awaiting user approval in Plan mode.
+    pub pending_plan_review: Option<&'a str>,
+    /// Persistent goal shown in the Goal card.
+    pub goal: Option<&'a crate::chat::session::GoalState>,
     /// Title of the active tab when closing it needs confirmation because work is running.
     pub tab_close_confirm: Option<&'a str>,
     pub edited_paths: &'a [EditedFile],
@@ -381,9 +385,11 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
         chat::build_chat(
             session,
             opts.locale,
-            opts.agent_mode,
+            opts.work_mode,
             opts.concise_chat,
             opts.pending_approval,
+            opts.pending_plan_review,
+            opts.goal,
             opts.edited_paths,
             opts.todo_items,
             opts.acp_compaction,

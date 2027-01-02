@@ -102,7 +102,8 @@ fn cached_command_arguments(name: &str) -> Option<Vec<CommandArgument>> {
 
 /// Built-in local slash command names shown in the composer palette.
 pub const LOCAL_BUILTIN_COMMAND_NAMES: &[&str] = &[
-    "explain", "fix", "test", "doc", "refactor", "export", "compact", "clear", "help",
+    "explain", "fix", "test", "doc", "refactor", "export", "compact", "plan", "goal", "clear",
+    "help",
 ];
 
 /// Concise argument hint for built-in local slash commands that accept arguments.

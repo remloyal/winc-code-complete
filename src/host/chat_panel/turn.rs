@@ -1,16 +1,24 @@
 use super::*;
 use crate::host::agent_backend::{acp_backend_active, start_active_turn};
 
+fn no_goal_notice(locale: UiLocale) -> String {
+    match locale {
+        UiLocale::En => "No goal set. Use /goal <objective>.".to_owned(),
+        UiLocale::Zh => "尚未设置目标。使用 /goal <目标> 创建。".to_owned(),
+    }
+}
+
 impl Engine {
     pub(super) fn start_chat_turn(&mut self) {
         let acp_backend = acp_backend_active(self);
-        let input = self.chat.session.draft.trim().to_owned();
+        let mut input = self.chat.session.draft.trim().to_owned();
         let has_images = !self.chat.session.attached_images.is_empty();
         let has_context = !self.chat.session.attached.is_empty();
         let can_send_empty = has_images || (acp_backend && has_context);
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
+            || self.chat.pending_plan_review.is_some()
             || self.chat.subagents_active()
         {
             if self.chat.session.streaming
@@ -31,6 +39,75 @@ impl Engine {
             self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
         }
         let acp_command = self.acp_advertises_command(&input);
+        if !acp_command
+            && input
+                .split_whitespace()
+                .next()
+                .is_some_and(|token| token.eq_ignore_ascii_case("/plan"))
+        {
+            let rest = input
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .unwrap_or_default();
+            if self.active_acp_backend() {
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => {
+                        "Plan mode is only available for the default Agent backend. Switch to the default Agent backend to use /plan."
+                            .to_owned()
+                    }
+                    UiLocale::Zh => {
+                        "Plan 模式仅适用于默认 Agent 后端，请先切换默认 Agent 后端。".to_owned()
+                    }
+                });
+                self.chat.session.draft.clear();
+                self.set_chat_input("");
+                self.render_chat_full();
+                return;
+            }
+            if rest.eq_ignore_ascii_case("off") {
+                self.chat.work_mode = crate::chat::WorkMode::Agent;
+                self.save_tabs_state();
+                self.chat.session.draft.clear();
+                self.set_chat_input("");
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => "Exited Plan mode.".to_owned(),
+                    UiLocale::Zh => "已退出 Plan 模式。".to_owned(),
+                });
+                self.render_chat_full();
+                return;
+            }
+            self.chat.work_mode = crate::chat::WorkMode::Plan;
+            self.save_tabs_state();
+            if rest.is_empty() {
+                self.chat.session.draft.clear();
+                self.set_chat_input("");
+                self.chat.session.notice = Some(match self.locale {
+                    UiLocale::En => {
+                        "Plan mode enabled. Explore read-only and review the plan before execution."
+                            .to_owned()
+                    }
+                    UiLocale::Zh => {
+                        "已启用 Plan 模式。请只读探索，并在执行前审阅计划。".to_owned()
+                    }
+                });
+                self.render_chat_full();
+                return;
+            }
+            input = rest;
+        }
+        if !acp_command
+            && input
+                .split_whitespace()
+                .next()
+                .is_some_and(|token| token.eq_ignore_ascii_case("/goal"))
+        {
+            let rest = input
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .unwrap_or_default();
+            self.handle_goal_command(&rest);
+            return;
+        }
         if !acp_command && input.eq_ignore_ascii_case("/clear") {
             self.chat.session.clear_current();
             self.clear_acp_queue();
@@ -222,6 +299,191 @@ impl Engine {
         self.begin_chat_turn(input, Vec::new());
     }
 
+    /// Handles `/goal` status and control subcommands, clearing the composer input.
+    fn handle_goal_command(&mut self, rest: &str) {
+        if self.active_acp_backend() {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Goal mode is only available for the default Agent backend. Switch to the default Agent backend to use /goal."
+                        .to_owned()
+                }
+                UiLocale::Zh => {
+                    "Goal 模式仅适用于默认 Agent 后端，请先切换默认 Agent 后端。".to_owned()
+                }
+            });
+            self.finish_goal_command();
+            return;
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            let notice = match self.chat.session.current_goal() {
+                Some(goal) => {
+                    let phase = match self.locale {
+                        UiLocale::En => goal.phase.as_str().to_owned(),
+                        UiLocale::Zh => match goal.phase {
+                            GoalPhase::Active => "进行中".to_owned(),
+                            GoalPhase::Paused => "已暂停".to_owned(),
+                            GoalPhase::Blocked => "已阻塞".to_owned(),
+                            GoalPhase::Complete => "已完成".to_owned(),
+                        },
+                    };
+                    let mut message = match self.locale {
+                        UiLocale::En => format!(
+                            "Goal ({phase}): {} — round {}/{}",
+                            goal.objective, goal.rounds, goal.max_rounds
+                        ),
+                        UiLocale::Zh => format!(
+                            "目标（{phase}）：{} — 轮次 {}/{}",
+                            goal.objective, goal.rounds, goal.max_rounds
+                        ),
+                    };
+                    if let Some(reason) = goal
+                        .blocker
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|reason| !reason.is_empty())
+                    {
+                        let line = match self.locale {
+                            UiLocale::En => format!("\nBlocked: {reason}"),
+                            UiLocale::Zh => format!("\n阻塞：{reason}"),
+                        };
+                        message.push_str(&line);
+                    }
+                    message
+                }
+                None => no_goal_notice(self.locale),
+            };
+            self.chat.session.notice = Some(notice);
+            self.finish_goal_command();
+            return;
+        }
+        if rest.eq_ignore_ascii_case("pause") {
+            let notice = match self.chat.session.current_goal().cloned() {
+                Some(mut goal) => {
+                    goal.phase = GoalPhase::Paused;
+                    self.chat.session.set_goal(Some(goal));
+                    match self.locale {
+                        UiLocale::En => "Goal paused.".to_owned(),
+                        UiLocale::Zh => "目标已暂停。".to_owned(),
+                    }
+                }
+                None => no_goal_notice(self.locale),
+            };
+            self.chat.session.notice = Some(notice);
+            self.finish_goal_command();
+            return;
+        }
+        if rest.eq_ignore_ascii_case("resume") {
+            self.chat.session.draft.clear();
+            self.set_chat_input("");
+            self.resume_goal();
+            return;
+        }
+        if rest.eq_ignore_ascii_case("clear") {
+            self.chat.session.draft.clear();
+            self.set_chat_input("");
+            self.clear_goal();
+            return;
+        }
+        let is_edit = rest.eq_ignore_ascii_case("edit")
+            || rest
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("edit "));
+        if is_edit {
+            let objective = rest.get(5..).map(str::trim).unwrap_or("");
+            let notice = if objective.is_empty() {
+                match self.locale {
+                    UiLocale::En => "Usage: /goal edit <objective>.".to_owned(),
+                    UiLocale::Zh => "用法：/goal edit <目标>。".to_owned(),
+                }
+            } else if let Some(mut goal) = self.chat.session.current_goal().cloned() {
+                goal.objective = objective.to_owned();
+                self.chat.session.set_goal(Some(goal));
+                match self.locale {
+                    UiLocale::En => "Goal updated.".to_owned(),
+                    UiLocale::Zh => "目标已更新。".to_owned(),
+                }
+            } else {
+                no_goal_notice(self.locale)
+            };
+            self.chat.session.notice = Some(notice);
+            self.finish_goal_command();
+            return;
+        }
+        let locked_by_existing = self
+            .chat
+            .session
+            .current_goal()
+            .is_some_and(|goal| matches!(goal.phase, GoalPhase::Active | GoalPhase::Paused));
+        if locked_by_existing {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "A goal already exists. Use /goal edit <objective>, /goal pause, or /goal clear."
+                        .to_owned()
+                }
+                UiLocale::Zh => {
+                    "已存在目标。请使用 /goal edit <目标>、/goal pause 或 /goal clear。".to_owned()
+                }
+            });
+            self.finish_goal_command();
+            return;
+        }
+        let goal = GoalState::new(rest, DEFAULT_GOAL_MAX_ROUNDS);
+        self.chat.session.set_goal(Some(goal));
+        self.chat.work_mode = crate::chat::WorkMode::Goal;
+        self.save_tabs_state();
+        self.chat.session.draft.clear();
+        self.set_chat_input("");
+        self.begin_chat_turn(rest.to_owned(), Vec::new());
+    }
+
+    fn finish_goal_command(&mut self) {
+        self.chat.session.draft.clear();
+        self.set_chat_input("");
+        self.render_chat_full();
+    }
+
+    /// Continues an active Goal-mode goal after a completed turn until it completes, blocks,
+    /// pauses, or reaches its round limit.
+    pub(super) fn maybe_continue_goal_turn(&mut self) {
+        if !self.chat.work_mode.is_goal()
+            || self.active_acp_backend()
+            || self.chat.session.streaming
+            || self.chat.agent_turn_active
+            || self.chat.pending_approval.is_some()
+            || self.chat.pending_plan_review.is_some()
+            || self.chat.subagents_active()
+        {
+            return;
+        }
+        let Some(mut goal) = self.chat.session.current_goal().cloned() else {
+            return;
+        };
+        if !goal.is_active() {
+            return;
+        }
+        if goal.rounds >= goal.max_rounds {
+            goal.phase = GoalPhase::Blocked;
+            goal.blocker = Some("Round limit reached.".to_owned());
+            self.chat.session.set_goal(Some(goal));
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => "Goal blocked: round limit reached.".to_owned(),
+                UiLocale::Zh => "目标已阻塞：已达到轮次上限。".to_owned(),
+            });
+            self.render_chat_full();
+            return;
+        }
+        goal.rounds = goal.rounds.saturating_add(1);
+        let rounds = goal.rounds;
+        let max_rounds = goal.max_rounds;
+        let objective = goal.objective.clone();
+        self.chat.session.set_goal(Some(goal));
+        let prompt = format!(
+            "Goal round {rounds}/{max_rounds} — continue working autonomously toward the goal objective:\n{objective}\n\nReview progress so far, take the next concrete step with tools, and call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed."
+        );
+        self.begin_chat_turn(prompt, Vec::new());
+    }
+
     pub(super) fn active_lsp_document(&self) -> Option<(u64, u64, String)> {
         let document = self.cursor.as_ref()?.document;
         if !self.has_attached_lsp(document) {
@@ -338,6 +600,22 @@ impl Engine {
     pub(super) fn begin_chat_turn(&mut self, input: String, resolved_symbols: Vec<(String, ContextItem)>) {
         self.chat.session.notice = None;
         let acp_command = self.acp_advertises_command(&input);
+        let acp_backend = acp_backend_active(self);
+        if !acp_backend
+            && !acp_command
+            && self.chat.work_mode.is_goal()
+            && !input.trim().is_empty()
+        {
+            let needs_new_goal = self
+                .chat
+                .session
+                .current_goal()
+                .is_none_or(|goal| goal.phase == GoalPhase::Complete);
+            if needs_new_goal {
+                let goal = GoalState::new(input.trim(), DEFAULT_GOAL_MAX_ROUNDS);
+                self.chat.session.set_goal(Some(goal));
+            }
+        }
         let mention_notice = if acp_command {
             None
         } else {
@@ -346,11 +624,10 @@ impl Engine {
             self.auto_attach_context();
             notice
         };
-        let acp_backend = acp_backend_active(self);
         if !acp_backend
             && !self.validate_turn_model_support(
                 !self.chat.session.attached_images.is_empty(),
-                self.chat.agent_mode,
+                self.chat.is_agent_mode(),
             )
         {
             return;
@@ -389,7 +666,7 @@ impl Engine {
         }
         if !acp_backend
             && !acp_command
-            && self.chat.agent_mode
+            && matches!(self.chat.work_mode, crate::chat::WorkMode::Agent)
             && self.intercept_route_suggestion(&expanded, &context, turn_target)
         {
             return;

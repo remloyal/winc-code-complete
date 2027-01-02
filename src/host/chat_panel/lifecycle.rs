@@ -90,6 +90,7 @@ impl Engine {
                     self.render_chat_full();
                     if ok {
                         self.maybe_start_title_generation(conv_id);
+                        self.maybe_continue_goal_turn();
                     }
                 }
                 Err(err) => {
@@ -141,7 +142,7 @@ impl Engine {
         if !self.config.auto_title {
             return;
         }
-        if self.chat.agent_mode && self.active_acp_backend() {
+        if self.chat.work_mode.is_agent() && self.active_acp_backend() {
             return;
         }
         let Some((old_title, first_user)) = self
@@ -321,7 +322,7 @@ impl Engine {
             return;
         }
         let cfg = ChatModelConfig::resolve(&self.config);
-        let label = if self.chat.agent_mode
+        let label = if self.chat.work_mode.is_agent()
             && self.active_acp_backend()
         {
             format!("ACP · {}", self.active_acp_label())
@@ -332,7 +333,7 @@ impl Engine {
         let pending = approval_args
             .as_ref()
             .map(|(s, a)| (s.as_str(), a.as_str()));
-        let approval_policy = if self.chat.agent_mode
+        let approval_policy = if self.chat.work_mode.is_agent()
             && self.active_acp_backend()
         {
             None
@@ -356,7 +357,7 @@ impl Engine {
         let acp_menu = self.acp_menu_view();
         let mcp_servers = self.mcp_server_views();
         let acp_agent_mode =
-            self.chat.agent_mode && self.active_acp_backend();
+            self.chat.work_mode.is_agent() && self.active_acp_backend();
         let logs_tab = self.chat.settings_mode && self.chat.settings_tab.is_diagnostics();
         if logs_tab && self.chat.log_view.is_none() {
             self.chat.log_view = Some(crate::logging::read_log_tail(LOG_VIEW_MAX_CHARS));
@@ -398,9 +399,15 @@ impl Engine {
             locale: self.locale,
             history_mode: self.chat.history_mode,
             settings_mode: self.chat.settings_mode,
-            agent_mode: self.chat.agent_mode,
+            work_mode: self.chat.work_mode,
             concise_chat: self.config.concise_chat,
             pending_approval: pending,
+            pending_plan_review: self
+                .chat
+                .pending_plan_review
+                .as_ref()
+                .map(|review| review.plan.as_str()),
+            goal: self.chat.session.current().goal.as_ref(),
             tab_close_confirm: close_confirm_title.as_deref(),
             edited_paths: &self.chat.edited_paths,
             settings_draft,
@@ -485,7 +492,7 @@ impl Engine {
             return;
         }
         let cfg = ChatModelConfig::resolve(&self.config);
-        let label = if self.chat.agent_mode
+        let label = if self.chat.work_mode.is_agent()
             && self.active_acp_backend()
         {
             format!("ACP · {}", self.active_acp_label())
@@ -504,9 +511,14 @@ impl Engine {
         let node = page::chat_root_node(
             &self.chat.session,
             self.locale,
-            self.chat.agent_mode,
+            self.chat.work_mode,
             self.config.concise_chat,
             pending,
+            self.chat
+                .pending_plan_review
+                .as_ref()
+                .map(|review| review.plan.as_str()),
+            self.chat.session.current().goal.as_ref(),
             &self.chat.edited_paths,
             &self.chat.todo_items,
             self.chat.acp_compaction.as_ref(),

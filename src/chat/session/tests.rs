@@ -787,3 +787,51 @@ fn conversation_persists_per_agent_choice_overrides() {
     assert_eq!(reloaded.current().acp_agent.as_deref(), Some("pi"));
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn goal_state_persists_and_legacy_history_loads_without_goal() {
+    let (path, _) = temp_session("goal");
+    let legacy = json!({
+        "conversations": [{
+            "id": 1,
+            "title": "Legacy",
+            "messages": [],
+            "updated_at": 5
+        }],
+        "active": 0,
+        "next_id": 2
+    });
+    fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+    let mut loaded = ChatSession::load(path.clone());
+    assert!(loaded.current().goal.is_none());
+    assert_eq!(loaded.current().title, "Legacy");
+
+    let goal = GoalState::new("Ship the feature", DEFAULT_GOAL_MAX_ROUNDS);
+    assert_eq!(goal.phase, GoalPhase::Active);
+    assert_eq!(goal.rounds, 1);
+    assert_eq!(goal.max_rounds, 50);
+    assert!(goal.is_active());
+    let mut expected = goal.clone();
+    loaded.set_goal(Some(goal));
+    let saved = loaded.current().goal.clone().unwrap();
+    assert!(saved.updated_at > 0);
+    assert_eq!(saved.objective, "Ship the feature");
+    expected.updated_at = saved.updated_at;
+    assert_eq!(saved, expected);
+
+    let reloaded = ChatSession::load(path.clone());
+    assert_eq!(reloaded.current().goal, Some(saved));
+
+    let minimal: GoalState = serde_json::from_value(json!({ "objective": "Minimal" })).unwrap();
+    assert_eq!(minimal.phase, GoalPhase::Active);
+    assert_eq!(minimal.max_rounds, DEFAULT_GOAL_MAX_ROUNDS);
+    assert_eq!(
+        serde_json::to_value(GoalPhase::Blocked).unwrap(),
+        json!("blocked")
+    );
+
+    loaded.set_goal(None);
+    assert!(loaded.current().goal.is_none());
+    assert!(ChatSession::load(path.clone()).current().goal.is_none());
+    let _ = fs::remove_file(path);
+}

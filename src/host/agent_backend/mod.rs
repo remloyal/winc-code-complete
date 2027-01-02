@@ -72,7 +72,7 @@ pub(in crate::host) enum ApprovalAction {
 
 /// Whether the current tab is running Agent mode through an external ACP agent.
 pub(in crate::host) fn acp_backend_active(engine: &Engine) -> bool {
-    engine.chat.agent_mode && engine.active_acp_backend()
+    engine.chat.work_mode.is_agent() && engine.active_acp_backend()
 }
 
 /// Starts a prepared turn through the active backend.
@@ -111,10 +111,17 @@ fn stop_stream_tail(engine: &mut Engine, was_active: bool) {
     if stopped || was_active {
         engine.chat.stream_seq = engine.chat.stream_seq.wrapping_add(1);
         if was_active {
-            engine.chat.session.notice = Some(match engine.locale {
-                crate::i18n::UiLocale::En => "Stopped.".to_owned(),
-                crate::i18n::UiLocale::Zh => "已停止。".to_owned(),
-            });
+            if engine.chat.work_mode.is_goal() && engine.pause_active_goal() {
+                engine.chat.session.notice = Some(match engine.locale {
+                    crate::i18n::UiLocale::En => "Stopped — goal paused.".to_owned(),
+                    crate::i18n::UiLocale::Zh => "已停止 — 目标已暂停。".to_owned(),
+                });
+            } else {
+                engine.chat.session.notice = Some(match engine.locale {
+                    crate::i18n::UiLocale::En => "Stopped.".to_owned(),
+                    crate::i18n::UiLocale::Zh => "已停止。".to_owned(),
+                });
+            }
         }
         engine.render_chat_full();
     }

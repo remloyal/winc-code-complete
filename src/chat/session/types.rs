@@ -10,6 +10,67 @@ pub const CHAT_SYSTEM_PROMPT: &str =
      When returning code that should replace or insert code, put it in a fenced code block \
      with language tag (for example ```rust). Do not wrap the whole answer in backticks.";
 
+/// Default maximum autonomous rounds for a persistent Goal-mode goal.
+pub const DEFAULT_GOAL_MAX_ROUNDS: u32 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalPhase {
+    #[default]
+    Active,
+    Paused,
+    Blocked,
+    Complete,
+}
+
+impl GoalPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoalPhase::Active => "active",
+            GoalPhase::Paused => "paused",
+            GoalPhase::Blocked => "blocked",
+            GoalPhase::Complete => "complete",
+        }
+    }
+}
+
+fn default_goal_max_rounds() -> u32 {
+    DEFAULT_GOAL_MAX_ROUNDS
+}
+
+/// Persistent long-running objective for a conversation in Goal mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoalState {
+    pub objective: String,
+    #[serde(default)]
+    pub phase: GoalPhase,
+    #[serde(default)]
+    pub rounds: u32,
+    #[serde(default = "default_goal_max_rounds")]
+    pub max_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl GoalState {
+    pub fn new(objective: impl Into<String>, max_rounds: u32) -> Self {
+        Self {
+            objective: objective.into(),
+            phase: GoalPhase::Active,
+            rounds: 1,
+            max_rounds,
+            blocker: None,
+            updated_at: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase == GoalPhase::Active
+    }
+}
+
 /// A tool call requested by the model (OpenAI `tool_calls` item).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
@@ -197,6 +258,9 @@ pub struct Conversation {
     /// Named persistent default-agent subagent conversations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagent_sessions: Vec<crate::chat::SubagentSession>,
+    /// Persistent Goal-mode objective and progress for this conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalState>,
 }
 
 impl Conversation {
