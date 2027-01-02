@@ -388,6 +388,24 @@ fn persisted_thought_is_collapsible_with_header_ids() {
 }
 
 #[test]
+fn expanded_thought_shows_long_reasoning_beyond_old_limits() {
+    let mut session = sample_session();
+    let tail = "THOUGHT_TAIL_MARKER";
+    let long = format!("start {} {tail}", "word ".repeat(15_000));
+    assert!(long.len() > 64_000);
+    session.current_mut().messages.last_mut().unwrap().thought = long;
+    let conv_id = session.current().id;
+    let idx = session.current().messages.len() - 1;
+    let open_keys = std::collections::HashSet::from([format!("thought:{conv_id}:{idx}")]);
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.tool_details_open = &open_keys;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(expanded.contains(tail), "long thought tail should be rendered");
+    assert!(expanded.contains("\"maxHeight\":240"), "{expanded}");
+    assert!(!expanded.contains("(truncated)"), "within safety bound should be complete");
+}
+
+#[test]
 fn streaming_thought_is_rendered_only_when_present() {
     set_acp_view(None);
     let session = sample_session();

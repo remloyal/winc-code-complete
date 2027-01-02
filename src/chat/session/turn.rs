@@ -1,9 +1,6 @@
 use super::persistence::unix_millis;
 use super::*;
 
-/// Upper bound for persisted model reasoning so history cannot grow without limit.
-const MAX_THOUGHT_CHARS: usize = 64_000;
-
 impl ChatSession {
     /// Moves the active tab's UI/stream state out, leaving empty defaults behind.
     pub fn take_ui_state(&mut self) -> SessionUiState {
@@ -76,7 +73,7 @@ impl ChatSession {
             .filter(|msg| msg.role == "assistant")
         {
             if !thought.is_empty() {
-                msg.thought = truncate_thought(thought);
+                msg.thought = bound_thought(thought);
             }
             if duration_ms.is_some() {
                 msg.duration_ms = duration_ms;
@@ -387,14 +384,6 @@ pub(super) fn trim_stored_messages(messages: &mut Vec<ChatMessage>, max_messages
             end += 1;
         }
         messages.drain(start..end);
-    }
-}
-
-fn truncate_thought(text: &str) -> String {
-    if text.chars().count() <= MAX_THOUGHT_CHARS {
-        text.to_owned()
-    } else {
-        text.chars().take(MAX_THOUGHT_CHARS).collect()
     }
 }
 

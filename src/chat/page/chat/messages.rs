@@ -9,7 +9,7 @@ use crate::i18n::UiLocale;
 
 use super::super::helpers::{button, clip_chars, markdown, muted_text};
 use super::super::images::message_images_node;
-use super::cards::{chunked_detail_nodes, tool_call_card, tool_group_card, tool_result_card};
+use super::cards::{chunked_thought_nodes, tool_call_card, tool_group_card, tool_result_card};
 use super::super::format_duration_ms;
 use super::usage::{has_usage, usage_label};
 
@@ -53,7 +53,7 @@ fn thought_block(
             "style": "surface",
             "gap": 4,
             "maxHeight": 240,
-            "children": chunked_detail_nodes(thought)
+            "children": chunked_thought_nodes(thought)
         })
     } else {
         muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))

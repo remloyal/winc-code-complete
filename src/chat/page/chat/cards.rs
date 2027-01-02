@@ -13,27 +13,28 @@ use super::super::format_duration_ms;
 const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
 const DETAIL_CHUNK_MAX_BYTES: usize = 1800;
 const DETAIL_MAX_CHUNKS: usize = 10;
+/// Enough chunks to display a full 1 MiB safety-bounded reasoning text (~600 Chinese chars or
+/// ~1500 ASCII chars per chunk), without limiting normal thinking output.
+const THOUGHT_MAX_CHUNKS: usize = 800;
 
-/// Renders long text as bounded `mono` `text` nodes (respecting Winc's per-node `text` limit
-/// and keeping node count small). Appends a truncation marker when clipped.
-pub(super) fn chunked_detail_nodes(text: &str) -> Vec<Value> {
+fn chunked_nodes(text: &str, max_chunks: usize) -> Vec<Value> {
     let mut nodes = Vec::new();
     let mut buf = String::new();
     let mut buf_chars = 0usize;
     let mut total_chars = 0usize;
     for ch in text.chars() {
-        if nodes.len() >= DETAIL_MAX_CHUNKS {
+        if nodes.len() >= max_chunks {
             break;
         }
         if (buf_chars >= DETAIL_CHUNK_MAX_CHARS || buf.len() >= DETAIL_CHUNK_MAX_BYTES)
             && !buf.is_empty()
         {
-            if nodes.len() >= DETAIL_MAX_CHUNKS {
+            if nodes.len() >= max_chunks {
                 break;
             }
             nodes.push(json!({ "type": "text", "mono": true, "text": std::mem::take(&mut buf) }));
             buf_chars = 0;
-            if nodes.len() >= DETAIL_MAX_CHUNKS {
+            if nodes.len() >= max_chunks {
                 break;
             }
         }
@@ -41,13 +42,24 @@ pub(super) fn chunked_detail_nodes(text: &str) -> Vec<Value> {
         buf_chars += 1;
         total_chars += 1;
     }
-    if !buf.is_empty() && nodes.len() < DETAIL_MAX_CHUNKS {
+    if !buf.is_empty() && nodes.len() < max_chunks {
         nodes.push(json!({ "type": "text", "mono": true, "text": buf }));
     }
     if text.chars().count() > total_chars {
         nodes.push(muted_text("… (truncated)"));
     }
     nodes
+}
+
+/// Renders long text as bounded `mono` `text` nodes (respecting Winc's per-node `text` limit
+/// and keeping node count small). Appends a truncation marker when clipped.
+pub(super) fn chunked_detail_nodes(text: &str) -> Vec<Value> {
+    chunked_nodes(text, DETAIL_MAX_CHUNKS)
+}
+
+/// Renders model reasoning with a much higher chunk budget so stored thoughts are viewable.
+pub(super) fn chunked_thought_nodes(text: &str) -> Vec<Value> {
+    chunked_nodes(text, THOUGHT_MAX_CHUNKS)
 }
 
 pub(super) fn tool_call_card(

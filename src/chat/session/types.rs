@@ -10,6 +10,54 @@ pub const CHAT_SYSTEM_PROMPT: &str =
      When returning code that should replace or insert code, put it in a fenced code block \
      with language tag (for example ```rust). Do not wrap the whole answer in backticks.";
 
+/// Safety bound for display-only model reasoning per message (1 MiB UTF-8). Real provider
+/// reasoning is stored in full; this only guards against pathological history growth.
+pub const MAX_THOUGHT_BYTES: usize = 1024 * 1024;
+pub const THOUGHT_TRUNCATED_SUFFIX: &str = "\n… (reasoning truncated)";
+
+/// Returns reasoning unchanged unless it exceeds [`MAX_THOUGHT_BYTES`], truncating on a UTF-8
+/// boundary and appending an explicit marker instead of cutting silently.
+pub fn bound_thought(text: &str) -> String {
+    if text.len() <= MAX_THOUGHT_BYTES {
+        return text.to_owned();
+    }
+    let room = MAX_THOUGHT_BYTES.saturating_sub(THOUGHT_TRUNCATED_SUFFIX.len());
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > room {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(THOUGHT_TRUNCATED_SUFFIX);
+    out
+}
+
+/// Appends a streamed reasoning chunk while staying under [`MAX_THOUGHT_BYTES`]. Returns true
+/// when the accumulated text changed.
+pub fn append_thought_chunk(acc: &mut String, text: &str) -> bool {
+    if text.is_empty() || acc.ends_with(THOUGHT_TRUNCATED_SUFFIX) || acc.len() > MAX_THOUGHT_BYTES
+    {
+        return false;
+    }
+    if acc.len() + text.len() <= MAX_THOUGHT_BYTES {
+        acc.push_str(text);
+        return true;
+    }
+    let room = MAX_THOUGHT_BYTES
+        .saturating_sub(acc.len().saturating_add(THOUGHT_TRUNCATED_SUFFIX.len()));
+    let mut used = 0usize;
+    for ch in text.chars() {
+        if used + ch.len_utf8() > room {
+            break;
+        }
+        acc.push(ch);
+        used += ch.len_utf8();
+    }
+    acc.push_str(THOUGHT_TRUNCATED_SUFFIX);
+    true
+}
+
 /// A tool call requested by the model (OpenAI `tool_calls` item).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {

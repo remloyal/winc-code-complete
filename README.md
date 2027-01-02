@@ -11,7 +11,7 @@
 - **默认 Agent 子代理**：同批并行执行、命名持久会话、角色提示词与模型覆盖；`mode:"workspace"` 可编辑/删除/移动工作区文件并调用已启用 MCP 工具，由父级审批后经插件引擎进入审阅状态。
 - **MCP**：stdio / Streamable HTTP / 旧版 SSE；OAuth 2.1 发现与 PKCE、重新授权与清除认证；resources/templates/prompts 浏览与订阅刷新；逐工具禁用开关（默认 Agent、ACP 转发与内置 `winc` 服务器统一生效，转发时使用 `--mcp-proxy` 过滤）。
 - **审阅与安全**：staged write + diff/keep/reject、逐文件/逐块撤销、敏感文件与 `.winc-completeignore`、工作区边界、编辑器未保存内容保护、删除进回收站；API Key 只存 Windows 凭据管理器并经 `winc/getSecret` 读取。
-- **界面折叠与思考记录**：工具批次按操作摘要分组折叠（`已查阅 N 项 · 已执行 N 条命令 · 已修改 N 个文件`），展开后工具详情包含参数与结果；长展开内容放在 `maxHeight` 固定高度滚动区中，展开时通过 `winc/reveal` 把标题/收起定位回视口。模型推理/思考（OpenAI `reasoning_content`/`reasoning`、Ollama `thinking`、Anthropic thinking 块）实时折叠显示并随消息持久化，可展开查看，不回传给模型；工具批次与整轮耗时显示在工作摘要和回复标题中；ACP 流式思考同样折叠为单行预览。
+- **界面折叠与思考记录**：工具批次按操作摘要分组折叠（`已查阅 N 项 · 已执行 N 条命令 · 已修改 N 个文件`），展开后工具详情包含参数与结果；长展开内容放在 `maxHeight` 固定高度滚动区中，展开时通过 `winc/reveal` 把标题/收起定位回视口。模型推理/思考（OpenAI `reasoning_content`/`reasoning`、Ollama `thinking`、Anthropic thinking 块）实时折叠显示并随消息完整持久化（对齐 DSH/ZCode，不设 64k 字符固定上限，仅 1 MiB 单消息安全上限并带截断标记），可展开查看，不回传给模型；工具批次与整轮耗时显示在工作摘要和回复标题中；ACP 流式思考同样折叠为单行预览。
 
 ## 架构
 

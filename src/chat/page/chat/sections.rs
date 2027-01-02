@@ -7,7 +7,7 @@ use crate::i18n::UiLocale;
 
 use super::super::helpers::{button, clip_chars, muted_text};
 use super::super::{acp_view, stream_markdown_node};
-use super::cards::chunked_detail_nodes;
+use super::cards::chunked_thought_nodes;
 
 pub(super) fn pinned_messages_card(
     messages: &[ChatMessage],
@@ -140,7 +140,7 @@ pub(super) fn acp_thought_node(locale: UiLocale, open: bool) -> Option<Value> {
             "type": "box",
             "gap": 2,
             "maxHeight": 260,
-            "children": [muted_text(&clip_chars(thought, 2000))]
+            "children": chunked_thought_nodes(thought)
         })
     } else {
         muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))
@@ -191,7 +191,7 @@ pub(super) fn streaming_thought_node(
             "style": "surface",
             "gap": 4,
             "maxHeight": 260,
-            "children": chunked_detail_nodes(thought)
+            "children": chunked_thought_nodes(thought)
         })
     } else {
         muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))

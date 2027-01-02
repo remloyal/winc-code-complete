@@ -1,21 +1,14 @@
 use super::*;
 
-/// Upper bound on streamed reasoning retained for the active turn.
-const MAX_STREAM_THOUGHT_CHARS: usize = 64_000;
-
 impl Engine {
     /// Appends streaming model reasoning (`WorkerEvent::ChatReasoning`) for the active turn.
     pub fn chat_reasoning_event(&mut self, seq: u64, text: String) {
         if seq != self.chat.stream_seq || !self.chat.session.streaming || text.is_empty() {
             return;
         }
-        let current = self.chat.stream_thought.chars().count();
-        if current >= MAX_STREAM_THOUGHT_CHARS {
+        if !crate::chat::session::append_thought_chunk(&mut self.chat.stream_thought, &text) {
             return;
         }
-        self.chat
-            .stream_thought
-            .extend(text.chars().take(MAX_STREAM_THOUGHT_CHARS - current));
         if self.chat.open {
             self.chat.dirty_full = true;
             if self.chat.flush_at.is_none() {

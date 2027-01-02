@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use super::types::MAX_THOUGHT_BYTES;
 use super::*;
 
 fn temp_session(name: &str) -> (PathBuf, ChatSession) {
@@ -155,6 +156,35 @@ fn persists_thought_and_duration_without_sending_them_to_wire() {
         .unwrap();
     assert_eq!(reloaded_tool.thought, "tool thought");
     assert_eq!(reloaded_tool.duration_ms, Some(500));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn preserves_long_reasoning_and_bounds_only_at_safety_limit() {
+    let (path, mut session) = temp_session("long_thought");
+    session.prepare_user_turn("why").unwrap();
+    session.begin_stream();
+    session.append_delta("answer");
+    session.finish_stream(Ok(String::new()));
+    let long = format!("{}TAIL_MARKER", "r".repeat(70_000));
+    session.set_last_assistant_meta(&long, None);
+    assert_eq!(session.current().messages.last().unwrap().thought, long);
+
+    let mut streamed = String::new();
+    assert!(append_thought_chunk(&mut streamed, &"a".repeat(70_000)));
+    assert_eq!(streamed.len(), 70_000);
+
+    let huge = format!("{}é{}", "a".repeat(MAX_THOUGHT_BYTES), "尾巴");
+    let bounded = bound_thought(&huge);
+    assert!(bounded.len() <= MAX_THOUGHT_BYTES);
+    assert!(bounded.ends_with("reasoning truncated)"), "{bounded}");
+    assert!(bounded.starts_with('a'));
+
+    let mut capped = String::new();
+    assert!(append_thought_chunk(&mut capped, &"x".repeat(MAX_THOUGHT_BYTES + 100)));
+    assert!(capped.len() <= MAX_THOUGHT_BYTES);
+    assert!(capped.contains("reasoning truncated)"));
+    assert!(!append_thought_chunk(&mut capped, "more"));
     let _ = fs::remove_file(path);
 }
 
