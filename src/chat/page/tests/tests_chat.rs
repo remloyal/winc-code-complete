@@ -440,7 +440,9 @@ fn streaming_thought_is_rendered_only_when_present() {
 fn formats_duration_ms_with_english_and_chinese_labels() {
     for (ms, en, zh) in [
         (999, "1s", "1 秒"),
-        (1500, "1s", "1 秒"),
+        (1000, "1s", "1 秒"),
+        (1500, "2s", "2 秒"),
+        (1_001, "2s", "2 秒"),
         (12_000, "12s", "12 秒"),
         (61_000, "1m 1s", "1 分 1 秒"),
         (83_000, "1m 23s", "1 分 23 秒"),
@@ -830,7 +832,7 @@ fn review_card_renders_deleted_and_moved_with_file_undo_only() {
 }
 
 #[test]
-fn renders_four_work_modes_with_cycle_tooltip() {
+fn renders_four_work_modes_with_menu_tooltip_and_picker() {
     fn find_node<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
         if value.get("id").and_then(Value::as_str) == Some(id) {
             return Some(value);
@@ -854,11 +856,12 @@ fn renders_four_work_modes_with_cycle_tooltip() {
         let nodes = build_nodes(&session, &opts);
         let text = serde_json::to_string(&nodes).unwrap();
         assert!(text.contains(&format!("\"text\":\"{label}\"")), "missing {label}: {text}");
+        assert!(!text.contains("\"id\":\"mode_menu\""), "menu should start closed: {text}");
         let button = find_node(&nodes[0], "mode").expect("mode button");
         assert_eq!(button["primary"], json!(primary), "mode {mode:?}: {button}");
         assert_eq!(button["disabled"], json!(false), "mode {mode:?}: {button}");
         let tip = button["tooltip"].as_str().unwrap_or("");
-        assert!(tip.contains("Chat → Agent → Plan → Goal"), "{tip}");
+        assert!(tip.contains("Choose work mode: Chat, Agent, Plan or Goal"), "{tip}");
         assert!(
             tip.contains("Plan: read-only exploration and a plan for approval before editing"),
             "{tip}"
@@ -869,7 +872,68 @@ fn renders_four_work_modes_with_cycle_tooltip() {
     zh_opts.work_mode = WorkMode::Goal;
     let zh = serde_json::to_string(&build_nodes(&session, &zh_opts)).unwrap();
     assert!(zh.contains("\"text\":\"模式：Goal\""), "{zh}");
-    assert!(zh.contains("点击循环切换：Chat → Agent → Plan → Goal"), "{zh}");
+    assert!(zh.contains("选择工作模式：Chat、Agent、Plan 或 Goal"), "{zh}");
+
+    let mut open_opts = base_opts("mock/m", UiLocale::En);
+    open_opts.work_mode = WorkMode::Plan;
+    open_opts.mode_menu_open = true;
+    let nodes = build_nodes(&session, &open_opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("\"id\":\"mode_menu\""), "{text}");
+    for mode in ["chat", "agent", "plan", "goal"] {
+        assert!(
+            text.contains(&format!("\"id\":\"mode_set:{mode}\"")),
+            "missing mode option {mode}: {text}"
+        );
+    }
+    let menu = find_node(&nodes[0], "mode_menu").expect("mode menu");
+    let menu_text = menu.to_string();
+    assert!(menu_text.contains("\"id\":\"mode_set:plan\""), "{menu_text}");
+    let current = find_node(menu, "mode_set:plan").expect("current mode option");
+    assert_eq!(current["primary"], json!(true), "{current}");
+    assert_eq!(current["subtle"], json!(false), "{current}");
+
+    let mut acp_opts = base_opts("mock/m", UiLocale::En);
+    acp_opts.mode_menu_open = true;
+    acp_opts.acp_backend = true;
+    let acp_text = serde_json::to_string(&build_nodes(&session, &acp_opts)).unwrap();
+    assert!(acp_text.contains("\"id\":\"mode_set:chat\""), "{acp_text}");
+    assert!(acp_text.contains("\"id\":\"mode_set:agent\""), "{acp_text}");
+    assert!(!acp_text.contains("\"id\":\"mode_set:plan\""), "{acp_text}");
+    assert!(!acp_text.contains("\"id\":\"mode_set:goal\""), "{acp_text}");
+}
+
+#[test]
+fn goal_round_user_messages_render_as_non_editable_muted_rows() {
+    let mut session = sample_session();
+    let mut continuation = ChatMessage::new(
+        "user",
+        "Goal round 2 — continue working autonomously toward the goal objective:\nShip it",
+    );
+    continuation.goal_round = Some(2);
+    session.current_mut().messages.push(continuation);
+
+    let mut opts = base_opts("mock/m", UiLocale::En);
+    opts.work_mode = WorkMode::Goal;
+    let nodes = build_nodes(&session, &opts);
+    let text = serde_json::to_string(&nodes).unwrap();
+    assert!(text.contains("\"id\":\"goal_round:2\""), "{text}");
+    assert!(text.contains("Goal round 2 — auto-continuation"), "{text}");
+    assert!(
+        !text.contains("\"id\":\"edit:2\""),
+        "continuation should not be editable: {text}"
+    );
+    assert!(!text.contains("\"id\":\"pinmsg:2\""), "{text}");
+    assert!(!text.contains("\"id\":\"branch:2\""), "{text}");
+    // Normal user messages keep their actions.
+    assert!(text.contains("\"id\":\"edit:0\""), "{text}");
+    assert!(text.contains("\"id\":\"pinmsg:0\""), "{text}");
+    assert!(text.contains("\"id\":\"branch:0\""), "{text}");
+
+    let mut zh_opts = base_opts("mock/m", UiLocale::Zh);
+    zh_opts.work_mode = WorkMode::Goal;
+    let zh = serde_json::to_string(&build_nodes(&session, &zh_opts)).unwrap();
+    assert!(zh.contains("目标第 2 轮 — 自动续跑"), "{zh}");
 }
 
 #[test]

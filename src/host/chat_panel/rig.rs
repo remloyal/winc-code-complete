@@ -44,8 +44,13 @@ impl Engine {
         self.chat.pending_approval = None;
         self.chat.rig_turn = None;
         self.chat.tool_batch_started_at = None;
+        self.chat.turn_started_at = Some(Instant::now());
         self.chat.stream_thought.clear();
-        self.chat.session.stream_buf.clear();
+        if !self.chat.session.streaming {
+            self.chat.session.begin_stream();
+        } else {
+            self.chat.session.stream_buf.clear();
+        }
         let cfg = ChatModelConfig::resolve(&self.config);
         self.dispatch_rig_turn(seq, cfg);
         self.render_chat_full();

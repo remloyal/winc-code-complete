@@ -2,11 +2,41 @@
 
 use serde_json::json;
 
-use crate::chat::session::Conversation;
+use crate::chat::session::{Conversation, GoalPhase};
+
+fn goal_phase_label(phase: GoalPhase) -> &'static str {
+    match phase {
+        GoalPhase::Active => "Active",
+        GoalPhase::Paused => "Paused",
+        GoalPhase::Blocked => "Blocked",
+        GoalPhase::Complete => "Complete",
+    }
+}
 
 pub fn conversation_markdown(conv: &Conversation) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", conv.title.trim()));
+    if let Some(goal) = &conv.goal {
+        let rounds = match goal.max_rounds {
+            Some(max) => format!("{}/{}", goal.rounds, max),
+            None => goal.rounds.to_string(),
+        };
+        out.push_str("## Goal\n\n");
+        out.push_str(&format!("**Objective:** {}\n\n", goal.objective.trim()));
+        out.push_str(&format!(
+            "- Phase: {}\n- Rounds: {rounds}\n",
+            goal_phase_label(goal.phase)
+        ));
+        if let Some(blocker) = goal
+            .blocker
+            .as_deref()
+            .map(str::trim)
+            .filter(|blocker| !blocker.is_empty())
+        {
+            out.push_str(&format!("- Blocker: {blocker}\n"));
+        }
+        out.push('\n');
+    }
     if let Some(summary) = conv
         .summary
         .as_deref()
@@ -20,7 +50,10 @@ pub fn conversation_markdown(conv: &Conversation) -> String {
     for message in &conv.messages {
         match message.role.as_str() {
             "user" => {
-                out.push_str("## User\n\n");
+                match message.goal_round {
+                    Some(round) => out.push_str(&format!("## Goal round {round}\n\n")),
+                    None => out.push_str("## User\n\n"),
+                }
                 out.push_str(message.content.trim_end());
                 out.push_str("\n\n");
             }
@@ -374,6 +407,35 @@ fn render_conversation(conv: &Conversation, heading: &str) -> String {
         meta.join("<span>·</span>")
     ));
 
+    if let Some(goal) = &conv.goal {
+        let rounds = match goal.max_rounds {
+            Some(max) => format!("{}/{}", goal.rounds, max),
+            None => goal.rounds.to_string(),
+        };
+        out.push_str("<aside class=\"summary goal\"><div class=\"summary-title\">Goal</div>\n");
+        out.push_str(&format!(
+            "<div class=\"body\"><div><strong>Objective:</strong> {}</div>\n",
+            escape_html(goal.objective.trim())
+        ));
+        out.push_str(&format!(
+            "<div>Phase: {} · Rounds: {}</div>\n",
+            escape_html(goal_phase_label(goal.phase)),
+            escape_html(&rounds)
+        ));
+        if let Some(blocker) = goal
+            .blocker
+            .as_deref()
+            .map(str::trim)
+            .filter(|blocker| !blocker.is_empty())
+        {
+            out.push_str(&format!(
+                "<div>Blocker: {}</div>\n",
+                escape_html(blocker)
+            ));
+        }
+        out.push_str("</div></aside>\n");
+    }
+
     if let Some(summary) = conv
         .summary
         .as_deref()
@@ -391,14 +453,20 @@ fn render_conversation(conv: &Conversation, heading: &str) -> String {
     }
     for message in &conv.messages {
         let (class, label) = match message.role.as_str() {
-            "user" => ("user", "User"),
-            "assistant" => ("assistant", "Assistant"),
-            "tool" => ("tool", "Tool"),
-            other => ("other", other),
+            "user" => (
+                "user",
+                match message.goal_round {
+                    Some(round) => format!("Goal round {round}"),
+                    None => "User".to_owned(),
+                },
+            ),
+            "assistant" => ("assistant", "Assistant".to_owned()),
+            "tool" => ("tool", "Tool".to_owned()),
+            other => ("other", other.to_owned()),
         };
         out.push_str(&format!(
             "<article class=\"msg msg-{class}\"><div class=\"role\">{}</div>\n",
-            escape_html(label)
+            escape_html(&label)
         ));
         if class == "tool" {
             if let Some(id) = &message.tool_call_id {
@@ -522,6 +590,7 @@ mod tests {
             subagent_tasks: Vec::new(),
             subagent_sessions: Vec::new(),
             goal: None,
+            pending_plan_review: None,
         }
     }
 
@@ -581,6 +650,9 @@ mod tests {
                 name: "<script>".into(),
                 arguments: "{\"x\":\"<script>alert(1)</script>\"}".into(),
             });
+        conv.goal = Some(crate::chat::session::GoalState::new(
+            "<script>goal()</script> & objective",
+        ));
         let html = conversation_html(&conv);
         assert!(html.starts_with("<!DOCTYPE html>\n"), "{html}");
         assert!(html.contains("<meta charset=\"utf-8\">"), "{html}");
@@ -604,6 +676,46 @@ mod tests {
             html.contains("&lt;b&gt;raw&lt;/b&gt; &amp; &quot;quoted&quot;"),
             "{html}"
         );
+        assert!(html.contains("Goal"), "{html}");
+        assert!(
+            html.contains("&lt;script&gt;goal()&lt;/script&gt; &amp; objective"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn exports_goal_state_and_goal_round_labels() {
+        let mut conv = sample();
+        let mut goal = crate::chat::session::GoalState::new("Ship the parser");
+        goal.phase = GoalPhase::Paused;
+        goal.rounds = 2;
+        goal.max_rounds = Some(5);
+        goal.blocker = Some("Waiting for <input>".into());
+        conv.goal = Some(goal);
+        conv.messages[0].goal_round = Some(2);
+
+        let md = conversation_markdown(&conv);
+        assert!(md.contains("## Goal\n\n**Objective:** Ship the parser"), "{md}");
+        assert!(md.contains("- Phase: Paused"), "{md}");
+        assert!(md.contains("- Rounds: 2/5"), "{md}");
+        assert!(md.contains("- Blocker: Waiting for <input>"), "{md}");
+        assert!(md.contains("## Goal round 2\n\n"), "{md}");
+
+        let html = conversation_html(&conv);
+        assert!(html.contains("class=\"summary goal\""), "{html}");
+        assert!(html.contains("<strong>Objective:</strong> Ship the parser"), "{html}");
+        assert!(html.contains("Phase: Paused · Rounds: 2/5"), "{html}");
+        assert!(html.contains("Blocker: Waiting for &lt;input&gt;"), "{html}");
+        assert!(html.contains("<div class=\"role\">Goal round 2</div>"), "{html}");
+
+        let json = history_json(&[conv]).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let goal = &value["conversations"][0]["goal"];
+        assert_eq!(goal["objective"], "Ship the parser");
+        assert_eq!(goal["phase"], "paused");
+        assert_eq!(goal["rounds"], 2);
+        assert_eq!(goal["max_rounds"], 5);
+        assert_eq!(value["conversations"][0]["messages"][0]["goal_round"], 2);
     }
 
     #[test]

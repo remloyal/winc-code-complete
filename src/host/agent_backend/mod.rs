@@ -104,6 +104,9 @@ fn stop_stream_tail(engine: &mut Engine, was_active: bool) {
     engine.cancel_default_subagent_tasks();
     engine.cancel_delegated_acp_tasks();
     engine.chat.clear_turn_state();
+    if was_active {
+        let _ = engine.chat.session.take_pending_plan_review();
+    }
     engine.chat.acp_prompt_blocks = None;
     engine.chat.acp_auth_retry = None;
     engine.chat.acp_pending_prompt = None;

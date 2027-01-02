@@ -8,6 +8,27 @@ fn no_goal_notice(locale: UiLocale) -> String {
     }
 }
 
+/// Goal subcommands that only inspect or update goal state without starting a new turn.
+/// These remain available while a turn is streaming or waiting for approval/review.
+fn is_goal_control_command(input: &str) -> bool {
+    let mut parts = input.trim().splitn(2, char::is_whitespace);
+    if !parts
+        .next()
+        .is_some_and(|token| token.eq_ignore_ascii_case("/goal"))
+    {
+        return false;
+    }
+    let rest = parts.next().unwrap_or("").trim();
+    if rest.is_empty() {
+        return true;
+    }
+    let sub = rest.split_whitespace().next().unwrap_or("");
+    if sub.eq_ignore_ascii_case("pause") || sub.eq_ignore_ascii_case("resume") || sub.eq_ignore_ascii_case("clear") {
+        return rest.eq_ignore_ascii_case(sub);
+    }
+    sub.eq_ignore_ascii_case("max") || sub.eq_ignore_ascii_case("edit")
+}
+
 impl Engine {
     pub(super) fn start_chat_turn(&mut self) {
         let acp_backend = acp_backend_active(self);
@@ -15,12 +36,21 @@ impl Engine {
         let has_images = !self.chat.session.attached_images.is_empty();
         let has_context = !self.chat.session.attached.is_empty();
         let can_send_empty = has_images || (acp_backend && has_context);
+        let acp_command = self.acp_advertises_command(&input);
         if self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
-            || self.chat.pending_plan_review.is_some()
+            || self.chat.session.current().pending_plan_review.is_some()
             || self.chat.subagents_active()
         {
+            if !acp_command && is_goal_control_command(&input) {
+                let rest = input
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim().to_owned())
+                    .unwrap_or_default();
+                self.handle_goal_command(&rest);
+                return;
+            }
             if self.chat.session.streaming
                 && self.acp_can_queue()
                 && (!input.is_empty() || can_send_empty)
@@ -31,6 +61,7 @@ impl Engine {
         }
         self.chat.acp_option_picker = None;
         self.chat.acp_session_picker = None;
+        self.chat.mode_menu_open = false;
         if input.is_empty() && !can_send_empty {
             return;
         }
@@ -38,7 +69,6 @@ impl Engine {
             self.chat.pending_route = None;
             self.chat.route_seq = self.chat.route_seq.wrapping_add(1);
         }
-        let acp_command = self.acp_advertises_command(&input);
         if !acp_command
             && input
                 .split_whitespace()
@@ -500,7 +530,7 @@ impl Engine {
             || self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
-            || self.chat.pending_plan_review.is_some()
+            || self.chat.session.current().pending_plan_review.is_some()
             || self.chat.subagents_active()
         {
             return;
@@ -536,12 +566,12 @@ impl Engine {
         let prompt = format!(
             "Goal round {round_label} — continue working autonomously toward the goal objective:\n{objective}\n\nReview progress so far, take the next concrete step with tools, and call update_goal with action \"complete\" when fully achieved, or action \"block\" with a reason if you cannot proceed."
         );
-        self.begin_goal_continuation_turn(prompt);
+        self.begin_goal_continuation_turn(prompt, rounds);
     }
 
     /// Starts an automatic goal continuation turn without auto-attaching the active editor
     /// selection/file (goal rounds are driven by the persisted objective, not editor context).
-    fn begin_goal_continuation_turn(&mut self, prompt: String) {
+    fn begin_goal_continuation_turn(&mut self, prompt: String, round: u32) {
         if !self.validate_turn_model_support(false, true) {
             self.pause_active_goal();
             self.render_chat_full();
@@ -551,6 +581,7 @@ impl Engine {
         let Some((expanded, context)) = self.chat.session.prepare_user_turn_raw(&prompt) else {
             return;
         };
+        self.chat.session.mark_last_user_goal_round(round);
         self.launch_prepared_turn(expanded, context, None);
     }
 
@@ -809,5 +840,25 @@ impl Engine {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_goal_control_command;
+
+    #[test]
+    fn goal_control_commands_are_limited_to_non_turn_actions() {
+        assert!(is_goal_control_command("/goal"));
+        assert!(is_goal_control_command("  /GOAL   pause "));
+        assert!(is_goal_control_command("/goal resume"));
+        assert!(is_goal_control_command("/goal clear"));
+        assert!(is_goal_control_command("/goal max 10"));
+        assert!(is_goal_control_command("/goal max off"));
+        assert!(is_goal_control_command("/goal edit new objective"));
+        assert!(!is_goal_control_command("/goal Ship feature"));
+        assert!(!is_goal_control_command("/goal pause extra"));
+        assert!(!is_goal_control_command("/plan"));
+        assert!(!is_goal_control_command("hello /goal"));
     }
 }

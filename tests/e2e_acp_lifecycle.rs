@@ -268,6 +268,12 @@ async fn enable_agent_mode(host: &mut HostClient) {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
 }
 
 async fn submit(host: &mut HostClient, value: &str) {

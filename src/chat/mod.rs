@@ -34,6 +34,7 @@ use tokio::time::Instant;
 
 use session::{ApplyTarget, ChatSession, ContextItem, ToolCall};
 pub use mode::WorkMode;
+pub use session::PendingPlanReview;
 pub use subagent::{SubagentHandle, SubagentSession, SubagentTask};
 
 /// Tool call waiting for the user's allow/deny decision.
@@ -42,13 +43,6 @@ pub struct PendingApproval {
     pub call: ToolCall,
     pub args: Value,
     pub summary: String,
-}
-
-/// Plan submitted through `exit_plan_mode`, waiting for user approval or continued planning.
-#[derive(Debug, Clone)]
-pub struct PendingPlanReview {
-    pub call_id: String,
-    pub plan: String,
 }
 
 /// Session fields saved before a `session/load`/`session/resume` request so a failure can
@@ -627,13 +621,13 @@ pub struct TabState {
 
     // Agent state
     pub work_mode: WorkMode,
+    /// Whether the composer work-mode picker menu is open.
+    pub mode_menu_open: bool,
     pub agent_turn_active: bool,
     pub pending_tool_calls: VecDeque<ToolCall>,
     /// Call ids of parallel read-only tool workers currently in flight.
     pub agent_in_flight: HashSet<String>,
     pub pending_approval: Option<PendingApproval>,
-    /// Plan awaiting user approval (`exit_plan_mode`) in Plan mode.
-    pub pending_plan_review: Option<PendingPlanReview>,
     /// Active rig-agent tool batch bridge (None for ACP turns).
     pub rig_turn: Option<RigTurnState>,
     /// Keys of tool-call cards whose full arguments/results are expanded in the chat view.
@@ -747,11 +741,11 @@ impl Default for TabState {
             pending_apply_target: None,
             task: None,
             work_mode: WorkMode::Chat,
+            mode_menu_open: false,
             agent_turn_active: false,
             pending_tool_calls: VecDeque::new(),
             agent_in_flight: HashSet::new(),
             pending_approval: None,
-            pending_plan_review: None,
             rig_turn: None,
             tool_details_open: HashSet::new(),
             stream_thought: String::new(),
@@ -823,7 +817,7 @@ impl TabState {
         self.abort_detached_tools();
         self.subagent_handles.clear();
         self.pending_approval = None;
-        self.pending_plan_review = None;
+        self.mode_menu_open = false;
         self.rig_turn = None;
         self.stream_thought.clear();
         self.turn_started_at = None;

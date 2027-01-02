@@ -565,6 +565,7 @@ async fn e2e_mcp_acp_session_forwards_proxy_entry_when_tool_disabled() {
     })
     .await;
     host.click("mode").await;
+    host.click("mode_set:agent").await;
     wait_log_contains(&acp_log, "session/new:").await;
     let log = std::fs::read_to_string(&acp_log).unwrap();
     let line = log

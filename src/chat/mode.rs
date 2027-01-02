@@ -46,23 +46,6 @@ impl WorkMode {
         }
     }
 
-    /// Cycles Chat -> Agent -> Plan -> Goal -> Chat.
-    pub fn next(self) -> WorkMode {
-        match self {
-            WorkMode::Chat => WorkMode::Agent,
-            WorkMode::Agent => WorkMode::Plan,
-            WorkMode::Plan => WorkMode::Goal,
-            WorkMode::Goal => WorkMode::Chat,
-        }
-    }
-
-    /// ACP backends only support Chat and Agent; any other mode returns to Chat.
-    pub fn next_for_acp(self) -> WorkMode {
-        match self {
-            WorkMode::Chat => WorkMode::Agent,
-            _ => WorkMode::Chat,
-        }
-    }
 }
 
 impl fmt::Display for WorkMode {
@@ -121,18 +104,6 @@ mod tests {
         assert!(WorkMode::Agent.is_agent());
         assert!(WorkMode::Plan.is_agent() && WorkMode::Plan.is_plan() && !WorkMode::Plan.is_goal());
         assert!(WorkMode::Goal.is_agent() && WorkMode::Goal.is_goal() && !WorkMode::Goal.is_plan());
-    }
-
-    #[test]
-    fn cycles_modes_directly_and_for_acp() {
-        assert_eq!(WorkMode::Chat.next(), WorkMode::Agent);
-        assert_eq!(WorkMode::Agent.next(), WorkMode::Plan);
-        assert_eq!(WorkMode::Plan.next(), WorkMode::Goal);
-        assert_eq!(WorkMode::Goal.next(), WorkMode::Chat);
-        assert_eq!(WorkMode::Chat.next_for_acp(), WorkMode::Agent);
-        assert_eq!(WorkMode::Agent.next_for_acp(), WorkMode::Chat);
-        assert_eq!(WorkMode::Plan.next_for_acp(), WorkMode::Chat);
-        assert_eq!(WorkMode::Goal.next_for_acp(), WorkMode::Chat);
     }
 
     #[test]

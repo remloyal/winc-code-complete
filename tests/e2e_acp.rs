@@ -358,6 +358,12 @@ async fn e2e_acp_agent_stream_permission_files_and_review() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -580,6 +586,12 @@ async fn e2e_acp_terminal_flow() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -1186,6 +1198,12 @@ async fn e2e_acp_modes_config_commands_and_thought() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -1862,6 +1880,12 @@ async fn e2e_acp_control_failures_keep_previous_values() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -2032,6 +2056,12 @@ async fn e2e_acp_workspace_mcp_usage_and_session_controls() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -2348,6 +2378,12 @@ async fn e2e_acp_session_new_mcp_failure_retries_without_mcp_servers() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -2471,6 +2507,12 @@ async fn e2e_acp_initialize_rejects_unsupported_protocol_version() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     let rejected = host
         .wait_for(|msg| {
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
@@ -2577,6 +2619,12 @@ async fn e2e_acp_auth_required_notice_and_sign_in() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -2738,6 +2786,12 @@ async fn e2e_acp_disconnect_resumes_existing_session() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
@@ -2874,6 +2928,12 @@ async fn e2e_acp_init_command_sets_environment_and_supports_command_placeholder(
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
@@ -2980,6 +3040,12 @@ async fn e2e_acp_initialize_timeout_reports_error_and_logs_tab_shows_log_file() 
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     let timed_out = host
@@ -3154,6 +3220,12 @@ async fn e2e_acp_multiple_tabs_keep_sessions_and_route_background_events() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -3455,6 +3527,12 @@ async fn e2e_acp_tabs_keep_independent_agents_and_sessions() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         let text = msg.to_string();
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
@@ -3741,6 +3819,12 @@ async fn e2e_acp_queued_followups_stop_send_and_remove() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -4050,6 +4134,12 @@ async fn e2e_acp_terminal_auth_launches_winc_terminal_and_retries() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -4254,6 +4344,12 @@ async fn e2e_acp_session_info_update_renames_tab() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
@@ -4351,6 +4447,12 @@ async fn e2e_acp_searchable_model_picker_selects_option() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -4544,6 +4646,12 @@ async fn e2e_acp_reopened_conversation_resumes_stored_session() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -4807,6 +4915,12 @@ async fn e2e_acp_searchable_session_picker_loads_selected() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     let initial = host
         .wait_for(|msg| {
             msg.get("method").and_then(Value::as_str) == Some("winc/render")
@@ -4998,6 +5112,12 @@ async fn e2e_acp_reopened_conversation_loads_when_resume_unsupported() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
@@ -5163,6 +5283,12 @@ async fn e2e_acp_subagent_cards_permissions_toggle_and_stop() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -5378,6 +5504,12 @@ async fn e2e_acp_images_paste_drop_menu_and_agent_images() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -5639,6 +5771,12 @@ async fn e2e_acp_remembers_model_and_boolean_options_per_agent_but_not_mode() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
@@ -5782,6 +5920,12 @@ async fn e2e_acp_stop_watchdog_restarts_stuck_agent() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
@@ -5911,6 +6055,12 @@ async fn e2e_acp_queues_multiple_permission_requests() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -6067,6 +6217,12 @@ async fn e2e_acp_close_running_tab_requires_confirmation() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -6234,6 +6390,12 @@ async fn e2e_acp_queues_attachment_only_followup() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && find_node(&msg["params"]["nodes"], "acp_config:model").is_some()
@@ -6388,6 +6550,12 @@ async fn e2e_acp_route_suggestion_delegates_and_routes_permissions() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {

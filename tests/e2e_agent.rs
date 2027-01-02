@@ -405,6 +405,12 @@ async fn e2e_agent_tool_loop_with_approvals_and_review() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -553,6 +559,20 @@ async fn start_agent_host(
     root: &Path,
     extra_settings: Value,
 ) -> HostClient {
+    spawn_agent_host(addr, root, extra_settings, true, true).await
+}
+
+async fn restore_agent_host(addr: std::net::SocketAddr, root: &Path) -> HostClient {
+    spawn_agent_host(addr, root, json!({}), false, false).await
+}
+
+async fn spawn_agent_host(
+    addr: std::net::SocketAddr,
+    root: &Path,
+    extra_settings: Value,
+    enter_agent_mode: bool,
+    wait_initial_render: bool,
+) -> HostClient {
     let history_path = root.join("chat-history.json");
     let mut host = HostClient::spawn(&history_path).await;
     let mut settings = json!({
@@ -594,22 +614,32 @@ async fn start_agent_host(
         "params": { "page": "chat", "tab": 7, "width": 360, "height": 800 }
     }))
     .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg["params"]["page"] == "chat"
-    })
-    .await;
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 7, "id": "mode" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Mode: Agent")
-    })
-    .await;
+    if wait_initial_render {
+        host.wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg["params"]["page"] == "chat"
+        })
+        .await;
+    }
+    if enter_agent_mode {
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/activate",
+            "params": { "page": "chat", "tab": 7, "id": "mode" }
+        }))
+        .await;
+        host.send(json!({
+            "jsonrpc": "2.0",
+            "method": "winc/activate",
+            "params": { "page": "chat", "tab": 7, "id": "mode_set:agent" }
+        }))
+        .await;
+        host.wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("Mode: Agent")
+        })
+        .await;
+    }
     host
 }
 
@@ -1276,6 +1306,12 @@ async fn e2e_agent_fetch_url_and_todo_list() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -1493,6 +1529,12 @@ async fn e2e_agent_mcp_tools_from_workspace_config() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 42, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -2977,6 +3019,12 @@ async fn e2e_agent_delegate_to_acp_tool_returns_agent_result() {
         "params": { "page": "chat", "tab": 7, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")
@@ -3155,6 +3203,12 @@ async fn e2e_agent_decision_model_routing_suggestion() {
         "jsonrpc": "2.0",
         "method": "winc/activate",
         "params": { "page": "chat", "tab": 7, "id": "mode" }
+    }))
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "mode_set:agent" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -3548,12 +3602,11 @@ async fn e2e_plan_mode_keep_then_approve_switches_to_agent() {
     });
 
     let mut host = start_agent_host(addr, &root, json!({})).await;
-    // Let the previous mode click fall out of the duplicate-click guard, then Agent -> Plan.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Switch from the helper's Agent mode to Plan via the mode picker.
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/activate",
-        "params": { "page": "chat", "tab": 7, "id": "mode" }
+        "params": { "page": "chat", "tab": 7, "id": "mode_set:plan" }
     }))
     .await;
     host.wait_for(|msg| {
@@ -3677,6 +3730,197 @@ async fn e2e_plan_mode_keep_then_approve_switches_to_agent() {
         "plan approval result missing from history: {history}"
     );
     assert!(history.contains("exit_plan_mode"), "{history}");
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn e2e_plan_review_persists_across_restart_for_keep_and_approve() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_plan_restart_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    println!(\"hi\");\n}\n",
+    )
+    .unwrap();
+    let history_path = root.join("chat-history.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            let plan_v1 =
+                json!({ "plan": "# Plan v1\n\n1. Edit src/main.rs" }).to_string();
+            let plan_v2 =
+                json!({ "plan": "# Plan v2\n\n1. Edit src/main.rs\n2. Verify" }).to_string();
+            let sse = match call_index {
+                0 => sse_tool_call("call_restart_1", "exit_plan_mode", &plan_v1),
+                1 => sse_tool_call("call_restart_2", "exit_plan_mode", &plan_v2),
+                _ => sse_text("Executed after restart."),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "mode_set:plan" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && msg.to_string().contains("Mode: Plan")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Plan the greeting change" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("plan_review_card")
+            && text.contains("Plan v1")
+            && text.contains("Mode: Plan")
+    })
+    .await;
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+
+    // Restart: the pending plan review and Plan mode are restored from persisted state.
+    let mut host = restore_agent_host(addr, &root).await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("plan_review_card")
+            && text.contains("Plan v1")
+            && text.contains("Mode: Plan")
+            && text.contains("plan_keep")
+            && text.contains("plan_approve")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "plan_keep" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("plan_review_card")
+            && text.contains("Plan v2")
+            && text.contains("Mode: Plan")
+    })
+    .await;
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "expected restored keep to call the model");
+        let tools = bodies[1]["tools"].to_string();
+        assert!(tools.contains("exit_plan_mode"), "{tools}");
+        assert!(!tools.contains("\"edit_file\""), "{tools}");
+        let messages = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(messages.contains("keep planning"), "{messages}");
+        assert!(messages.contains("call_restart_1"), "{messages}");
+    }
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+
+    // Second restart: approve the restored plan and switch to Agent mode.
+    let mut host = restore_agent_host(addr, &root).await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("plan_review_card")
+            && text.contains("Plan v2")
+            && text.contains("Mode: Plan")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "plan_approve" }
+    }))
+    .await;
+    let final_render = host
+        .wait_for(|msg| {
+            let text = msg.to_string();
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && text.contains("Executed after restart.")
+                && text.contains("Mode: Agent")
+                && !text.contains("plan_review_card")
+        })
+        .await;
+    assert!(
+        final_render.to_string().contains("Plan approved"),
+        "{final_render}"
+    );
+    {
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "expected restored approve to call the model");
+        let tools = bodies[2]["tools"].to_string();
+        assert!(tools.contains("\"edit_file\""), "{tools}");
+        assert!(!tools.contains("exit_plan_mode"), "{tools}");
+        let messages = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(
+            messages.contains("Plan approved. You may now execute the plan."),
+            "{messages}"
+        );
+        assert!(messages.contains("call_restart_2"), "{messages}");
+    }
+    let history: Value =
+        serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+    assert!(
+        history["conversations"][0].get("pending_plan_review").is_none(),
+        "approved review should be cleared from history: {history}"
+    );
+    assert!(
+        history.to_string().contains("Plan approved. You may now execute the plan."),
+        "{history}"
+    );
 
     host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
         .await;
@@ -3855,6 +4099,26 @@ async fn e2e_goal_mode_slash_auto_continues_and_completes() {
         .await;
     let done_text = done.to_string();
     assert!(done_text.contains("Ship feature"), "{done_text}");
+    assert!(
+        done_text.contains("\"id\":\"goal_round:2\""),
+        "goal continuation row missing: {done_text}"
+    );
+    assert!(
+        done_text.contains("Goal round 2 — auto-continuation"),
+        "{done_text}"
+    );
+    assert!(
+        !done_text.contains("\"id\":\"edit:2\""),
+        "goal continuation should not be editable: {done_text}"
+    );
+    assert!(
+        !done_text.contains("\"id\":\"pinmsg:2\""),
+        "goal continuation should not be pinnable: {done_text}"
+    );
+    assert!(
+        !done_text.contains("\"id\":\"branch:2\""),
+        "goal continuation should not be branchable: {done_text}"
+    );
 
     {
         let bodies = bodies.lock().await;
@@ -3890,6 +4154,16 @@ async fn e2e_goal_mode_slash_auto_continues_and_completes() {
     assert_eq!(goal["objective"], "Ship feature");
     assert_eq!(goal["rounds"], 2);
     assert!(goal.get("max_rounds").is_none(), "default goal should be unlimited: {goal}");
+    let messages = history["conversations"][0]["messages"].as_array().unwrap();
+    let continuation = messages
+        .iter()
+        .find(|message| message["goal_round"] == 2)
+        .expect("goal continuation user message should be marked with goal_round");
+    assert_eq!(continuation["role"], "user");
+    assert!(continuation["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Goal round 2"));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -3975,6 +4249,53 @@ async fn e2e_goal_pause_resume_stop_or_round_limit() {
     })
     .await
     .expect("timed out waiting for first goal request");
+
+    // Safe goal control commands are handled even while the turn is streaming.
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal pause" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal paused.")
+            && text.contains("goal_card")
+            && text.contains("Phase: Paused")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal resume" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal resumed.")
+            && text.contains("goal_card")
+            && text.contains("Phase: Active")
+    })
+    .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "/goal" }
+    }))
+    .await;
+    host.wait_for(|msg| {
+        let text = msg.to_string();
+        msg.get("method").and_then(Value::as_str) == Some("winc/render")
+            && text.contains("Goal (active): Ship feature — round 1")
+    })
+    .await;
+    assert_eq!(
+        bodies.lock().await.len(),
+        1,
+        "goal control commands during streaming must not start another request"
+    );
 
     host.send(json!({
         "jsonrpc": "2.0",

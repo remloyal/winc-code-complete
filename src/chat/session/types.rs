@@ -65,6 +65,13 @@ impl GoalState {
     }
 }
 
+/// Plan submitted through `exit_plan_mode`, waiting for user approval or continued planning.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingPlanReview {
+    pub call_id: String,
+    pub plan: String,
+}
+
 /// A tool call requested by the model (OpenAI `tool_calls` item).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
@@ -100,6 +107,9 @@ pub struct ChatMessage {
     /// Elapsed work time for this assistant step or tool batch in milliseconds (display only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Goal round number for automatic Goal-mode continuation prompts (display as muted row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_round: Option<u32>,
 }
 
 impl ChatMessage {
@@ -115,6 +125,7 @@ impl ChatMessage {
             pinned: false,
             thought: String::new(),
             duration_ms: None,
+            goal_round: None,
         }
     }
 
@@ -130,6 +141,7 @@ impl ChatMessage {
             pinned: false,
             thought: String::new(),
             duration_ms: None,
+            goal_round: None,
         }
     }
 
@@ -145,6 +157,7 @@ impl ChatMessage {
             pinned: false,
             thought: String::new(),
             duration_ms: None,
+            goal_round: None,
         }
     }
 
@@ -255,6 +268,9 @@ pub struct Conversation {
     /// Persistent Goal-mode objective and progress for this conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalState>,
+    /// Plan submitted in Plan mode awaiting approval; persisted so review survives restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_plan_review: Option<PendingPlanReview>,
 }
 
 impl Conversation {

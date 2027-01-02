@@ -838,3 +838,48 @@ fn goal_state_persists_and_legacy_history_loads_without_goal() {
     assert!(ChatSession::load(path.clone()).current().goal.is_none());
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn pending_plan_review_persists_and_goal_round_marker_round_trips() {
+    let (path, mut session) = temp_session("plan-review");
+    session
+        .prepare_user_turn_raw("Goal round 2 — continue")
+        .expect("user turn");
+    session.mark_last_user_goal_round(2);
+    let review = PendingPlanReview {
+        call_id: "call_plan".into(),
+        plan: "# Plan\n\n1. Ship it".into(),
+    };
+    session.set_pending_plan_review(Some(review.clone()));
+
+    let reloaded = ChatSession::load(path.clone());
+    assert_eq!(
+        reloaded.current().pending_plan_review.as_ref(),
+        Some(&review)
+    );
+    assert_eq!(reloaded.current().messages[0].goal_round, Some(2));
+
+    let mut resumed = reloaded;
+    let taken = resumed.take_pending_plan_review().expect("review");
+    assert_eq!(taken, review);
+    assert!(ChatSession::load(path.clone())
+        .current()
+        .pending_plan_review
+        .is_none());
+
+    // Legacy history without the new fields still loads cleanly.
+    let legacy = json!({
+        "conversations": [{
+            "id": 1,
+            "title": "Legacy",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }],
+        "active": 0,
+        "next_id": 2
+    });
+    fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+    let legacy = ChatSession::load(path.clone());
+    assert!(legacy.current().pending_plan_review.is_none());
+    assert!(legacy.current().messages[0].goal_round.is_none());
+    let _ = fs::remove_file(path);
+}

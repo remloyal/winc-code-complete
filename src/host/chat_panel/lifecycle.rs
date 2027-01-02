@@ -400,10 +400,14 @@ impl Engine {
             history_mode: self.chat.history_mode,
             settings_mode: self.chat.settings_mode,
             work_mode: self.chat.work_mode,
+            mode_menu_open: self.chat.mode_menu_open,
+            acp_backend: self.active_acp_backend(),
             concise_chat: self.config.concise_chat,
             pending_approval: pending,
             pending_plan_review: self
                 .chat
+                .session
+                .current()
                 .pending_plan_review
                 .as_ref()
                 .map(|review| review.plan.as_str()),
@@ -515,6 +519,8 @@ impl Engine {
             self.config.concise_chat,
             pending,
             self.chat
+                .session
+                .current()
                 .pending_plan_review
                 .as_ref()
                 .map(|review| review.plan.as_str()),

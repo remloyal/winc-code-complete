@@ -32,6 +32,8 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         history_mode: false,
         settings_mode: false,
         work_mode: WorkMode::Chat,
+        mode_menu_open: false,
+        acp_backend: false,
         concise_chat: false,
         pending_approval: None,
         pending_plan_review: None,

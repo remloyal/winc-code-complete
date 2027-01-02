@@ -7,6 +7,77 @@ use super::acp::{acp_modes_duplicate_config, acp_option_label, acp_option_popup_
 use super::images::image_preview_node;
 use super::settings::settings_labels::approval_labels;
 
+fn mode_menu_node(
+    current: crate::chat::WorkMode,
+    acp_backend: bool,
+    locale: UiLocale,
+) -> Value {
+    use crate::chat::WorkMode;
+    let modes = [
+        (
+            WorkMode::Chat,
+            "Chat",
+            "Plain conversation without tools",
+            "纯对话，不调用工具",
+        ),
+        (
+            WorkMode::Agent,
+            "Agent",
+            "Can read/edit files, run commands and use MCP (with approvals)",
+            "可读写文件、运行命令、使用 MCP（需审批）",
+        ),
+        (
+            WorkMode::Plan,
+            "Plan",
+            "Read-only exploration and a plan for approval before editing",
+            "只读探索并提交计划，批准后再执行",
+        ),
+        (
+            WorkMode::Goal,
+            "Goal",
+            "Goal-driven agent workflow that continues autonomously",
+            "围绕目标推进的自动续跑 Agent 模式",
+        ),
+    ];
+    let mut buttons = Vec::new();
+    for (mode, label, tip_en, tip_zh) in modes {
+        if acp_backend && matches!(mode, WorkMode::Plan | WorkMode::Goal) {
+            continue;
+        }
+        let tip = match locale {
+            UiLocale::En => tip_en,
+            UiLocale::Zh => tip_zh,
+        };
+        let is_current = mode == current;
+        buttons.push(button(
+            &format!("mode_set:{}", mode.as_str()),
+            label,
+            is_current,
+            !is_current,
+            true,
+            tip,
+        ));
+    }
+    json!({
+        "type": "box",
+        "id": "mode_menu",
+        "style": "card",
+        "gap": 4,
+        "children": [
+            muted_text(match locale {
+                UiLocale::En => "Work mode",
+                UiLocale::Zh => "工作模式",
+            }),
+            json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 4,
+                "children": buttons
+            })
+        ]
+    })
+}
+
 pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Value {
     let locale = opts.locale;
     let mut children = Vec::new();
@@ -299,8 +370,8 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         UiLocale::Zh => format!("模式：{mode_name}"),
     };
     let mode_tip = match locale {
-        UiLocale::En => "Click to cycle: Chat → Agent → Plan → Goal · Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals) · Plan: read-only exploration and a plan for approval before editing · Goal: goal-driven agent workflow",
-        UiLocale::Zh => "点击循环切换：Chat → Agent → Plan → Goal · Chat：纯对话，不调用工具 · Agent：可读写文件、运行命令、使用 MCP（需审批） · Plan：只读探索并提交计划，批准后再执行 · Goal：围绕目标推进的 Agent 模式",
+        UiLocale::En => "Choose work mode: Chat, Agent, Plan or Goal · Chat: plain conversation without tools · Agent: can read/edit files, run commands and use MCP (with approvals) · Plan: read-only exploration and a plan for approval before editing · Goal: goal-driven agent workflow",
+        UiLocale::Zh => "选择工作模式：Chat、Agent、Plan 或 Goal · Chat：纯对话，不调用工具 · Agent：可读写文件、运行命令、使用 MCP（需审批） · Plan：只读探索并提交计划，批准后再执行 · Goal：围绕目标推进的 Agent 模式",
     };
     let is_agent_mode = opts.work_mode.is_agent();
     let mut mode_button = button(
@@ -311,7 +382,7 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
         true,
         mode_tip,
     );
-    mode_button["disabled"] = json!(session.streaming);
+    mode_button["disabled"] = json!(session.streaming || opts.pending_plan_review.is_some());
     actions.push(mode_button);
     let mut secondary_actions = Vec::new();
     let has_acp_controls = !acp_controls.is_empty();
@@ -485,6 +556,9 @@ pub(super) fn build_bottom(session: &ChatSession, opts: &ChatViewOptions) -> Val
                 UiLocale::Zh => "发送消息",
             },
         ));
+    }
+    if opts.mode_menu_open && !session.streaming {
+        children.push(mode_menu_node(opts.work_mode, opts.acp_backend, locale));
     }
     if !secondary_actions.is_empty() {
         children.push(json!({

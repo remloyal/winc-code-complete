@@ -361,6 +361,12 @@ async fn start_agent_host(addr: SocketAddr, root: &Path) -> HostClient {
         "params": { "page": "chat", "tab": 7, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")

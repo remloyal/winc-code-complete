@@ -5538,6 +5538,12 @@ async fn e2e_chat_open_tabs_restore_after_restart() {
         "params": { "page": "chat", "tab": 42, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 42, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| {
         let nodes = &msg["params"]["nodes"];
         msg.get("method").and_then(Value::as_str) == Some("winc/render")

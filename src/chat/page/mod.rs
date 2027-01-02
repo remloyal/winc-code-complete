@@ -246,6 +246,10 @@ pub struct ChatViewOptions<'a> {
     pub history_mode: bool,
     pub settings_mode: bool,
     pub work_mode: crate::chat::WorkMode,
+    /// Whether the work-mode picker menu is open above the composer.
+    pub mode_menu_open: bool,
+    /// Whether the active backend is ACP (only Chat and Agent modes are available).
+    pub acp_backend: bool,
     /// Hide thoughts and tool calls in the main chat transcript.
     pub concise_chat: bool,
     pub pending_approval: Option<(&'a str, &'a str)>,

@@ -408,6 +408,7 @@ async fn init_host(addr: SocketAddr, root: &Path) -> (HostClient, PathBuf) {
     })
     .await;
     host.activate("mode").await;
+    host.activate("mode_set:agent").await;
     host.wait_for(|msg| {
         msg.get("method").and_then(Value::as_str) == Some("winc/render")
             && msg.to_string().contains("Mode: Agent")

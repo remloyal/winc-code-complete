@@ -48,6 +48,7 @@ impl ChatSession {
                 subagent_tasks: Vec::new(),
                 subagent_sessions: Vec::new(),
                 goal: None,
+                pending_plan_review: None,
             },
         );
         self.next_id += 1;
@@ -78,6 +79,7 @@ impl ChatSession {
         conv.messages.clear();
         conv.summary = None;
         conv.acp_session_id = None;
+        conv.pending_plan_review = None;
         self.attached.clear();
         self.attached_images.clear();
         self.draft.clear();
@@ -270,6 +272,7 @@ impl ChatSession {
                 subagent_tasks: Vec::new(),
                 subagent_sessions: Vec::new(),
                 goal: None,
+                pending_plan_review: None,
             },
         );
         self.active = 0;

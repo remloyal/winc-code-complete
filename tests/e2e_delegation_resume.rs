@@ -301,6 +301,12 @@ async fn enter_agent_mode(host: &mut HostClient, tab: u64) {
         "params": { "page": "chat", "tab": tab, "id": "mode" }
     }))
     .await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": tab, "id": "mode_set:agent" }
+    }))
+    .await;
     host.wait_for(|msg| is_render(msg) && msg.to_string().contains("Mode: Agent"))
         .await;
 }

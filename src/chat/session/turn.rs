@@ -19,6 +19,40 @@ impl ChatSession {
         self.save();
     }
 
+    /// Marks the most recent user message as an automatic Goal round continuation.
+    pub fn mark_last_user_goal_round(&mut self, round: u32) {
+        let conv = self.current_mut();
+        if let Some(msg) = conv
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|msg| msg.role == "user")
+        {
+            msg.goal_round = Some(round);
+            conv.updated_at = unix_millis();
+        }
+        self.save();
+    }
+
+    /// Updates the active conversation's pending Plan review and saves.
+    pub fn set_pending_plan_review(&mut self, review: Option<PendingPlanReview>) {
+        let conv = self.current_mut();
+        conv.pending_plan_review = review;
+        conv.updated_at = unix_millis();
+        self.save();
+    }
+
+    /// Takes the active conversation's pending Plan review (if any) and saves.
+    pub fn take_pending_plan_review(&mut self) -> Option<PendingPlanReview> {
+        let review = self.current_mut().pending_plan_review.take();
+        if review.is_some() {
+            let conv = self.current_mut();
+            conv.updated_at = unix_millis();
+            self.save();
+        }
+        review
+    }
+
     /// Moves the active tab's UI/stream state out, leaving empty defaults behind.
     pub fn take_ui_state(&mut self) -> SessionUiState {
         SessionUiState {

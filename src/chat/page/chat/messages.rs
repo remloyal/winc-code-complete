@@ -145,6 +145,25 @@ pub(super) fn push_messages(
         }
         match msg.role.as_str() {
             "user" => {
+                if let Some(round) = msg.goal_round {
+                    let label = match locale {
+                        UiLocale::En => format!("Goal round {round} — auto-continuation"),
+                        UiLocale::Zh => format!("目标第 {round} 轮 — 自动续跑"),
+                    };
+                    children.push(json!({
+                        "type": "box",
+                        "id": format!("goal_round:{idx}"),
+                        "style": "surface",
+                        "gap": 2,
+                        "children": [json!({
+                            "type": "box",
+                            "direction": "row",
+                            "gap": 4,
+                            "children": [muted_text(&label)]
+                        })]
+                    }));
+                    continue;
+                }
                 let mut user_inner = vec![json!({
                     "type": "box",
                     "direction": "row",

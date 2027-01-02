@@ -112,6 +112,7 @@ impl Engine {
         if self.chat.work_mode.is_goal() {
             self.pause_active_goal();
         }
+        let _ = self.chat.session.take_pending_plan_review();
         self.chat.clear_turn_state();
         self.acp_pause_queue();
         self.render_chat_full();
@@ -201,10 +202,12 @@ impl Engine {
                         return;
                     }
                     self.chat.pending_tool_calls.pop_front();
-                    self.chat.pending_plan_review = Some(PendingPlanReview {
-                        call_id: call.id.clone(),
-                        plan: plan.to_owned(),
-                    });
+                    self.chat
+                        .session
+                        .set_pending_plan_review(Some(PendingPlanReview {
+                            call_id: call.id.clone(),
+                            plan: plan.to_owned(),
+                        }));
                     self.render_chat_full();
                     self.reveal_chat_node("plan_review_card");
                     return;

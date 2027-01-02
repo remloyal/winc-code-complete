@@ -18,8 +18,8 @@ pub use turn::{estimate_tokens, extract_first_code_block, trim_messages_to_budge
 #[cfg(test)]
 pub use turn::expand_slash_command;
 pub use types::{
-    ApplyTarget, ChatMessage, Conversation, ContextItem, GoalPhase, GoalState, SessionUiState,
-    ToolCall, CHAT_SYSTEM_PROMPT,
+    ApplyTarget, ChatMessage, Conversation, ContextItem, GoalPhase, GoalState, PendingPlanReview,
+    SessionUiState, ToolCall, CHAT_SYSTEM_PROMPT,
 };
 
 use std::path::PathBuf;

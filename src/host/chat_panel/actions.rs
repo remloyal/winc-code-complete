@@ -364,6 +364,9 @@ impl Engine {
         if dedupe && self.chat_action_recent(id) {
             return;
         }
+        if id != "mode" && !id.starts_with("mode_set:") {
+            self.chat.mode_menu_open = false;
+        }
         if matches!(
             id,
             "clear" | "history" | "settings" | "new" | "session_tab_new"
@@ -376,7 +379,7 @@ impl Engine {
         let busy = self.chat.session.streaming
             || self.chat.agent_turn_active
             || self.chat.pending_approval.is_some()
-            || self.chat.pending_plan_review.is_some()
+            || self.chat.session.current().pending_plan_review.is_some()
             || self.chat.subagents_active();
         match id {
             "find" => {
@@ -542,23 +545,18 @@ impl Engine {
                 if busy {
                     return;
                 }
-                let next = if self.active_acp_backend() {
-                    self.chat.work_mode.next_for_acp()
-                } else {
-                    self.chat.work_mode.next()
-                };
-                self.chat_reset_acp();
-                self.clear_acp_queue();
-                self.chat.work_mode = next;
-                self.save_tabs_state();
-                self.clear_background_terminals();
-                self.chat.agent_always_allow.clear();
-                self.chat.session.last_error = None;
-                self.chat.session.notice = None;
+                self.chat.mode_menu_open = !self.chat.mode_menu_open;
                 self.render_chat_full();
-                if matches!(next, crate::chat::WorkMode::Agent) && self.active_acp_backend() {
-                    self.prewarm_acp();
+            }
+            id if id.starts_with("mode_set:") => {
+                if busy {
+                    return;
                 }
+                self.chat.mode_menu_open = false;
+                let next = crate::chat::WorkMode::parse(
+                    id.strip_prefix("mode_set:").unwrap_or(""),
+                );
+                self.apply_work_mode_choice(next);
             }
             "attach" => {
                 if !busy {
@@ -949,9 +947,47 @@ impl Engine {
         }
     }
 
+    /// Applies a work-mode selection from the mode menu, resetting per-mode turn state when changed.
+    fn apply_work_mode_choice(&mut self, next: crate::chat::WorkMode) {
+        if next == self.chat.work_mode {
+            self.render_chat_full();
+            return;
+        }
+        if self.active_acp_backend()
+            && matches!(
+                next,
+                crate::chat::WorkMode::Plan | crate::chat::WorkMode::Goal
+            )
+        {
+            self.chat.session.notice = Some(match self.locale {
+                UiLocale::En => {
+                    "Plan and Goal modes are only available for the default Agent backend."
+                        .to_owned()
+                }
+                UiLocale::Zh => {
+                    "Plan 和 Goal 模式仅适用于默认 Agent 后端。".to_owned()
+                }
+            });
+            self.render_chat_full();
+            return;
+        }
+        self.chat_reset_acp();
+        self.clear_acp_queue();
+        self.chat.work_mode = next;
+        self.save_tabs_state();
+        self.clear_background_terminals();
+        self.chat.agent_always_allow.clear();
+        self.chat.session.last_error = None;
+        self.chat.session.notice = None;
+        self.render_chat_full();
+        if matches!(next, crate::chat::WorkMode::Agent) && self.active_acp_backend() {
+            self.prewarm_acp();
+        }
+    }
+
     /// Approves the pending plan: switches to Agent mode and resumes the turn with execution.
     pub(super) fn approve_plan_review(&mut self) {
-        let Some(review) = self.chat.pending_plan_review.take() else {
+        let Some(review) = self.chat.session.take_pending_plan_review() else {
             return;
         };
         self.chat.work_mode = crate::chat::WorkMode::Agent;
@@ -1066,14 +1102,19 @@ impl Engine {
 
     /// Keeps planning: returns the pending plan to the model for revision.
     pub(super) fn keep_planning(&mut self) {
-        let Some(review) = self.chat.pending_plan_review.take() else {
+        let Some(review) = self.chat.session.take_pending_plan_review() else {
             return;
         };
+        let live_turn = self.chat.session.streaming && self.chat.agent_turn_active;
         self.append_agent_tool_result(
             &review.call_id,
             "User asked to keep planning before execution. Revise the plan and call exit_plan_mode again.",
         );
         self.process_next_tool_call();
+        if !live_turn {
+            // Restored Plan review after restart: no live worker is awaiting the tool result.
+            self.restart_rig_turn_for_mode();
+        }
         self.render_chat_full();
     }
 

@@ -1,9 +1,9 @@
 use crate::autocomplete::generate::TokenUsage;
 use crate::i18n::UiLocale;
 
-/// Formats an elapsed duration for display (sub-second durations round up to 1 second).
+/// Formats an elapsed duration for display (partial seconds round up to the next second).
 pub(crate) fn format_duration_ms(ms: u64, locale: UiLocale) -> String {
-    let secs = (ms / 1000).max(1);
+    let secs = ms.div_ceil(1000).max(1);
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
     let seconds = secs % 60;
