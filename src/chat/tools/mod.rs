@@ -13,7 +13,7 @@ mod tests;
 
 pub use definitions::{
     agent_system_prompt, read_only_tool_schemas, subagent_system_prompt, tool_schemas,
-    MAX_AGENT_STEPS, MAX_TOOL_RESULT_CHARS,
+    MAX_TOOL_RESULT_CHARS,
 };
 pub use files::{apply_edit_text, display_rel, execute_read_tool, read_file_text, resolve_path};
 #[allow(unused_imports)]

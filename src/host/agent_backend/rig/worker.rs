@@ -21,7 +21,6 @@ use crate::autocomplete::generate::{FimError, TokenUsage};
 use crate::autocomplete::WorkerEvent;
 use crate::chat::llm::{ChatClient, ChatModelConfig, ChatTurnResult};
 use crate::chat::session::{ChatMessage, ToolCall};
-use crate::chat::tools;
 
 use super::convert;
 
@@ -98,11 +97,9 @@ async fn drive_rig_turn(
         ));
     };
     let spec = RunSpec {
-        max_turns: Some(if agent_mode {
-            tools::MAX_AGENT_STEPS.max(1) as usize
-        } else {
-            1
-        }),
+        // No fixed tool-step limit in Agent mode; the turn ends when the model answers or the
+        // user presses Stop.
+        max_turns: Some(if agent_mode { usize::MAX } else { 1 }),
         max_invalid_tool_call_retries: 2,
         unhandled_invalid_tool_call: UnhandledInvalidToolCall::Ignore,
         ..RunSpec::new()

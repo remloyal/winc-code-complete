@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-### Agent step limit and final summary
-- Raised `MAX_AGENT_STEPS` from 12 to 24 model/tool steps; the built-in fallback loop and rig `max_turns` both use the same limit.
-- When a rig turn exhausts the step budget, the worker now sends one final no-tools completion request over the gathered rig history with an instruction to summarize findings and unfinished items, instead of ending with only `Stopped: reached the maximum of N agent steps.` (the stop message remains only as a fallback if the summary is empty).
-- Added debug logs for rig tool batches (`rig tool batch: ...`) and built-in tool calls (`agent tool call: <name> id=<id>`), making future step-limit diagnosis visible directly in the plugin log.
-- E2e verifies 24 tool rounds followed by one no-tools summary request; tests: 252 unit + 83 e2e = 335 passing; clippy/plugin check clean.
+### Agent step limit removed
+- Removed the fixed `MAX_AGENT_STEPS` cap from both the rig backend (`RunSpec.max_turns = usize::MAX` in Agent mode) and the built-in fallback loop; Agent turns now continue until the model returns a final answer or the user presses Stop (Stop still cancels the worker/tools immediately).
+- Kept the defensive rig `MaxTurns` final-summary fallback in the worker in case a future caller configures a finite budget, and added debug logs for rig tool batches (`rig tool batch: ...`), built-in tool calls (`agent tool call: <name> id=<id>`) and built-in step counts (`agent step N`) for diagnosis.
+- E2e verifies a rig turn completes after 15 tool rounds (beyond the old 12-step cap); tests: 252 unit + 83 e2e = 335 passing; clippy/plugin check clean.
 - No version number change (version stays 0.0.20).
 
 ### Scope consolidation: 4-tab settings, MCP UI trim, registry removal

@@ -70,7 +70,7 @@ globs: ["src/**/*.rs", "tests/**"]
 
 点击对话面板顶部的 **`模式：Chat`** 切换到 **`模式：Agent`**。Agent 模式下模型可以调用工具（需要支持工具调用的模型，如 `deepseek-chat`/`deepseek-flash`）：
 
-默认 Chat 与内置 Agent 回合由 **rig-agent** 循环编排（`agentEngine`，默认 `rig`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责；将 `agentEngine` 设为 `builtin`（或设置 `WINC_COMPLETE_AGENT_ENGINE=builtin`）可切回原内置回退循环。外部 ACP 会话（`agentBackend=acp`）不受影响。Agent 回合上限为 24 个模型/工具步骤；达到上限时会再发起一次不带工具的请求让模型总结已有结果，而不是直接中断。
+默认 Chat 与内置 Agent 回合由 **rig-agent** 循环编排（`agentEngine`，默认 `rig`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责；将 `agentEngine` 设为 `builtin`（或设置 `WINC_COMPLETE_AGENT_ENGINE=builtin`）可切回原内置回退循环。外部 ACP 会话（`agentBackend=acp`）不受影响。Agent 回合没有固定的模型/工具步骤上限：会一直执行直到模型给出最终回答或你点击停止。
 
 
 | 工具 | 审批 | 说明 |

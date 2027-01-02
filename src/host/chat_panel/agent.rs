@@ -201,20 +201,8 @@ impl Engine {
                     // The rig worker resumes with the next model step once it has every result.
                     return;
                 }
-                if self.chat.agent_steps >= tools::MAX_AGENT_STEPS {
-                    let msg = format!(
-                        "Stopped: reached the maximum of {} agent steps.",
-                        tools::MAX_AGENT_STEPS
-                    );
-                    self.chat.session.finish_stream(Ok(msg));
-                    self.chat.agent_turn_active = false;
-                    self.chat.agent_steps = 0;
-                    self.chat.pending_apply_target = None;
-                    self.chat.agent_in_flight.clear();
-                    self.render_chat_full();
-                    return;
-                }
-                self.chat.agent_steps += 1;
+                self.chat.agent_steps = self.chat.agent_steps.saturating_add(1);
+                log_debug!("agent step {}", self.chat.agent_steps);
                 let cfg = ChatModelConfig::resolve(&self.config);
                 self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
                 let seq = self.chat.next_seq;
