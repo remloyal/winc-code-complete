@@ -48,6 +48,7 @@ pub use delegation::{delegation_card, route_suggest_card};
 #[allow(unused_imports)]
 pub use history::format_relative_time;
 pub use history::history_list_node;
+pub(crate) use chat::format_duration_ms;
 pub use models::{model_picker_list_node, model_picker_select_all_button};
 
 pub const PAGE_ID: &str = "chat";
@@ -288,6 +289,8 @@ pub struct ChatViewOptions<'a> {
     pub reasoning_levels: &'a [ReasoningLevel],
     /// Currently selected reasoning API value (None = send no reasoning_effort).
     pub reasoning_effort: Option<&'a str>,
+    /// Streaming model reasoning for the active default-agent/chat turn.
+    pub stream_thought: &'a str,
     /// In-page connection test state shown in the settings view.
     pub connection_test: Option<&'a ConnectionTest>,
     /// Task list shown at the top of the chat view.
@@ -391,6 +394,7 @@ pub fn build_nodes(session: &ChatSession, opts: &ChatViewOptions) -> Vec<Value> 
             opts.model_label,
             opts.pricing_overrides,
             opts.tool_details_open,
+            opts.stream_thought,
         )
     };
     let mut children = vec![head];

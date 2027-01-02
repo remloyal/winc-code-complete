@@ -431,6 +431,7 @@ async fn run_subagent_loop(
                 Some(&schemas),
                 reasoning_effort.as_deref(),
                 |_| {},
+                |_| {},
             )
             .await
         {

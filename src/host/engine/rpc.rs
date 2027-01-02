@@ -61,6 +61,11 @@ impl Engine {
                     engine.chat_worker_event(seq, Some(text), None);
                 });
             }
+            WorkerEvent::ChatReasoning { tab_id, seq, text } => {
+                self.with_tab_event(tab_id, false, |engine| {
+                    engine.chat_reasoning_event(seq, text);
+                });
+            }
             WorkerEvent::ChatDone {
                 tab_id,
                 seq,

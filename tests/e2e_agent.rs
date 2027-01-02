@@ -3308,3 +3308,195 @@ async fn e2e_agent_rig_has_no_fixed_step_limit() {
     server.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+fn find_id_with_prefix(value: &Value, prefix: &str) -> Option<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_id_with_prefix(item, prefix)),
+        Value::Object(map) => {
+            if let Some(id) = map.get("id").and_then(Value::as_str) {
+                if id.starts_with(prefix) {
+                    return Some(id.to_owned());
+                }
+            }
+            map.get("children")
+                .and_then(|children| find_id_with_prefix(children, prefix))
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn e2e_agent_reasoning_stream_persists_thought_duration_and_reveal() {
+    let root = std::env::temp_dir().join(format!(
+        "winc_complete_agent_reasoning_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let history_path = root.join("chat-history.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = bodies.clone();
+    let first_thought = "Need to inspect src/main.rs carefully before answering the user's request about the greeting function and its behavior in detail. ZZZ_TAIL";
+    let first_thought_owned = first_thought.to_owned();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(body) = read_http_request(&mut socket).await else {
+                continue;
+            };
+            let call_index = {
+                let mut all = bodies_srv.lock().await;
+                all.push(body);
+                all.len() - 1
+            };
+            if call_index == 0 {
+                let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let reasoning = json!({ "choices": [{ "delta": { "reasoning_content": first_thought_owned } }] });
+                let _ = socket.write_all(headers).await;
+                let _ = socket
+                    .write_all(format!("data: {reasoning}\n\n").as_bytes())
+                    .await;
+                let _ = socket.flush().await;
+                // Hold the tool call briefly so the live thought node can render.
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let _ = socket
+                    .write_all(
+                        sse_tool_call("call_reason", "read_file", r#"{"path":"src/main.rs"}"#)
+                            .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+                continue;
+            }
+            let reasoning = json!({ "choices": [{ "delta": { "reasoning_content": "The file is simple." } }] });
+            let content = json!({ "choices": [{ "delta": { "content": "All done with the file." } }] });
+            let sse = format!("data: {reasoning}\n\ndata: {content}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let mut host = start_agent_host(addr, &root, json!({})).await;
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/submit",
+        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Inspect src/main.rs" }
+    }))
+    .await;
+
+    let live = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("stream_thought_toggle")
+                && msg.to_string().contains("Need to inspect src/main.rs carefully")
+        })
+        .await;
+    assert!(
+        find_id_with_prefix(&live["params"]["nodes"], "stream_thought").as_deref()
+            == Some("stream_thought"),
+        "live thought node missing: {live}"
+    );
+
+    let done = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("All done with the file.")
+                && find_id_with_prefix(&msg["params"]["nodes"], "thought_toggle:").is_some()
+        })
+        .await;
+    let done_text = done.to_string();
+    assert!(done_text.contains("thought_head:"), "{done_text}");
+    assert!(done_text.contains("tool_group_head:"), "{done_text}");
+    assert!(done_text.contains("read 1 · "), "tool batch duration missing: {done_text}");
+    assert!(done_text.contains("Worked "), "turn duration missing: {done_text}");
+    assert!(!done_text.contains("ZZZ_TAIL"), "collapsed thought preview should clip: {done_text}");
+    let thought_toggle = find_id_with_prefix(&done["params"]["nodes"], "thought_toggle:")
+        .expect("first thought toggle");
+    host.send(json!({
+        "jsonrpc": "2.0",
+        "method": "winc/activate",
+        "params": { "page": "chat", "tab": 7, "id": thought_toggle }
+    }))
+    .await;
+    let expanded = host
+        .wait_for(|msg| {
+            msg.get("method").and_then(Value::as_str) == Some("winc/render")
+                && msg.to_string().contains("ZZZ_TAIL")
+                && msg.to_string().contains("\"maxHeight\":240")
+        })
+        .await;
+    assert!(
+        expanded.to_string().contains(&format!("thought_head:{}", thought_toggle.trim_start_matches("thought_toggle:"))),
+        "thought header id missing: {expanded}"
+    );
+    let reveal = host
+        .requests
+        .iter()
+        .rev()
+        .find(|req| {
+            req.get("method").and_then(Value::as_str) == Some("winc/reveal")
+                && req["params"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("thought_head:"))
+        })
+        .cloned();
+    let reveal = match reveal {
+        Some(req) => req,
+        None => host.wait_for_request("winc/reveal").await,
+    };
+    assert!(
+        reveal["params"]["id"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("thought_head:"),
+        "expected reveal for thought header: {reveal}"
+    );
+
+    let history: Value =
+        serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+    let messages = history["conversations"][0]["messages"].as_array().unwrap();
+    let tool_step = messages
+        .iter()
+        .find(|m| {
+            m["role"] == "assistant"
+                && m["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty())
+        })
+        .expect("assistant tool-call message");
+    assert!(tool_step["thought"].as_str().unwrap_or("").contains("Need to inspect src/main.rs"));
+    assert!(tool_step["duration_ms"].as_u64().is_some(), "tool batch duration missing");
+    let final_msg = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant" && m["content"].as_str().unwrap_or("").contains("All done"))
+        .expect("final assistant message");
+    assert_eq!(final_msg["thought"].as_str().unwrap_or(""), "The file is simple.");
+    assert!(final_msg["duration_ms"].as_u64().is_some(), "turn duration missing");
+
+    let bodies = bodies.lock().await;
+    assert!(bodies.len() >= 2, "expected rig tool round-trip");
+    let wire = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+    assert!(!wire.contains("Need to inspect src/main.rs carefully"), "thought leaked to model: {wire}");
+    assert!(!wire.contains("The file is simple."), "thought leaked to model: {wire}");
+    drop(bodies);
+
+    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
+        .await;
+    let status = timeout(Duration::from_secs(5), host.child.wait())
+        .await
+        .expect("plugin exit timed out")
+        .unwrap();
+    assert!(status.success(), "plugin exited with {status}");
+    server.abort();
+    let _ = fs::remove_dir_all(&root);
+}

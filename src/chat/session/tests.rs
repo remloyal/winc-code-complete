@@ -92,6 +92,99 @@ fn stores_per_message_usage_without_sending_it_to_model() {
 }
 
 #[test]
+fn persists_thought_and_duration_without_sending_them_to_wire() {
+    let (path, mut session) = temp_session("thought_meta");
+    session.prepare_user_turn("why").unwrap();
+    session.begin_stream();
+    session.append_delta("answer");
+    session.finish_stream(Ok(String::new()));
+    session.set_last_assistant_meta("  reasoning steps  ", Some(1234));
+    let msg = session.current().messages.last().unwrap().clone();
+    assert_eq!(msg.thought, "reasoning steps");
+    assert_eq!(msg.duration_ms, Some(1234));
+    // Blank thoughts never overwrite stored metadata.
+    session.set_last_assistant_meta("   ", None);
+    assert_eq!(
+        session.current().messages.last().unwrap().thought,
+        "reasoning steps"
+    );
+
+    // Tool batch duration attaches to the tool-call message without touching its thought.
+    session.push_assistant_tool_calls(
+        String::new(),
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    );
+    session.set_last_assistant_meta("tool thought", None);
+    session.push_tool_result("c1", "ok");
+    session.set_last_tool_calls_duration(500);
+    let tool_msg = session
+        .current()
+        .messages
+        .iter()
+        .rev()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    assert_eq!(tool_msg.thought, "tool thought");
+    assert_eq!(tool_msg.duration_ms, Some(500));
+
+    let wire = msg.to_wire();
+    assert!(wire.get("thought").is_none());
+    assert!(wire.get("duration_ms").is_none());
+    let model_msgs = session.build_model_messages("sys", 20, &[], "");
+    let wire_json =
+        serde_json::to_string(&model_msgs.iter().map(|m| m.to_wire()).collect::<Vec<_>>()).unwrap();
+    assert!(!wire_json.contains("reasoning steps"), "{wire_json}");
+    assert!(!wire_json.contains("tool thought"), "{wire_json}");
+    assert!(!wire_json.contains("duration_ms"), "{wire_json}");
+
+    let reloaded = ChatSession::load(path.clone());
+    let reloaded_msgs = &reloaded.current().messages;
+    let assistant = reloaded_msgs
+        .iter()
+        .find(|m| m.role == "assistant" && m.tool_calls.is_empty())
+        .unwrap();
+    assert_eq!(assistant.thought, "reasoning steps");
+    assert_eq!(assistant.duration_ms, Some(1234));
+    let reloaded_tool = reloaded_msgs
+        .iter()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    assert_eq!(reloaded_tool.thought, "tool thought");
+    assert_eq!(reloaded_tool.duration_ms, Some(500));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn loads_legacy_messages_without_thought_or_duration_fields() {
+    let (path, _session) = temp_session("legacy_meta");
+    let legacy = json!({
+        "conversations": [{
+            "id": 1,
+            "title": "Legacy",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" }
+            ],
+            "updated_at": 1
+        }],
+        "active": 0,
+        "next_id": 2
+    })
+    .to_string();
+    fs::write(&path, legacy).unwrap();
+    let session = ChatSession::load(path.clone());
+    let assistant = &session.current().messages[1];
+    assert_eq!(assistant.thought, "");
+    assert_eq!(assistant.duration_ms, None);
+    assert_eq!(assistant.to_wire()["content"], "hello");
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn serializes_tool_messages_for_wire() {
     let msg = ChatMessage::assistant_tool_calls(
         "",

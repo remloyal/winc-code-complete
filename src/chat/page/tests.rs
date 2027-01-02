@@ -55,6 +55,7 @@ fn base_opts<'a>(model: &'a str, locale: UiLocale) -> ChatViewOptions<'a> {
         quick_model_index: 0,
         reasoning_levels: &[],
         reasoning_effort: None,
+        stream_thought: "",
         connection_test: None,
         todo_items: &[],
         acp_compaction: None,

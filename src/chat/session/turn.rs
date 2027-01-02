@@ -1,6 +1,9 @@
 use super::persistence::unix_millis;
 use super::*;
 
+/// Upper bound for persisted model reasoning so history cannot grow without limit.
+const MAX_THOUGHT_CHARS: usize = 64_000;
+
 impl ChatSession {
     /// Moves the active tab's UI/stream state out, leaving empty defaults behind.
     pub fn take_ui_state(&mut self) -> SessionUiState {
@@ -55,6 +58,44 @@ impl ChatSession {
             if model.is_some() {
                 msg.model = model;
             }
+            conv.updated_at = unix_millis();
+        }
+        self.save();
+    }
+
+    /// Writes reasoning and/or elapsed work time to the most recent assistant message.
+    pub fn set_last_assistant_meta(&mut self, thought: &str, duration_ms: Option<u64>) {
+        let thought = thought.trim();
+        if thought.is_empty() && duration_ms.is_none() {
+            return;
+        }
+        let conv = self.current_mut();
+        if let Some(msg) = conv
+            .messages
+            .last_mut()
+            .filter(|msg| msg.role == "assistant")
+        {
+            if !thought.is_empty() {
+                msg.thought = truncate_thought(thought);
+            }
+            if duration_ms.is_some() {
+                msg.duration_ms = duration_ms;
+            }
+            conv.updated_at = unix_millis();
+        }
+        self.save();
+    }
+
+    /// Records elapsed time for a completed tool batch on the last assistant tool-call message.
+    pub fn set_last_tool_calls_duration(&mut self, duration_ms: u64) {
+        let conv = self.current_mut();
+        if let Some(msg) = conv
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|msg| msg.role == "assistant" && !msg.tool_calls.is_empty())
+        {
+            msg.duration_ms = Some(duration_ms);
             conv.updated_at = unix_millis();
         }
         self.save();
@@ -346,6 +387,14 @@ pub(super) fn trim_stored_messages(messages: &mut Vec<ChatMessage>, max_messages
             end += 1;
         }
         messages.drain(start..end);
+    }
+}
+
+fn truncate_thought(text: &str) -> String {
+    if text.chars().count() <= MAX_THOUGHT_CHARS {
+        text.to_owned()
+    } else {
+        text.chars().take(MAX_THOUGHT_CHARS).collect()
     }
 }
 

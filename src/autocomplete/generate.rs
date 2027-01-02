@@ -410,6 +410,7 @@ impl FimClient {
                     on_partial(&accumulated);
                 }
             },
+            &mut |_: &str| {},
         )
         .await?;
         Ok(FimResponse {

@@ -42,6 +42,12 @@ pub enum WorkerEvent {
         seq: u64,
         text: String,
     },
+    /// Streaming model reasoning/thinking delta (shown separately from assistant text).
+    ChatReasoning {
+        tab_id: u64,
+        seq: u64,
+        text: String,
+    },
     ChatDone {
         tab_id: u64,
         seq: u64,

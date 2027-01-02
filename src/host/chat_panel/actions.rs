@@ -592,11 +592,18 @@ impl Engine {
             }
             "agent_keep" => self.review_agent_changes(true),
             "agent_reject" => self.review_agent_changes(false),
-            "acp_thought_toggle" => {
-                if !self.chat.tool_details_open.remove("acp_thought") {
-                    self.chat.tool_details_open.insert("acp_thought".to_owned());
-                }
+            "acp_thought_toggle" | "stream_thought_toggle" => {
+                let key = id.strip_suffix("_toggle").unwrap_or(id);
+                let opened = if self.chat.tool_details_open.remove(key) {
+                    false
+                } else {
+                    self.chat.tool_details_open.insert(key.to_owned());
+                    true
+                };
                 self.render_chat_full();
+                if opened {
+                    self.reveal_chat_node(key);
+                }
             }
             _ => {
                 if self.handle_review_action(id)

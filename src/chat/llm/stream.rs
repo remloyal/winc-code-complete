@@ -34,6 +34,7 @@ pub(super) struct CompleteToolCall {
 #[derive(Default)]
 pub(super) struct StreamState {
     acc: String,
+    reasoning: String,
     pub(super) usage: Option<TokenUsage>,
     tool_acc: BTreeMap<usize, ToolCallAccum>,
     complete_tools: Vec<CompleteToolCall>,
@@ -41,16 +42,18 @@ pub(super) struct StreamState {
 
 impl StreamState {
     /// Returns `true` when the stream is logically done.
-    pub(super) fn push<F: FnMut(&str)>(
+    pub(super) fn push<F: FnMut(&str), R: FnMut(&str)>(
         &mut self,
         event: ChatStreamEvent,
         on_delta: &mut F,
+        on_reasoning: &mut R,
     ) -> bool {
         match event {
             ChatStreamEvent::Done => true,
             ChatStreamEvent::Ignore => false,
             ChatStreamEvent::Chunk {
                 delta,
+                reasoning,
                 usage,
                 done,
                 tool_deltas,
@@ -58,6 +61,12 @@ impl StreamState {
             } => {
                 if let Some(u) = usage {
                     self.usage = Some(u);
+                }
+                if let Some(r) = reasoning {
+                    if !r.is_empty() {
+                        self.reasoning.push_str(&r);
+                        on_reasoning(&r);
+                    }
                 }
                 if let Some(d) = delta {
                     if !d.is_empty() {
@@ -108,6 +117,7 @@ impl StreamState {
             content: self.acc,
             tool_calls,
             usage,
+            reasoning: self.reasoning,
         }
     }
 }
@@ -115,6 +125,7 @@ impl StreamState {
 pub(super) enum ChatStreamEvent {
     Chunk {
         delta: Option<String>,
+        reasoning: Option<String>,
         usage: Option<TokenUsage>,
         done: bool,
         tool_deltas: Vec<ToolCallDelta>,
@@ -138,7 +149,12 @@ pub(super) fn parse_chat_stream_line(line: &str, is_ollama: bool) -> ChatStreamE
 pub(super) fn extract_chat_json(
     val: &Value,
     is_ollama: bool,
-) -> (Option<String>, Vec<CompleteToolCall>, Option<TokenUsage>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Vec<CompleteToolCall>,
+    Option<TokenUsage>,
+) {
     let content = val
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -153,6 +169,25 @@ pub(super) fn extract_chat_json(
                 None
             }
         });
+    let reasoning = if is_ollama {
+        val.pointer("/message/thinking")
+            .and_then(Value::as_str)
+            .or_else(|| val.pointer("/response/thinking").and_then(Value::as_str))
+            .or_else(|| val.get("thinking").and_then(Value::as_str))
+            .or_else(|| {
+                val.pointer("/message/reasoning_content")
+                    .and_then(Value::as_str)
+            })
+    } else {
+        val.pointer("/choices/0/message/reasoning_content")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                val.pointer("/choices/0/message/reasoning")
+                    .and_then(Value::as_str)
+            })
+    }
+    .filter(|s| !s.is_empty())
+    .map(str::to_owned);
     let mut tools = Vec::new();
     let tool_calls = val
         .pointer("/choices/0/message/tool_calls")
@@ -196,7 +231,7 @@ pub(super) fn extract_chat_json(
             cache_miss_tokens: prompt,
         })
     });
-    (content, tools, usage)
+    (content, reasoning, tools, usage)
 }
 
 pub(super) fn parse_usage(usage: Option<&Value>) -> Option<TokenUsage> {

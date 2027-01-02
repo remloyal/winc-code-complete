@@ -11,6 +11,8 @@ pub struct ChatTurnResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
+    /// Model reasoning/thinking text streamed or returned with this turn (not sent to the model).
+    pub reasoning: String,
 }
 
 pub const DEEPSEEK_CHAT_BASE: &str = "https://api.deepseek.com";

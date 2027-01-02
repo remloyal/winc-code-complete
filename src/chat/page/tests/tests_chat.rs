@@ -293,14 +293,15 @@ fn concise_chat_hides_thoughts_tool_calls_and_results() {
             arguments: "{}".into(),
         }],
     ));
+    session.current_mut().messages.last_mut().unwrap().thought =
+        "secret persisted thought".into();
     session
         .current_mut()
         .messages
         .push(ChatMessage::tool_result("call-hidden", "hidden tool result"));
-    session
-        .current_mut()
-        .messages
-        .push(ChatMessage::new("assistant", "Visible assistant answer."));
+    let mut visible = ChatMessage::new("assistant", "Visible assistant answer.");
+    visible.thought = "secret final thought".into();
+    session.current_mut().messages.push(visible);
     set_acp_view(Some(AcpView {
         thought: "secret thought text".into(),
         ..Default::default()
@@ -315,8 +316,237 @@ fn concise_chat_hides_thoughts_tool_calls_and_results() {
     assert!(text.contains("tool_detail:"), "{text}");
     assert!(!text.contains("hidden tool result"), "{text}");
     assert!(!text.contains("secret thought text"), "{text}");
+    assert!(!text.contains("secret persisted thought"), "{text}");
+    assert!(!text.contains("secret final thought"), "{text}");
+    assert!(!text.contains("thought_head:"), "{text}");
     assert!(!text.contains("acp_thought"), "{text}");
     set_acp_view(None);
+}
+
+#[test]
+fn persisted_thought_is_collapsible_with_header_ids() {
+    let mut session = sample_session();
+    let thought = format!("first thought line\n{}", "long reasoning ".repeat(30));
+    session.current_mut().messages.last_mut().unwrap().thought = thought.clone();
+    let conv_id = session.current().id;
+    let msg_idx = session.current().messages.len() - 1;
+    let key = format!("{conv_id}:{msg_idx}");
+    let mut opts = base_opts("m", UiLocale::En);
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        collapsed.contains(&format!("\"id\":\"thought_head:{key}\"")),
+        "{collapsed}"
+    );
+    assert!(collapsed.contains(&format!("thought_toggle:{key}")), "{collapsed}");
+    assert!(collapsed.contains("Thought"), "{collapsed}");
+    assert!(collapsed.contains("first thought line long reasoning"), "{collapsed}");
+    assert!(
+        !collapsed.contains(&"long reasoning ".repeat(30)),
+        "preview should be clipped: {collapsed}"
+    );
+    assert!(!collapsed.contains("first thought line\\n"), "{collapsed}");
+
+    let open_keys = std::collections::HashSet::from([format!("thought:{key}")]);
+    opts.tool_details_open = &open_keys;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        expanded.contains(&format!("\"id\":\"thought_head:{key}\"")),
+        "{expanded}"
+    );
+    assert!(expanded.contains("first thought line\\nlong reasoning"), "{expanded}");
+    assert!(expanded.contains("\"maxHeight\":240"), "{expanded}");
+    assert!(expanded.contains("Hide"), "{expanded}");
+
+    opts.locale = UiLocale::Zh;
+    let closed_keys = std::collections::HashSet::new();
+    opts.tool_details_open = &closed_keys;
+    let zh = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(zh.contains("思考"), "{zh}");
+    assert!(zh.contains("展开"), "{zh}");
+    assert!(zh.contains(&format!("thought_head:{key}")), "{zh}");
+
+    // A tool-only assistant message (no content) still shows its persisted thought.
+    let mut tool_only = ChatMessage::assistant_tool_calls(
+        "",
+        vec![ToolCall {
+            id: "call_t".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"src/main.rs"}"#.into(),
+        }],
+    );
+    tool_only.thought = "plan before tools".into();
+    session.current_mut().messages.push(tool_only);
+    let idx = session.current().messages.len() - 1;
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.agent_mode = true;
+    let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        text.contains(&format!("thought_head:{conv_id}:{idx}")),
+        "{text}"
+    );
+    assert!(text.contains("plan before tools"), "{text}");
+}
+
+#[test]
+fn streaming_thought_is_rendered_only_when_present() {
+    set_acp_view(None);
+    let session = sample_session();
+    let mut opts = base_opts("m", UiLocale::En);
+    opts.agent_mode = true;
+    let empty = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(!empty.contains("stream_thought"), "{empty}");
+    assert!(!empty.contains("Thinking…"), "{empty}");
+
+    let thought = format!("live thinking\n{}", "step ".repeat(40));
+    opts.stream_thought = &thought;
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(collapsed.contains("\"id\":\"stream_thought\""), "{collapsed}");
+    assert!(collapsed.contains("stream_thought_toggle"), "{collapsed}");
+    assert!(collapsed.contains("Thinking…"), "{collapsed}");
+    assert!(collapsed.contains("live thinking step step"), "{collapsed}");
+    assert!(!collapsed.contains("live thinking\\nstep"), "{collapsed}");
+
+    let open = std::collections::HashSet::from(["stream_thought".to_owned()]);
+    opts.tool_details_open = &open;
+    let expanded = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(expanded.contains("live thinking\\nstep step"), "{expanded}");
+    assert!(expanded.contains("\"maxHeight\":260"), "{expanded}");
+    assert!(expanded.contains("Hide"), "{expanded}");
+
+    opts.concise_chat = true;
+    let concise = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(!concise.contains("stream_thought"), "{concise}");
+}
+
+#[test]
+fn formats_duration_ms_with_english_and_chinese_labels() {
+    for (ms, en, zh) in [
+        (999, "1s", "1 秒"),
+        (1500, "1s", "1 秒"),
+        (12_000, "12s", "12 秒"),
+        (61_000, "1m 1s", "1 分 1 秒"),
+        (83_000, "1m 23s", "1 分 23 秒"),
+        (3_661_000, "1h 1m", "1 小时 1 分"),
+        (3_720_000, "1h 2m", "1 小时 2 分"),
+    ] {
+        assert_eq!(format_duration_ms(ms, UiLocale::En), en, "en {ms}");
+        assert_eq!(format_duration_ms(ms, UiLocale::Zh), zh, "zh {ms}");
+    }
+}
+
+#[test]
+fn shows_message_work_duration_and_tool_group_duration() {
+    let mut session = sample_session();
+    session.current_mut().messages.last_mut().unwrap().duration_ms = Some(12_000);
+    let mut opts = base_opts("m", UiLocale::En);
+    let text = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(text.contains("Worked 12s"), "{text}");
+    opts.locale = UiLocale::Zh;
+    let zh = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(zh.contains("已工作 12 秒"), "{zh}");
+
+    let mut plain = sample_session();
+    plain.current_mut().messages.last_mut().unwrap().duration_ms = None;
+    let plain_text =
+        serde_json::to_string(&build_nodes(&plain, &base_opts("m", UiLocale::En))).unwrap();
+    assert!(!plain_text.contains("Worked"), "{plain_text}");
+
+    let make_batch = |duration_ms: Option<u64>| {
+        let mut session = sample_session();
+        let mut batch = ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call_d".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"src/main.rs"}"#.into(),
+            }],
+        );
+        batch.duration_ms = duration_ms;
+        session.current_mut().messages.push(batch);
+        session
+            .current_mut()
+            .messages
+            .push(ChatMessage::tool_result("call_d", "body"));
+        session
+    };
+    let with_duration = make_batch(Some(12_000));
+    let en = serde_json::to_string(&build_nodes(
+        &with_duration,
+        &base_opts("m", UiLocale::En),
+    ))
+    .unwrap();
+    assert!(en.contains("read 1 · 12s"), "{en}");
+    assert!(!en.contains("Worked"), "{en}");
+    let zh = serde_json::to_string(&build_nodes(
+        &with_duration,
+        &base_opts("m", UiLocale::Zh),
+    ))
+    .unwrap();
+    assert!(zh.contains("已查阅 1 项 · 12 秒"), "{zh}");
+
+    let no_duration = make_batch(None);
+    let en = serde_json::to_string(&build_nodes(
+        &no_duration,
+        &base_opts("m", UiLocale::En),
+    ))
+    .unwrap();
+    assert!(en.contains("read 1"), "{en}");
+    assert!(!en.contains(" · 12s"), "{en}");
+}
+
+#[test]
+fn tool_cards_expose_reveal_header_ids() {
+    let mut session = sample_session();
+    session.current_mut().messages.push(ChatMessage::assistant_tool_calls(
+        "",
+        vec![ToolCall {
+            id: "call_h".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        }],
+    ));
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("call_h", "body"));
+    let conv_id = session.current().id;
+    let msg_idx = session
+        .current()
+        .messages
+        .iter()
+        .position(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    let group_key = format!("{conv_id}:{msg_idx}:group");
+    let detail_key = format!("{conv_id}:{msg_idx}:0");
+    let mut opts = base_opts("m", UiLocale::En);
+    let collapsed = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        collapsed.contains(&format!("\"id\":\"tool_group_head:{group_key}\"")),
+        "{collapsed}"
+    );
+    assert!(!collapsed.contains(&format!("tool_head:{detail_key}")), "{collapsed}");
+
+    let open_group = std::collections::HashSet::from([group_key]);
+    opts.tool_details_open = &open_group;
+    let opened = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        opened.contains(&format!("\"id\":\"tool_head:{detail_key}\"")),
+        "{opened}"
+    );
+
+    session
+        .current_mut()
+        .messages
+        .push(ChatMessage::tool_result("missing_call", "orphan body"));
+    let idx = session.current().messages.len() - 1;
+    let result_key = format!("{conv_id}:{idx}:result");
+    let empty = std::collections::HashSet::new();
+    opts.tool_details_open = &empty;
+    let orphan = serde_json::to_string(&build_nodes(&session, &opts)).unwrap();
+    assert!(
+        orphan.contains(&format!("\"id\":\"tool_result_head:{result_key}\"")),
+        "{orphan}"
+    );
 }
 
 #[test]

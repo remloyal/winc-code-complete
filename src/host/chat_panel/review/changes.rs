@@ -197,18 +197,48 @@ impl Engine {
     }
 
     /// Handles review-card per-file Undo (`edit_undo_file:<i>`) and tool/thought detail toggles
-    /// (`tool_detail:...`, `tool_group:...`, `tool_result:...`). Returns `true` when consumed.
+    /// (`tool_detail:...`, `tool_group:...`, `tool_result:...`, `thought_toggle:...`). Returns
+    /// `true` when consumed.
     pub(in crate::host) fn handle_review_action(&mut self, id: &str) -> bool {
-        if let Some(key) = id
+        let tool_toggle = id
             .strip_prefix("tool_detail:")
-            .or_else(|| id.strip_prefix("tool_group:"))
-            .or_else(|| id.strip_prefix("tool_result:"))
-        {
+            .map(|key| (key, "tool_head"))
+            .or_else(|| {
+                id.strip_prefix("tool_group:")
+                    .map(|key| (key, "tool_group_head"))
+            })
+            .or_else(|| {
+                id.strip_prefix("tool_result:")
+                    .map(|key| (key, "tool_result_head"))
+            });
+        if let Some((key, head_prefix)) = tool_toggle {
             if !key.is_empty() {
-                if !self.chat.tool_details_open.remove(key) {
+                let opened = if self.chat.tool_details_open.remove(key) {
+                    false
+                } else {
                     self.chat.tool_details_open.insert(key.to_owned());
-                }
+                    true
+                };
                 self.render_chat_full();
+                if opened {
+                    self.reveal_chat_node(&format!("{head_prefix}:{key}"));
+                }
+            }
+            return true;
+        }
+        if let Some(key) = id.strip_prefix("thought_toggle:") {
+            if !key.is_empty() {
+                let store_key = format!("thought:{key}");
+                let opened = if self.chat.tool_details_open.remove(&store_key) {
+                    false
+                } else {
+                    self.chat.tool_details_open.insert(store_key);
+                    true
+                };
+                self.render_chat_full();
+                if opened {
+                    self.reveal_chat_node(&format!("thought_head:{key}"));
+                }
             }
             return true;
         }

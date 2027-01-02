@@ -400,7 +400,16 @@ impl Engine {
                             );
                             self.chat.session.finish_stream(Err(message));
                         } else {
+                            let before = self.chat.session.current().messages.len();
                             self.chat.session.finish_stream(Ok(String::new()));
+                            if self.chat.session.current().messages.len() > before {
+                                let duration = self
+                                    .chat
+                                    .turn_started_at
+                                    .take()
+                                    .map(|started| started.elapsed().as_millis() as u64);
+                                self.chat.session.set_last_assistant_meta("", duration);
+                            }
                         }
                     }
                     "cancelled" => {
@@ -415,6 +424,9 @@ impl Engine {
                         self.chat.session.finish_stream(Err(message));
                     }
                 }
+                self.chat.stream_thought.clear();
+                self.chat.turn_started_at = None;
+                self.chat.tool_batch_started_at = None;
                 self.render_chat_full();
                 self.acp_queue_after_turn(cancelled);
             }

@@ -356,7 +356,7 @@ impl Engine {
         let tab_id = self.active_tab_id;
         tokio::spawn(async move {
             let result = client
-                .chat_stream(&cfg, &key, &messages, None, None, |_| {})
+                .chat_stream(&cfg, &key, &messages, None, None, |_| {}, |_| {})
                 .await
                 .map(|turn| turn.content)
                 .map_err(|err| format!("{}: {}", err.short_label(), err.detail()));

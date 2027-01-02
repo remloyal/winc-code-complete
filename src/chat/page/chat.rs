@@ -7,11 +7,13 @@ mod messages;
 mod sections;
 mod usage;
 
+pub(crate) use usage::format_duration_ms;
+
 use cards::{acp_compaction_card, background_terminals_card, summary_card, todo_card};
 use messages::{message_matches_search, push_messages};
 use sections::{
     acp_thought_node, approval_card, edited_files_card, empty_state_nodes, pinned_messages_card,
-    streaming_node,
+    streaming_node, streaming_thought_node,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -31,6 +33,7 @@ pub(super) fn build_chat(
     model_label: &str,
     pricing_overrides: &HashMap<String, ModelPrice>,
     tool_details_open: &std::collections::HashSet<String>,
+    stream_thought: &str,
 ) -> Value {
     let current_model = model_label
         .split_once('/')
@@ -105,6 +108,12 @@ pub(super) fn build_chat(
     if agent_mode && !concise_chat {
         if let Some(node) = acp_thought_node(locale, tool_details_open.contains("acp_thought")) {
             children.push(node);
+        } else if let Some(node) = streaming_thought_node(
+            locale,
+            stream_thought,
+            tool_details_open.contains("stream_thought"),
+        ) {
+            children.push(node);
         }
     }
     if let Some(node) = streaming_node(session, agent_mode, locale) {
@@ -166,5 +175,7 @@ pub fn chat_root_node(
         model_label,
         pricing_overrides,
         tool_details_open,
+        // Search-box updates keep the live thought out; the full render carries it.
+        "",
     )
 }

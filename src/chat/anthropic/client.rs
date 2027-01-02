@@ -13,8 +13,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const MAX_STREAM_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-fn extract_messages_json(value: &Value) -> (String, Vec<ToolCall>, Option<TokenUsage>) {
+fn extract_messages_json(value: &Value) -> (String, String, Vec<ToolCall>, Option<TokenUsage>) {
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     if let Some(blocks) = value.get("content").and_then(Value::as_array) {
         for (index, block) in blocks.iter().enumerate() {
@@ -22,6 +23,11 @@ fn extract_messages_json(value: &Value) -> (String, Vec<ToolCall>, Option<TokenU
                 "text" => {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         content.push_str(text);
+                    }
+                }
+                "thinking" => {
+                    if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
+                        reasoning.push_str(thinking);
                     }
                 }
                 "tool_use" => {
@@ -54,7 +60,7 @@ fn extract_messages_json(value: &Value) -> (String, Vec<ToolCall>, Option<TokenU
         }
     }
     let usage = value.get("usage").and_then(parse_usage);
-    (content, tool_calls, usage)
+    (content, reasoning, tool_calls, usage)
 }
 
 fn extract_error_message(body: &str) -> String {
@@ -92,6 +98,7 @@ pub async fn stream_messages(
     max_tokens: Option<u32>,
     reasoning_effort: Option<&str>,
     on_delta: &mut impl FnMut(&str),
+    on_reasoning: &mut impl FnMut(&str),
 ) -> Result<ChatTurnResult, FimError> {
     stream_messages_with_caching(
         http,
@@ -104,6 +111,7 @@ pub async fn stream_messages(
         reasoning_effort,
         false,
         on_delta,
+        on_reasoning,
     )
     .await
 }
@@ -121,6 +129,7 @@ pub async fn stream_messages_with_caching(
     reasoning_effort: Option<&str>,
     prompt_caching: bool,
     on_delta: &mut impl FnMut(&str),
+    on_reasoning: &mut impl FnMut(&str),
 ) -> Result<ChatTurnResult, FimError> {
     let endpoint = resolve_messages_endpoint(base_url);
     let max_tokens = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS).max(1);
@@ -163,11 +172,12 @@ pub async fn stream_messages_with_caching(
             .map_err(|e| FimError::Network(e.to_string()))?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| FimError::Network(e.to_string()))?;
-        let (content, tool_calls, usage) = extract_messages_json(&value);
+        let (content, reasoning, tool_calls, usage) = extract_messages_json(&value);
         return Ok(ChatTurnResult {
             content,
             tool_calls,
             usage,
+            reasoning,
         });
     }
 
@@ -191,14 +201,14 @@ pub async fn stream_messages_with_caching(
             }
             let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
             line_buf.clear();
-            if state.push(&line, on_delta)? {
+            if state.push(&line, on_delta, on_reasoning)? {
                 return Ok(state.finish());
             }
         }
     }
     if !line_buf.is_empty() {
         let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
-        let _ = state.push(&line, on_delta)?;
+        let _ = state.push(&line, on_delta, on_reasoning)?;
     }
     Ok(state.finish())
 }

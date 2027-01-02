@@ -1,4 +1,6 @@
-use super::stream::{parse_chat_stream_line, parse_usage, ChatStreamEvent, StreamState};
+use super::stream::{
+    extract_chat_json, parse_chat_stream_line, parse_usage, ChatStreamEvent, StreamState,
+};
 use super::types::resolve_models_endpoint;
 use super::*;
 
@@ -469,9 +471,15 @@ async fn anthropic_chat_stream_respects_prompt_caching_flag() {
     ];
     let mut deltas = String::new();
     let turn = client
-        .chat_stream(&cfg, "test-key", &messages, None, None, |delta| {
-            deltas.push_str(delta)
-        })
+        .chat_stream(
+            &cfg,
+            "test-key",
+            &messages,
+            None,
+            None,
+            |delta| deltas.push_str(delta),
+            |_| {},
+        )
         .await
         .unwrap();
     let request = handle.await.unwrap();
@@ -537,7 +545,7 @@ async fn chat_request_body(provider: &str, extra: &Value) -> (Value, String) {
     let client = ChatClient::new().unwrap();
     let messages = vec![crate::chat::session::ChatMessage::new("user", "hi")];
     let turn = client
-        .chat_stream(&cfg, "test-key", &messages, None, None, |_| {})
+        .chat_stream(&cfg, "test-key", &messages, None, None, |_| {}, |_| {})
         .await
         .unwrap();
     assert_eq!(turn.content, "Hi");
@@ -631,8 +639,8 @@ fn accumulates_streamed_tool_call_deltas() {
     let mut cb = |d: &str| deltas.push_str(d);
     let line1 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#;
     let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
-    assert!(!state.push(parse_chat_stream_line(line1, false), &mut cb));
-    assert!(!state.push(parse_chat_stream_line(line2, false), &mut cb));
+    assert!(!state.push(parse_chat_stream_line(line1, false), &mut cb, &mut |_| {}));
+    assert!(!state.push(parse_chat_stream_line(line2, false), &mut cb, &mut |_| {}));
     let turn = state.finish(None);
     assert_eq!(turn.tool_calls.len(), 1);
     assert_eq!(turn.tool_calls[0].id, "call_9");
@@ -692,4 +700,159 @@ fn parses_sse_and_ollama_chat_chunks() {
         }
         _ => panic!("expected ollama chunk"),
     }
+}
+
+#[test]
+fn streams_openai_reasoning_content_and_content_separately() {
+    let mut state = StreamState::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let lines = [
+        r#"data: {"choices":[{"delta":{"reasoning_content":"think "}}]}"#,
+        r#"data: {"choices":[{"delta":{"reasoning":"more"}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":"answer"}}]}"#,
+    ];
+    for line in lines {
+        assert!(!state.push(
+            parse_chat_stream_line(line, false),
+            &mut |d: &str| content.push_str(d),
+            &mut |r: &str| reasoning.push_str(r),
+        ));
+    }
+    let turn = state.finish(None);
+    assert_eq!(turn.content, "answer");
+    assert_eq!(turn.reasoning, "think more");
+    assert_eq!(content, "answer");
+    assert_eq!(reasoning, "think more");
+}
+
+#[test]
+fn parses_mixed_reasoning_and_content_in_one_chunk() {
+    match parse_chat_stream_line(
+        r#"data: {"choices":[{"delta":{"reasoning":"r","content":"c"}}]}"#,
+        false,
+    ) {
+        ChatStreamEvent::Chunk {
+            delta, reasoning, ..
+        } => {
+            assert_eq!(delta.as_deref(), Some("c"));
+            assert_eq!(reasoning.as_deref(), Some("r"));
+        }
+        _ => panic!("expected chunk"),
+    }
+}
+
+#[test]
+fn parses_non_streaming_reasoning_fields() {
+    let (content, reasoning, _, _) = extract_chat_json(
+        &json!({ "choices": [{ "message": { "content": "hi", "reasoning_content": "deep" } }] }),
+        false,
+    );
+    assert_eq!(content.as_deref(), Some("hi"));
+    assert_eq!(reasoning.as_deref(), Some("deep"));
+
+    let (_, reasoning, _, _) = extract_chat_json(
+        &json!({ "choices": [{ "message": { "content": "hi", "reasoning": "gw" } }] }),
+        false,
+    );
+    assert_eq!(reasoning.as_deref(), Some("gw"));
+}
+
+#[test]
+fn parses_ollama_thinking_stream_and_json() {
+    let mut state = StreamState::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    assert!(state.push(
+        parse_chat_stream_line(
+            r#"{"message":{"content":"done","thinking":"plan"},"done":true}"#,
+            true,
+        ),
+        &mut |d: &str| content.push_str(d),
+        &mut |r: &str| reasoning.push_str(r),
+    ));
+    let turn = state.finish(None);
+    assert_eq!(turn.content, "done");
+    assert_eq!(turn.reasoning, "plan");
+    assert_eq!(content, "done");
+    assert_eq!(reasoning, "plan");
+
+    let (content, reasoning, _, _) = extract_chat_json(
+        &json!({ "message": { "content": "answer", "thinking": "reason" } }),
+        true,
+    );
+    assert_eq!(content.as_deref(), Some("answer"));
+    assert_eq!(reasoning.as_deref(), Some("reason"));
+
+    let (_, reasoning, _, _) = extract_chat_json(
+        &json!({ "response": { "thinking": "gen-reason" } }),
+        true,
+    );
+    assert_eq!(reasoning.as_deref(), Some("gen-reason"));
+
+    let (_, reasoning, _, _) = extract_chat_json(
+        &json!({ "message": { "content": "answer", "reasoning_content": "alt" } }),
+        true,
+    );
+    assert_eq!(reasoning.as_deref(), Some("alt"));
+}
+
+async fn spawn_chat_sse_server(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut socket).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(response.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+        request
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn chat_stream_keeps_reasoning_out_of_content_and_history() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret thought\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base, handle) = spawn_chat_sse_server(sse).await;
+    let base = format!("{base}/v1");
+    let cfg = ChatModelConfig::resolve(&PluginConfig::from_settings(&json!({
+        "provider": "custom",
+        "baseUrl": base,
+        "chatModel": "mock-chat"
+    })));
+    let client = ChatClient::new().unwrap();
+    let messages = vec![crate::chat::session::ChatMessage::new("user", "hi")];
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let turn = client
+        .chat_stream(
+            &cfg,
+            "test-key",
+            &messages,
+            None,
+            None,
+            |d| content.push_str(d),
+            |r| reasoning.push_str(r),
+        )
+        .await
+        .unwrap();
+    let request = handle.await.unwrap();
+    assert_eq!(turn.content, "answer");
+    assert_eq!(turn.reasoning, "secret thought");
+    assert_eq!(content, "answer");
+    assert_eq!(reasoning, "secret thought");
+    assert!(!request.contains("secret thought"), "{request}");
+
+    // Assistant history carries only the visible answer; reasoning is never sent back.
+    let assistant = crate::chat::session::ChatMessage::new("assistant", turn.content);
+    assert!(!assistant.to_wire().to_string().contains("secret thought"));
 }

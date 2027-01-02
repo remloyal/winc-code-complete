@@ -92,14 +92,19 @@ impl Engine {
         if let Some(usage) = &usage {
             self.chat.session.record_usage(usage);
         }
+        let thought = std::mem::take(&mut self.chat.stream_thought);
         self.chat
             .session
             .push_assistant_tool_calls(content, calls.clone());
+        if !thought.trim().is_empty() {
+            self.chat.session.set_last_assistant_meta(&thought, None);
+        }
         if let Some(usage) = usage {
             self.chat
                 .session
                 .set_last_usage_with_model(usage, self.chat.stream_model.clone());
         }
+        self.chat.tool_batch_started_at = Some(Instant::now());
         let pending_calls: std::collections::HashSet<String> =
             calls.iter().map(|call| call.id.clone()).collect();
         self.chat.rig_turn = Some(crate::chat::RigTurnState {
@@ -114,9 +119,18 @@ impl Engine {
 
     /// Returns a completed tool result to the rig worker waiting on the current batch.
     pub(super) fn rig_bridge_tool_result(&mut self, call_id: &str, content: &str) {
+        let mut batch_finished = false;
         if let Some(rig) = self.chat.rig_turn.as_mut() {
             if rig.pending_calls.remove(call_id) {
                 let _ = rig.tool_tx.send((call_id.to_owned(), content.to_owned()));
+                batch_finished = rig.pending_calls.is_empty();
+            }
+        }
+        if batch_finished {
+            let started = self.chat.tool_batch_started_at.take();
+            if let Some(started) = started {
+                let duration = started.elapsed().as_millis() as u64;
+                self.chat.session.set_last_tool_calls_duration(duration);
             }
         }
     }

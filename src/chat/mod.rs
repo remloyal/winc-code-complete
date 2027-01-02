@@ -627,6 +627,12 @@ pub struct TabState {
     pub rig_turn: Option<RigTurnState>,
     /// Keys of tool-call cards whose full arguments/results are expanded in the chat view.
     pub tool_details_open: HashSet<String>,
+    /// Streaming model reasoning for the active default-agent/chat turn.
+    pub stream_thought: String,
+    /// Start time of the current turn (for elapsed work duration display).
+    pub turn_started_at: Option<Instant>,
+    /// Start time of the current rig tool batch (for group elapsed duration display).
+    pub tool_batch_started_at: Option<Instant>,
     /// Abort handles of detached tool tasks so Stop cancels them as well.
     pub tool_abort_handles: Vec<tokio::task::AbortHandle>,
     /// Tools the user chose to always allow for this conversation/panel session.
@@ -736,6 +742,9 @@ impl Default for TabState {
             pending_approval: None,
             rig_turn: None,
             tool_details_open: HashSet::new(),
+            stream_thought: String::new(),
+            turn_started_at: None,
+            tool_batch_started_at: None,
             tool_abort_handles: Vec::new(),
             agent_always_allow: HashSet::new(),
             edited_paths: Vec::new(),
@@ -798,6 +807,9 @@ impl TabState {
         self.subagent_handles.clear();
         self.pending_approval = None;
         self.rig_turn = None;
+        self.stream_thought.clear();
+        self.turn_started_at = None;
+        self.tool_batch_started_at = None;
         self.acp_permissions.clear();
         self.acp_pref_queue.clear();
         self.pending_apply_target = None;

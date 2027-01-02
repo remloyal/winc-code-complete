@@ -1,6 +1,29 @@
 use super::*;
 
+/// Upper bound on streamed reasoning retained for the active turn.
+const MAX_STREAM_THOUGHT_CHARS: usize = 64_000;
+
 impl Engine {
+    /// Appends streaming model reasoning (`WorkerEvent::ChatReasoning`) for the active turn.
+    pub fn chat_reasoning_event(&mut self, seq: u64, text: String) {
+        if seq != self.chat.stream_seq || !self.chat.session.streaming || text.is_empty() {
+            return;
+        }
+        let current = self.chat.stream_thought.chars().count();
+        if current >= MAX_STREAM_THOUGHT_CHARS {
+            return;
+        }
+        self.chat
+            .stream_thought
+            .extend(text.chars().take(MAX_STREAM_THOUGHT_CHARS - current));
+        if self.chat.open {
+            self.chat.dirty_full = true;
+            if self.chat.flush_at.is_none() {
+                self.chat.flush_at = Some(Instant::now() + CHAT_FLUSH_INTERVAL);
+            }
+        }
+    }
+
     pub fn chat_worker_event(
         &mut self,
         seq: u64,
@@ -43,8 +66,16 @@ impl Engine {
                     let ok = formatted.is_ok();
                     let before = self.chat.session.current().messages.len();
                     self.chat.session.finish_stream(formatted);
+                    let thought = std::mem::take(&mut self.chat.stream_thought);
+                    let duration = self
+                        .chat
+                        .turn_started_at
+                        .take()
+                        .map(|started| started.elapsed().as_millis() as u64);
+                    self.chat.tool_batch_started_at = None;
                     if ok {
                         if self.chat.session.current().messages.len() > before {
+                            self.chat.session.set_last_assistant_meta(&thought, duration);
                             if let Some(usage) = turn_usage {
                                 self.chat.session.set_last_usage_with_model(
                                     usage,
@@ -85,8 +116,16 @@ impl Engine {
         let ok = formatted.is_ok();
         let before = self.chat.session.current().messages.len();
         self.chat.session.finish_stream(formatted);
+        let thought = std::mem::take(&mut self.chat.stream_thought);
+        let duration = self
+            .chat
+            .turn_started_at
+            .take()
+            .map(|started| started.elapsed().as_millis() as u64);
+        self.chat.tool_batch_started_at = None;
         if ok {
             if self.chat.session.current().messages.len() > before {
+                self.chat.session.set_last_assistant_meta(&thought, duration);
                 if let Some(usage) = turn_usage {
                     self.chat
                         .session
@@ -396,6 +435,7 @@ impl Engine {
             quick_model_index,
             reasoning_levels: &reasoning_levels,
             reasoning_effort,
+            stream_thought: &self.chat.stream_thought,
             connection_test,
             todo_items: &self.chat.todo_items,
             acp_compaction: self.chat.acp_compaction.as_ref(),

@@ -7,6 +7,7 @@ use crate::i18n::UiLocale;
 
 use super::super::helpers::{button, clip_chars, muted_text};
 use super::super::{acp_view, stream_markdown_node};
+use super::cards::chunked_detail_nodes;
 
 pub(super) fn pinned_messages_card(
     messages: &[ChatMessage],
@@ -152,6 +153,54 @@ pub(super) fn acp_thought_node(locale: UiLocale, open: bool) -> Option<Value> {
             header,
             body
         ]
+    }))
+}
+
+pub(super) fn streaming_thought_node(
+    locale: UiLocale,
+    thought: &str,
+    open: bool,
+) -> Option<Value> {
+    let thought = thought.trim();
+    if thought.is_empty() {
+        return None;
+    }
+    let (label, show_label, hide_label, toggle_tip) = match locale {
+        UiLocale::En => ("Thinking…", "Show", "Hide", "Show or hide the model's thinking"),
+        UiLocale::Zh => ("思考中…", "展开", "收起", "展开或收起思考过程"),
+    };
+    let header = json!({
+        "type": "box",
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            muted_text(label),
+            button(
+                "stream_thought_toggle",
+                if open { hide_label } else { show_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    });
+    let body = if open {
+        json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 4,
+            "maxHeight": 260,
+            "children": chunked_detail_nodes(thought)
+        })
+    } else {
+        muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))
+    };
+    Some(json!({
+        "type": "box",
+        "id": "stream_thought",
+        "gap": 2,
+        "children": [header, body]
     }))
 }
 

@@ -287,6 +287,7 @@ async fn streams_text_tool_use_and_cache_usage() {
         None,
         None,
         &mut on_delta,
+        &mut |_: &str| {},
     )
     .await
     .unwrap();
@@ -370,6 +371,7 @@ async fn parses_non_streaming_json_response() {
         None,
         None,
         &mut on_delta,
+        &mut |_: &str| {},
     )
     .await
     .unwrap();
@@ -407,6 +409,7 @@ async fn maps_http_errors_to_fim_error() {
         None,
         None,
         &mut on_delta,
+        &mut |_: &str| {},
     )
     .await
     .unwrap_err();
@@ -601,4 +604,85 @@ fn usage_merges_cache_buckets_across_start_and_delta_without_double_counting() {
     assert_eq!(cached_only.cache_hit_tokens, 50);
     assert_eq!(cached_only.cache_miss_tokens, 0);
     assert_eq!(cached_only.cache_write_tokens, 0);
+}
+
+#[test]
+fn parses_streamed_thinking_blocks_separately_from_text() {
+    let mut state = StreamState::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let lines = [
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Start "}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"more"}}"#,
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Answer"}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        let done = state
+            .push(
+                line,
+                &mut |d: &str| content.push_str(d),
+                &mut |r: &str| reasoning.push_str(r),
+            )
+            .unwrap();
+        assert_eq!(done, i == lines.len() - 1);
+    }
+    let turn = state.finish();
+    assert_eq!(turn.content, "Answer");
+    assert_eq!(turn.reasoning, "Start more");
+    assert_eq!(content, "Answer");
+    assert_eq!(reasoning, "Start more");
+}
+
+#[tokio::test]
+async fn parses_non_streaming_thinking_blocks() {
+    let body = json!({
+        "id": "msg_3",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            { "type": "thinking", "thinking": "hidden reasoning", "signature": "sig" },
+            { "type": "redacted_thinking", "data": "opaque" },
+            { "type": "text", "text": "Visible" }
+        ],
+        "usage": { "input_tokens": 5, "output_tokens": 2 }
+    });
+    let (base, handle) = spawn_server(
+        "200 OK",
+        "application/json",
+        vec![body.to_string().into_bytes()],
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let messages = vec![ChatMessage::new("user", "hi")];
+    let mut on_delta = |_: &str| {};
+    let mut on_reasoning = |_: &str| {};
+    let turn = stream_messages(
+        &http,
+        &base,
+        "claude-sonnet-4",
+        "k",
+        &messages,
+        None,
+        None,
+        None,
+        &mut on_delta,
+        &mut on_reasoning,
+    )
+    .await
+    .unwrap();
+    let _ = handle.await.unwrap();
+    assert_eq!(turn.content, "Visible");
+    assert_eq!(turn.reasoning, "hidden reasoning");
+}
+
+#[test]
+fn thinking_is_not_sent_back_in_request_messages() {
+    let mut assistant = ChatMessage::new("assistant", "reply");
+    assistant.thought = "secret reasoning".to_owned();
+    let messages = vec![ChatMessage::new("user", "hi"), assistant];
+    let body = build_messages_body("claude-sonnet-4", &messages, None, 64);
+    assert!(!body.to_string().contains("secret reasoning"));
 }

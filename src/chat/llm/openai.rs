@@ -66,6 +66,15 @@ pub(super) fn parse_stream_line(line: &str) -> ChatStreamEvent {
         .pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let reasoning = val
+        .pointer("/choices/0/delta/reasoning_content")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.pointer("/choices/0/delta/reasoning")
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut tool_deltas = Vec::new();
     if let Some(arr) = val
         .pointer("/choices/0/delta/tool_calls")
@@ -102,6 +111,7 @@ pub(super) fn parse_stream_line(line: &str) -> ChatStreamEvent {
     let usage = parse_usage(val.get("usage"));
     ChatStreamEvent::Chunk {
         delta,
+        reasoning,
         usage,
         done: false,
         tool_deltas,

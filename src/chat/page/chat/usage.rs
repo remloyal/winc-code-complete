@@ -1,6 +1,34 @@
 use crate::autocomplete::generate::TokenUsage;
 use crate::i18n::UiLocale;
 
+/// Formats an elapsed duration for display (sub-second durations round up to 1 second).
+pub(crate) fn format_duration_ms(ms: u64, locale: UiLocale) -> String {
+    let secs = (ms / 1000).max(1);
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    match locale {
+        UiLocale::En => {
+            if hours > 0 {
+                format!("{hours}h {minutes}m")
+            } else if minutes > 0 {
+                format!("{minutes}m {seconds}s")
+            } else {
+                format!("{seconds}s")
+            }
+        }
+        UiLocale::Zh => {
+            if hours > 0 {
+                format!("{hours} 小时 {minutes} 分")
+            } else if minutes > 0 {
+                format!("{minutes} 分 {seconds} 秒")
+            } else {
+                format!("{seconds} 秒")
+            }
+        }
+    }
+}
+
 pub(super) fn has_usage(usage: &TokenUsage) -> bool {
     usage.prompt_tokens
         + usage.completion_tokens

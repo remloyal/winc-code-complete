@@ -16,6 +16,7 @@ struct ToolUseAccum {
 #[derive(Default)]
 pub(super) struct StreamState {
     acc: String,
+    reasoning: String,
     pub(super) usage: TokenUsage,
     /// Anthropic input tokens that were neither cached-read nor cache-created.
     input_tokens: u64,
@@ -29,6 +30,7 @@ impl StreamState {
         &mut self,
         line: &str,
         on_delta: &mut impl FnMut(&str),
+        on_reasoning: &mut impl FnMut(&str),
     ) -> Result<bool, FimError> {
         let Some(payload) = line.strip_prefix("data:") else {
             return Ok(false);
@@ -63,6 +65,16 @@ impl StreamState {
                             on_delta(text);
                         }
                     }
+                    "thinking" => {
+                        if let Some(thinking) = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            self.reasoning.push_str(thinking);
+                            on_reasoning(thinking);
+                        }
+                    }
                     "tool_use" => {
                         let entry = self.tool_acc.entry(index).or_default();
                         entry.id = block
@@ -91,6 +103,16 @@ impl StreamState {
                         {
                             self.acc.push_str(text);
                             on_delta(text);
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(thinking) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            self.reasoning.push_str(thinking);
+                            on_reasoning(thinking);
                         }
                     }
                     "input_json_delta" => {
@@ -199,6 +221,7 @@ impl StreamState {
             content: self.acc,
             tool_calls,
             usage: if has_usage { Some(self.usage) } else { None },
+            reasoning: self.reasoning,
         }
     }
 }

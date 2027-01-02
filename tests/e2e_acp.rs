@@ -152,19 +152,7 @@ impl HostClient {
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
                 if has_id {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                        self.requests.push(msg.clone());
-                        let result = match method {
-                            "winc/getSecret" => json!({ "value": null }),
-                            "winc/lspServers" => json!({ "servers": [] }),
-                            "winc/openTerminal" => json!({ "id": 55 }),
-                            "winc/showPick" => json!({ "index": self.pick_index }),
-                            "winc/writeFile" => Value::Null,
-                            "winc/keepChanges" | "winc/rejectChanges" => Value::Null,
-                            _ => Value::Null,
-                        };
-                        let id = msg["id"].clone();
-                        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-                            .await;
+                        self.respond_to_request(&msg, method).await;
                         continue;
                     }
                 }
@@ -175,6 +163,48 @@ impl HostClient {
         })
         .await;
         result.unwrap_or_else(|_| panic!("timed out waiting; recent: {recent:#?}"))
+    }
+
+    async fn respond_to_request(&mut self, msg: &Value, method: &str) {
+        self.requests.push(msg.clone());
+        let result = match method {
+            "winc/getSecret" => json!({ "value": null }),
+            "winc/lspServers" => json!({ "servers": [] }),
+            "winc/openTerminal" => json!({ "id": 55 }),
+            "winc/showPick" => json!({ "index": self.pick_index }),
+            "winc/writeFile" => Value::Null,
+            "winc/keepChanges" | "winc/rejectChanges" => Value::Null,
+            _ => Value::Null,
+        };
+        let id = msg["id"].clone();
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await;
+    }
+
+    async fn wait_for_reveal(&mut self, id_prefix: &str) -> Value {
+        let result = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(req) = self.requests.iter().find(|req| {
+                    req.get("method").and_then(Value::as_str) == Some("winc/reveal")
+                        && req
+                            .pointer("/params/id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with(id_prefix))
+                }) {
+                    return req.clone();
+                }
+                let Some(msg) = self.read_frame().await else {
+                    panic!("plugin closed stdout while waiting for reveal {id_prefix}");
+                };
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                match msg.get("method").and_then(Value::as_str) {
+                    Some(method) if has_id => self.respond_to_request(&msg, method).await,
+                    _ => self.seen.push(msg),
+                }
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| panic!("timed out waiting for reveal {id_prefix}"))
     }
 }
 
@@ -601,6 +631,7 @@ async fn e2e_acp_terminal_flow() {
         !opened.to_string().contains("[terminal term-"),
         "tool result stays folded inside Details: {opened}"
     );
+    host.wait_for_reveal("tool_group_head:").await;
     let detail_id = find_node_id_with_prefix(&opened["params"]["nodes"], "tool_detail:")
         .expect("folded tool detail toggle");
     host.send(json!({
@@ -614,6 +645,7 @@ async fn e2e_acp_terminal_flow() {
             && msg.to_string().contains("[terminal term-")
     })
     .await;
+    host.wait_for_reveal("tool_head:").await;
 
     let log = fs::read_to_string(&mock_log).unwrap_or_default();
     assert!(

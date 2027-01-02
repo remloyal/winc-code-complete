@@ -39,6 +39,12 @@ pub struct ChatMessage {
     /// Starred/pinned message shown in the pinned-messages summary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Model reasoning/thought associated with this assistant step (not sent to the model).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thought: String,
+    /// Elapsed work time for this assistant step or tool batch in milliseconds (display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl ChatMessage {
@@ -52,6 +58,8 @@ impl ChatMessage {
             images: Vec::new(),
             model: None,
             pinned: false,
+            thought: String::new(),
+            duration_ms: None,
         }
     }
 
@@ -65,6 +73,8 @@ impl ChatMessage {
             images: Vec::new(),
             model: None,
             pinned: false,
+            thought: String::new(),
+            duration_ms: None,
         }
     }
 
@@ -78,6 +88,8 @@ impl ChatMessage {
             images: Vec::new(),
             model: None,
             pinned: false,
+            thought: String::new(),
+            duration_ms: None,
         }
     }
 

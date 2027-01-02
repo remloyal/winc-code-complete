@@ -119,6 +119,7 @@ async fn drive_rig_turn(
                     content: response.output(),
                     tool_calls: Vec::new(),
                     usage: last_usage,
+                    reasoning: String::new(),
                 });
             }
             AgentRunStep::CallModel {
@@ -139,6 +140,7 @@ async fn drive_rig_turn(
                 run.advertise_tools(turn, prepared.request.tools.clone());
                 run.set_previous_model(format!("{}:{}", cfg.provider.as_str(), cfg.model).into());
                 let (chat_messages, tools_json) = convert::request_to_chat(&prepared.request);
+                let mut emitted_reasoning = false;
                 let turn_result = client
                     .chat_stream(
                         cfg,
@@ -153,8 +155,23 @@ async fn drive_rig_turn(
                                 text: delta.to_owned(),
                             });
                         },
+                        |delta| {
+                            emitted_reasoning = true;
+                            let _ = tx.send(WorkerEvent::ChatReasoning {
+                                tab_id,
+                                seq,
+                                text: delta.to_owned(),
+                            });
+                        },
                     )
                     .await?;
+                if !emitted_reasoning && !turn_result.reasoning.is_empty() {
+                    let _ = tx.send(WorkerEvent::ChatReasoning {
+                        tab_id,
+                        seq,
+                        text: turn_result.reasoning.clone(),
+                    });
+                }
                 last_usage = turn_result.usage.clone();
                 last_content = turn_result.content.clone();
                 let response = convert::turn_to_response(&turn_result, cfg);

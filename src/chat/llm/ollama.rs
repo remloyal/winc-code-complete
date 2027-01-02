@@ -46,10 +46,11 @@ pub(super) fn parse_stream_line(line: &str) -> ChatStreamEvent {
     let Ok(val) = serde_json::from_str::<Value>(line) else {
         return ChatStreamEvent::Ignore;
     };
-    let (content, complete_tools, usage) = extract_chat_json(&val, true);
+    let (content, reasoning, complete_tools, usage) = extract_chat_json(&val, true);
     let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
     ChatStreamEvent::Chunk {
         delta: content,
+        reasoning,
         usage,
         done,
         tool_deltas: Vec::new(),

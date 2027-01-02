@@ -195,11 +195,19 @@ impl ChatClient {
         title_cfg.max_output_tokens = 64;
         let mut streamed = String::new();
         let result = self
-            .chat_stream(&title_cfg, api_key, messages, None, None, |delta| {
-                if streamed.len() < 4096 {
-                    streamed.push_str(delta);
-                }
-            })
+            .chat_stream(
+                &title_cfg,
+                api_key,
+                messages,
+                None,
+                None,
+                |delta| {
+                    if streamed.len() < 4096 {
+                        streamed.push_str(delta);
+                    }
+                },
+                |_| {},
+            )
             .await?;
         Ok(if !result.content.trim().is_empty() {
             result.content
@@ -208,7 +216,8 @@ impl ChatClient {
         })
     }
 
-    pub async fn chat_stream<F>(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_stream<F, R>(
         &self,
         cfg: &ChatModelConfig,
         api_key: &str,
@@ -216,9 +225,11 @@ impl ChatClient {
         tools: Option<&Value>,
         reasoning_effort: Option<&str>,
         mut on_delta: F,
+        mut on_reasoning: R,
     ) -> Result<ChatTurnResult, FimError>
     where
         F: FnMut(&str),
+        R: FnMut(&str),
     {
         if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
             return Err(FimError::Network(
@@ -235,7 +246,7 @@ impl ChatClient {
 
         let mut last_err = None;
         for (idx, model) in candidates.iter().enumerate() {
-            let mut emitted = false;
+            let emitted = std::sync::atomic::AtomicBool::new(false);
             let attempt = self
                 .attempt(
                     cfg,
@@ -245,8 +256,12 @@ impl ChatClient {
                     tools,
                     reasoning_effort,
                     &mut |delta| {
-                        emitted = true;
+                        emitted.store(true, std::sync::atomic::Ordering::Relaxed);
                         on_delta(delta);
+                    },
+                    &mut |delta| {
+                        emitted.store(true, std::sync::atomic::Ordering::Relaxed);
+                        on_reasoning(delta);
                     },
                 )
                 .await;
@@ -265,7 +280,7 @@ impl ChatClient {
                     return Ok(turn);
                 }
                 Err(error) => {
-                    let can_retry = !emitted
+                    let can_retry = !emitted.load(std::sync::atomic::Ordering::Relaxed)
                         && idx + 1 < candidates.len()
                         && matches!(error, FimError::HttpStatus(400 | 404, _));
                     crate::log_warn!(
@@ -285,7 +300,7 @@ impl ChatClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn attempt<F>(
+    async fn attempt<F, R>(
         &self,
         cfg: &ChatModelConfig,
         model: &str,
@@ -294,9 +309,11 @@ impl ChatClient {
         tools: Option<&Value>,
         reasoning_effort: Option<&str>,
         on_delta: &mut F,
+        on_reasoning: &mut R,
     ) -> Result<(ChatTurnResult, Option<TokenUsage>), FimError>
     where
         F: FnMut(&str),
+        R: FnMut(&str),
     {
         let endpoint = resolve_chat_endpoint(cfg.provider, &cfg.base_url);
         if cfg.provider == Provider::Custom && !cfg.base_url.contains("://") {
@@ -319,6 +336,7 @@ impl ChatClient {
                 reasoning_effort,
                 cfg.prompt_caching,
                 on_delta,
+                on_reasoning,
             )
             .await?;
             let usage = turn.usage.clone();
@@ -393,7 +411,8 @@ impl ChatClient {
                 .map_err(|e| FimError::Network(e.to_string()))?;
             let value: Value =
                 serde_json::from_str(&text).map_err(|e| FimError::Network(e.to_string()))?;
-            let (content, complete_tools, usage) = extract_chat_json(&value, is_ollama_native);
+            let (content, reasoning, complete_tools, usage) =
+                extract_chat_json(&value, is_ollama_native);
             let tool_calls = complete_tools
                 .into_iter()
                 .enumerate()
@@ -408,6 +427,7 @@ impl ChatClient {
                     content: content.unwrap_or_default(),
                     tool_calls,
                     usage: usage.clone(),
+                    reasoning: reasoning.unwrap_or_default(),
                 },
                 usage,
             ));
@@ -433,7 +453,11 @@ impl ChatClient {
                 }
                 let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
                 line_buf.clear();
-                if state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta) {
+                if state.push(
+                    parse_chat_stream_line(&line, is_ollama_native),
+                    on_delta,
+                    on_reasoning,
+                ) {
                     let usage = state.usage.clone();
                     return Ok((state.finish(usage.clone()), usage));
                 }
@@ -441,7 +465,11 @@ impl ChatClient {
         }
         if !line_buf.is_empty() {
             let line = String::from_utf8_lossy(&line_buf).trim().to_owned();
-            let _ = state.push(parse_chat_stream_line(&line, is_ollama_native), on_delta);
+            let _ = state.push(
+                parse_chat_stream_line(&line, is_ollama_native),
+                on_delta,
+                on_reasoning,
+            );
         }
         let usage = state.usage.clone();
         Ok((state.finish(usage.clone()), usage))

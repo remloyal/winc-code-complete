@@ -7,10 +7,63 @@ use crate::chat::cost::ModelPrice;
 use crate::chat::session::{extract_first_code_block, ChatMessage, Conversation};
 use crate::i18n::UiLocale;
 
-use super::super::helpers::{button, markdown, muted_text};
+use super::super::helpers::{button, clip_chars, markdown, muted_text};
 use super::super::images::message_images_node;
-use super::cards::{tool_call_card, tool_group_card, tool_result_card};
+use super::cards::{chunked_detail_nodes, tool_call_card, tool_group_card, tool_result_card};
+use super::super::format_duration_ms;
 use super::usage::{has_usage, usage_label};
+
+fn thought_block(
+    thought: &str,
+    open: bool,
+    head_id: &str,
+    action_id: &str,
+    locale: UiLocale,
+) -> Value {
+    let (label, show_label, hide_label, toggle_tip) = match locale {
+        UiLocale::En => (
+            "Thought",
+            "Show",
+            "Hide",
+            "Show or hide this thought",
+        ),
+        UiLocale::Zh => ("思考", "展开", "收起", "展开或收起思考内容"),
+    };
+    let thought = thought.trim();
+    let header = json!({
+        "type": "box",
+        "id": head_id,
+        "direction": "row",
+        "gap": 6,
+        "children": [
+            muted_text(label),
+            button(
+                action_id,
+                if open { hide_label } else { show_label },
+                false,
+                true,
+                true,
+                toggle_tip
+            )
+        ]
+    });
+    let body = if open {
+        json!({
+            "type": "box",
+            "style": "surface",
+            "gap": 4,
+            "maxHeight": 240,
+            "children": chunked_detail_nodes(thought)
+        })
+    } else {
+        muted_text(&clip_chars(&thought.replace(['\r', '\n'], " "), 120))
+    };
+    json!({
+        "type": "box",
+        "gap": 2,
+        "children": [header, body]
+    })
+}
 
 fn tool_name_for(messages: &[ChatMessage], tool_call_id: &str) -> String {
     for message in messages.iter().rev() {
@@ -185,6 +238,15 @@ pub(super) fn push_messages(
                     continue;
                 }
                 let mut header = vec![muted_text("Winc Complete")];
+                if msg.tool_calls.is_empty() {
+                    if let Some(ms) = msg.duration_ms {
+                        let label = match locale {
+                            UiLocale::En => format!("Worked {}", format_duration_ms(ms, locale)),
+                            UiLocale::Zh => format!("已工作 {}", format_duration_ms(ms, locale)),
+                        };
+                        header.push(muted_text(&label));
+                    }
+                }
                 if msg.tool_calls.is_empty() && !msg.content.trim().is_empty() {
                     header.push(button(
                         &format!("retry:{idx}"),
@@ -225,6 +287,16 @@ pub(super) fn push_messages(
                     "gap": 4,
                     "children": header
                 })];
+                if !concise_chat && !msg.thought.trim().is_empty() {
+                    let key = format!("{}:{}", current.id, idx);
+                    inner.push(thought_block(
+                        &msg.thought,
+                        tool_details_open.contains(&format!("thought:{key}")),
+                        &format!("thought_head:{key}"),
+                        &format!("thought_toggle:{key}"),
+                        locale,
+                    ));
+                }
                 if !msg.content.trim().is_empty() {
                     inner.push(markdown(&format!("msg_{idx}"), &msg.content));
                 }
@@ -268,6 +340,7 @@ pub(super) fn push_messages(
                         &group_key,
                         tool_details_open,
                         &detail_prefix,
+                        msg.duration_ms,
                         locale,
                     ));
                 }

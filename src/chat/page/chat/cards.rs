@@ -8,6 +8,7 @@ use crate::chat::{AcpCompactionState, TodoItem, TodoStatus};
 use crate::i18n::UiLocale;
 
 use super::super::helpers::{bold_text, button, clip_chars, error_text, muted_text};
+use super::super::format_duration_ms;
 
 const DETAIL_CHUNK_MAX_CHARS: usize = 1500;
 const DETAIL_CHUNK_MAX_BYTES: usize = 1800;
@@ -15,7 +16,7 @@ const DETAIL_MAX_CHUNKS: usize = 10;
 
 /// Renders long text as bounded `mono` `text` nodes (respecting Winc's per-node `text` limit
 /// and keeping node count small). Appends a truncation marker when clipped.
-fn chunked_detail_nodes(text: &str) -> Vec<Value> {
+pub(super) fn chunked_detail_nodes(text: &str) -> Vec<Value> {
     let mut nodes = Vec::new();
     let mut buf = String::new();
     let mut buf_chars = 0usize;
@@ -101,6 +102,7 @@ pub(super) fn tool_call_card(
     let action_id = format!("tool_detail:{detail_key}");
     let mut children = vec![json!({
         "type": "box",
+        "id": format!("tool_head:{detail_key}"),
         "direction": "row",
         "gap": 6,
         "children": [
@@ -261,6 +263,7 @@ pub(super) fn tool_activity_summary(calls: &[ToolCall], locale: UiLocale) -> Str
 }
 
 /// Renders a collapsible group of tool calls with a one-line activity summary.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tool_group_card(
     calls: &[ToolCall],
     tool_results: &HashMap<&str, &str>,
@@ -268,6 +271,7 @@ pub(super) fn tool_group_card(
     group_key: &str,
     tool_details_open: &HashSet<String>,
     detail_prefix: &str,
+    duration_ms: Option<u64>,
     locale: UiLocale,
 ) -> Value {
     let (show_label, hide_label, toggle_tip) = match locale {
@@ -275,12 +279,18 @@ pub(super) fn tool_group_card(
         UiLocale::Zh => ("展开", "收起", "展开或收起这些工具操作"),
     };
     let action_id = format!("tool_group:{group_key}");
+    let mut summary = tool_activity_summary(calls, locale);
+    if let Some(ms) = duration_ms {
+        summary.push_str(" · ");
+        summary.push_str(&format_duration_ms(ms, locale));
+    }
     let mut children = vec![json!({
         "type": "box",
+        "id": format!("tool_group_head:{group_key}"),
         "direction": "row",
         "gap": 6,
         "children": [
-            muted_text(&tool_activity_summary(calls, locale)),
+            muted_text(&summary),
             button(
                 &action_id,
                 if open { hide_label } else { show_label },
@@ -326,6 +336,7 @@ pub(super) fn tool_result_card(
     let action_id = format!("tool_result:{detail_key}");
     let mut children = vec![json!({
         "type": "box",
+        "id": format!("tool_result_head:{detail_key}"),
         "direction": "row",
         "gap": 6,
         "children": [

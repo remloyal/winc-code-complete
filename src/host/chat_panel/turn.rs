@@ -410,6 +410,9 @@ impl Engine {
         self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
+        self.chat.stream_thought.clear();
+        self.chat.turn_started_at = Some(Instant::now());
+        self.chat.tool_batch_started_at = None;
         self.chat.session.begin_stream();
         start_active_turn(self, seq);
     }

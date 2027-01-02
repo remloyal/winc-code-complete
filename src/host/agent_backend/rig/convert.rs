@@ -429,6 +429,7 @@ mod tests {
                 cache_hit_tokens: 2,
                 cache_miss_tokens: 10,
             }),
+            reasoning: String::new(),
         };
         let response = turn_to_response(&turn, &sample_cfg());
         assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
