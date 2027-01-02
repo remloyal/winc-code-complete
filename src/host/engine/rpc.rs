@@ -480,8 +480,7 @@ impl Engine {
     pub(in crate::host) fn handle_response_entry(&mut self, entry: PendingRpcEntry, msg: &Value) {
         if matches!(
             &entry.request,
-            PendingRpcRequest::ChatGetSecret { .. }
-                | PendingRpcRequest::RigGetSecret { .. }
+            PendingRpcRequest::RigGetSecret { .. }
                 | PendingRpcRequest::ChatTestGetSecret { .. }
                 | PendingRpcRequest::ChatTitleGetSecret { .. }
                 | PendingRpcRequest::RouteDecisionGetSecret { .. }
@@ -613,8 +612,7 @@ impl Engine {
                 }
             }
             PendingRpcRequest::Ignore => {}
-            PendingRpcRequest::ChatGetSecret { .. }
-            | PendingRpcRequest::RigGetSecret { .. }
+            PendingRpcRequest::RigGetSecret { .. }
             | PendingRpcRequest::ChatTestGetSecret { .. }
             | PendingRpcRequest::ChatTitleGetSecret { .. }
             | PendingRpcRequest::RouteDecisionGetSecret { .. }

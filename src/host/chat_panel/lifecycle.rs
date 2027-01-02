@@ -33,20 +33,6 @@ impl Engine {
         }
         if self.chat.agent_turn_active {
             match result {
-                Ok(turn) if !turn.tool_calls.is_empty() => {
-                    self.chat
-                        .session
-                        .push_assistant_tool_calls(turn.content, turn.tool_calls.clone());
-                    if let Some(usage) = turn_usage {
-                        self.chat
-                            .session
-                            .set_last_usage_with_model(usage, self.chat.stream_model.clone());
-                    }
-                    self.chat.agent_in_flight.clear();
-                    self.chat.pending_tool_calls = turn.tool_calls.into_iter().collect();
-                    self.render_chat_full();
-                    self.process_next_tool_call();
-                }
                 Ok(turn) => {
                     let conv_id = self.chat.session.current().id;
                     let formatted = if turn.content.trim().is_empty() {
@@ -75,7 +61,6 @@ impl Engine {
                         self.chat.pending_apply_target = None;
                     }
                     self.chat.agent_turn_active = false;
-                    self.chat.agent_steps = 0;
                     self.chat.pending_tool_calls.clear();
                     self.chat.agent_in_flight.clear();
                     self.chat.pending_approval = None;

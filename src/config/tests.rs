@@ -146,19 +146,6 @@ use serde_json::json;
     }
 
     #[test]
-    fn parses_agent_engine_setting() {
-        assert_eq!(PluginConfig::default().agent_engine, AgentEngine::Rig);
-        let rig = PluginConfig::from_settings(&json!({ "agentEngine": "rig" }));
-        assert_eq!(rig.agent_engine, AgentEngine::Rig);
-        let builtin = PluginConfig::from_settings(&json!({ "agentEngine": "builtin" }));
-        assert_eq!(builtin.agent_engine, AgentEngine::Builtin);
-        assert_eq!(
-            PluginConfig::from_settings(&json!({ "agentEngine": "unknown" })).agent_engine,
-            AgentEngine::Builtin
-        );
-    }
-
-    #[test]
     fn parses_acp_agent_settings() {
         let cfg = PluginConfig::from_settings(&json!({
             "agentBackend": "acp",

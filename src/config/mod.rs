@@ -21,6 +21,5 @@ pub use roles::{
     apply_autocomplete_role, load_autocomplete_role, load_role, ALLOWED_SECRET_KEYS, RoleModel,
 };
 pub use types::{
-    AgentBackend, AgentEngine, ApprovalPolicy, ConfigIssue, ContextSize, MultilineMode,
-    PluginConfig,
+    AgentBackend, ApprovalPolicy, ConfigIssue, ContextSize, MultilineMode, PluginConfig,
 };

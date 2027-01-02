@@ -1,8 +1,6 @@
 use super::*;
 
-use crate::chat::panel_settings::{
-    value_index, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES, ENGINE_VALUES,
-};
+use crate::chat::panel_settings::{value_index, ACP_AGENT_VALUES, APPROVAL_VALUES, BACKEND_VALUES};
 use crate::chat::routing::join_roles;
 
 use super::settings_labels::*;
@@ -21,25 +19,8 @@ pub(super) fn build_agent_tab(opts: &ChatViewOptions, draft: &SettingsDraft, loc
             value_index(BACKEND_VALUES, &draft.agent_backend),
             false,
             match locale {
-                UiLocale::En => "Built-in tool loop or external ACP agent",
-                UiLocale::Zh => "内置工具循环或外部 ACP Agent",
-            },
-        ),
-        None,
-    ));
-    agent.push(field_group(
-        match locale {
-            UiLocale::En => "Default agent engine",
-            UiLocale::Zh => "默认 Agent 引擎",
-        },
-        select_control(
-            "set_agent_engine",
-            engine_labels(locale),
-            value_index(ENGINE_VALUES, &draft.agent_engine),
-            false,
-            match locale {
-                UiLocale::En => "rig-agent loop or the original built-in fallback loop (Chat and Built-in Agent)",
-                UiLocale::Zh => "rig-agent 循环或原内置回退循环（用于 Chat 与内置 Agent）",
+                UiLocale::En => "Default rig-agent loop or external ACP agent",
+                UiLocale::Zh => "默认 rig-agent 循环或外部 ACP Agent",
             },
         ),
         None,

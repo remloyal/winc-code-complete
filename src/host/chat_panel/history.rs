@@ -102,24 +102,6 @@ impl Engine {
         } else {
             Vec::new()
         };
-        self.chat.pending_apply_target = None;
-        self.chat.turn_expanded = expanded;
-        self.chat.turn_context = context;
-        let cfg = ChatModelConfig::resolve(&self.config);
-        self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
-        let seq = self.chat.next_seq;
-        self.chat.stream_seq = seq;
-        self.chat.session.begin_stream();
-        if self.chat.agent_mode {
-            self.chat.agent_turn_active = true;
-            self.chat.agent_steps = 0;
-            self.chat.pending_tool_calls.clear();
-            self.chat.agent_in_flight.clear();
-            self.chat.pending_approval = None;
-        } else {
-            self.chat.agent_turn_active = false;
-        }
-        self.render_chat_full();
-        self.dispatch_chat_model(seq, cfg);
+        self.launch_prepared_turn(expanded, context, None);
     }
 }

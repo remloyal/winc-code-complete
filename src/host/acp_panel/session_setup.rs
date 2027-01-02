@@ -375,7 +375,6 @@ impl Engine {
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
         self.chat.agent_turn_active = false;
-        self.chat.agent_steps = 0;
         self.chat.pending_tool_calls.clear();
         self.chat.agent_in_flight.clear();
         self.chat.pending_approval = None;

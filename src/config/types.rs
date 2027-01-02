@@ -112,32 +112,6 @@ impl AgentBackend {
     }
 }
 
-/// Loop engine serving Chat and the built-in Agent backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AgentEngine {
-    /// Original Engine-side tool loop (fallback / reference path).
-    Builtin,
-    /// rig-agent sans-I/O agent loop with Engine-side tool execution.
-    #[default]
-    Rig,
-}
-
-impl AgentEngine {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "rig" | "rig-agent" => Self::Rig,
-            _ => Self::Builtin,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Rig => "rig",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum ConfigIssue {
@@ -171,10 +145,8 @@ pub struct PluginConfig {
     pub concise_chat: bool,
     /// Which agent tools run without an approval card.
     pub approval_policy: ApprovalPolicy,
-    /// Agent mode backend: built-in tool loop or external ACP agent.
+    /// Agent mode backend: rig-agent loop or external ACP agent.
     pub agent_backend: AgentBackend,
-    /// Engine driving the built-in default Chat/Agent backend.
-    pub agent_engine: AgentEngine,
     /// ACP agent preset (`custom`, `claude`, `codex`, `gemini`, `opencode`, `pi`, ...).
     pub acp_agent: String,
     /// Custom ACP agent command line when `acp_agent` is `custom`.
@@ -226,7 +198,6 @@ impl Default for PluginConfig {
             concise_chat: false,
             approval_policy: ApprovalPolicy::Ask,
             agent_backend: AgentBackend::Builtin,
-            agent_engine: AgentEngine::default(),
             acp_agent: "claude".to_owned(),
             acp_command: String::new(),
             acp_init_command: String::new(),

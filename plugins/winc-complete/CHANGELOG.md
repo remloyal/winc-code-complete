@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Removed legacy built-in loop and backend facade
+- Deleted the original Engine-side built-in Agent loop and `BuiltinDriver`: removed `src/host/agent_backend/builtin.rs`, `dispatch_chat_model`, `spawn_chat_task`, `PendingRpcRequest::ChatGetSecret`, the legacy tool-call branch in `chat_worker_event`, `agent_steps`, and the old manual retry dispatch in `history.rs` (retry now goes through the active rig/ACP turn path).
+- Removed the `AgentEngine`/`agentEngine` setting, `ENGINE_VALUES`, settings UI selector, panel-settings override field and `WINC_COMPLETE_AGENT_ENGINE` env override; legacy `agentEngine` keys in old settings are simply ignored. Chat and default Agent turns always use the rig-agent loop; `agentBackend=acp` remains the explicit external ACP backend.
+- Removed the redundant `BackendDriver`/`BackendCaps`/`AcpDriver`/`RigDriver` adapter trait; turn start/cancel and ACP queue/after-turn now call direct `start_active_turn`/`cancel_active_turn`/`acp_can_queue`/`enqueue_acp_followup`/`acp_queue_after_turn` functions.
+- Tests: 250 unit + 82 e2e (31 ACP, 21 Agent, 24 Chat, 6 protocol) = 332 passing; clippy/plugin check clean.
+- No version number change (version stays 0.0.20).
+
 ### Agent step limit removed
 - Removed the fixed `MAX_AGENT_STEPS` cap from both the rig backend (`RunSpec.max_turns = usize::MAX` in Agent mode) and the built-in fallback loop; Agent turns now continue until the model returns a final answer or the user presses Stop (Stop still cancels the worker/tools immediately).
 - Kept the defensive rig `MaxTurns` final-summary fallback in the worker in case a future caller configures a finite budget, and added debug logs for rig tool batches (`rig tool batch: ...`), built-in tool calls (`agent tool call: <name> id=<id>`) and built-in step counts (`agent step N`) for diagnosis.

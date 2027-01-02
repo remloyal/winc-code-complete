@@ -3237,96 +3237,6 @@ async fn e2e_agent_decision_model_routing_suggestion() {
 }
 
 #[tokio::test]
-async fn e2e_agent_builtin_engine_fallback() {
-    let root = std::env::temp_dir().join(format!(
-        "winc_complete_agent_builtin_fallback_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let bodies_srv = bodies.clone();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let Some(body) = read_http_request(&mut socket).await else {
-                continue;
-            };
-            let call_index = {
-                let mut all = bodies_srv.lock().await;
-                all.push(body);
-                all.len() - 1
-            };
-            let sse = match call_index {
-                0 => sse_tool_call(
-                    "call_1",
-                    "create_file",
-                    r#"{"path":"fallback.txt","content":"hello"}"#,
-                ),
-                _ => sse_text("Built-in fallback finished."),
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-            let _ = socket.shutdown().await;
-        }
-    });
-
-    let mut host = start_agent_host(addr, &root, json!({ "agentEngine": "builtin" })).await;
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/submit",
-        "params": { "page": "chat", "tab": 7, "id": "input", "value": "Create fallback.txt" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("tool_deny")
-    })
-    .await;
-    host.send(json!({
-        "jsonrpc": "2.0",
-        "method": "winc/activate",
-        "params": { "page": "chat", "tab": 7, "id": "tool_deny" }
-    }))
-    .await;
-    host.wait_for(|msg| {
-        msg.get("method").and_then(Value::as_str) == Some("winc/render")
-            && msg.to_string().contains("Built-in fallback finished.")
-    })
-    .await;
-    {
-        let all = bodies.lock().await;
-        assert_eq!(all.len(), 2, "builtin fallback should run the tool loop");
-        let second = serde_json::to_string(&all[1]["messages"]).unwrap();
-        assert!(
-            second.contains("Denied by user. Do not retry this action."),
-            "deny result must be reported to the model: {second}"
-        );
-    }
-    assert!(!host
-        .requests
-        .iter()
-        .any(|r| r.get("method").and_then(Value::as_str) == Some("winc/writeFile")));
-
-    host.send(json!({ "jsonrpc": "2.0", "method": "winc/exit", "params": {} }))
-        .await;
-    let status = timeout(Duration::from_secs(5), host.child.wait())
-        .await
-        .expect("plugin exit timed out")
-        .unwrap();
-    assert!(status.success(), "plugin exited with {status}");
-    server.abort();
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
 async fn e2e_agent_rig_has_no_fixed_step_limit() {
     let root = std::env::temp_dir().join(format!(
         "winc_complete_agent_rig_unlimited_{}",
@@ -3370,7 +3280,7 @@ async fn e2e_agent_rig_has_no_fixed_step_limit() {
         }
     });
 
-    let mut host = start_agent_host(addr, &root, json!({ "agentEngine": "rig" })).await;
+    let mut host = start_agent_host(addr, &root, json!({})).await;
     host.send(json!({
         "jsonrpc": "2.0",
         "method": "winc/submit",

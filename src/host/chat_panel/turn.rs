@@ -1,10 +1,9 @@
 use super::*;
-use crate::host::agent_backend::active_driver;
+use crate::host::agent_backend::{acp_backend_active, start_active_turn};
 
 impl Engine {
     pub(super) fn start_chat_turn(&mut self) {
-        let driver = active_driver(self);
-        let acp_backend = driver.caps().raw_prompt;
+        let acp_backend = acp_backend_active(self);
         let input = self.chat.session.draft.trim().to_owned();
         let has_images = !self.chat.session.attached_images.is_empty();
         let has_context = !self.chat.session.attached.is_empty();
@@ -15,10 +14,10 @@ impl Engine {
             || self.chat.subagents_active()
         {
             if self.chat.session.streaming
-                && driver.can_queue(self)
+                && self.acp_can_queue()
                 && (!input.is_empty() || can_send_empty)
             {
-                driver.enqueue_followup(self);
+                self.enqueue_acp_followup();
             }
             return;
         }
@@ -347,8 +346,7 @@ impl Engine {
             self.auto_attach_context();
             notice
         };
-        let driver = active_driver(self);
-        let acp_backend = driver.caps().raw_prompt;
+        let acp_backend = acp_backend_active(self);
         if !acp_backend {
             if let Some(model) = self.active_saved_model_profile() {
                 let has_images = !self.chat.session.attached_images.is_empty();
@@ -444,6 +442,6 @@ impl Engine {
         let seq = self.chat.next_seq;
         self.chat.stream_seq = seq;
         self.chat.session.begin_stream();
-        active_driver(self).start_turn(self, seq);
+        start_active_turn(self, seq);
     }
 }

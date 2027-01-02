@@ -227,10 +227,6 @@ impl ChatSession {
         self.save();
     }
 
-    pub fn set_stream_buf(&mut self, text: &str) {
-        self.stream_buf = text.to_owned();
-    }
-
     pub fn begin_stream(&mut self) {
         self.streaming = true;
         self.stream_buf.clear();

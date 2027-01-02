@@ -64,73 +64,6 @@ impl Engine {
         (messages, tools)
     }
 
-    pub(in crate::host) fn dispatch_chat_model(&mut self, seq: u64, cfg: ChatModelConfig) {
-        self.chat.stream_model = Some(cfg.model.clone());
-        let (messages, tools) = self.prepare_chat_model_messages(&cfg);
-        match cfg.api_key_secret.clone() {
-            Some(key_name) => {
-                let id = self.alloc_id();
-                self.pending.insert(
-                    id,
-                    PendingRpcEntry {
-                        sent_at: Instant::now(),
-                        tab_id: self.active_tab_id,
-                        request: PendingRpcRequest::ChatGetSecret {
-                            seq,
-                            cfg,
-                            messages,
-                            tools,
-                        },
-                    },
-                );
-                self.rpc.get_secret(id, &key_name);
-            }
-            None => self.spawn_chat_task(seq, cfg, String::new(), messages, tools),
-        }
-    }
-
-    pub(super) fn spawn_chat_task(
-        &mut self,
-        seq: u64,
-        cfg: ChatModelConfig,
-        key: String,
-        messages: Vec<ChatMessage>,
-        tools: Option<Value>,
-    ) {
-        let Some(client) = self.chat_client.clone() else {
-            self.finish_chat_error("chat HTTP client unavailable".to_owned());
-            return;
-        };
-        let reasoning_effort = self.reasoning_effort_for_request();
-        let tx = self.worker_tx.clone();
-        let tab_id = self.active_tab_id;
-        let handle = tokio::spawn(async move {
-            let delta_tx = tx.clone();
-            let result = client
-                .chat_stream(
-                    &cfg,
-                    &key,
-                    &messages,
-                    tools.as_ref(),
-                    reasoning_effort.as_deref(),
-                    move |d| {
-                        let _ = delta_tx.send(WorkerEvent::ChatDelta {
-                            tab_id,
-                            seq,
-                            text: d.to_owned(),
-                        });
-                    },
-                )
-                .await;
-            let _ = tx.send(WorkerEvent::ChatDone {
-                tab_id,
-                seq,
-                result,
-            });
-        });
-        self.chat.task = Some(handle);
-    }
-
     pub(in crate::host) fn finish_chat_error(&mut self, err: String) {
         self.chat.session.finish_stream(Err(err));
         self.chat.clear_turn_state();
@@ -142,8 +75,8 @@ impl Engine {
         self.cancel_active_turn();
     }
 
-    /// Answers a pending built-in tool approval (`tool_allow*`/`tool_deny` action).
-    pub(in crate::host) fn answer_builtin_approval(&mut self, action: ApprovalAction) -> bool {
+    /// Answers a pending tool approval (`tool_allow*`/`tool_deny` action).
+    pub(in crate::host) fn answer_tool_approval(&mut self, action: ApprovalAction) -> bool {
         let Some(pending) = self.chat.pending_approval.take() else {
             return false;
         };
@@ -194,22 +127,7 @@ impl Engine {
         }
         loop {
             let Some(call) = self.chat.pending_tool_calls.front().cloned() else {
-                if !self.chat.agent_in_flight.is_empty() {
-                    return;
-                }
-                if self.chat.rig_turn.is_some() {
-                    // The rig worker resumes with the next model step once it has every result.
-                    return;
-                }
-                self.chat.agent_steps = self.chat.agent_steps.saturating_add(1);
-                log_debug!("agent step {}", self.chat.agent_steps);
-                let cfg = ChatModelConfig::resolve(&self.config);
-                self.chat.next_seq = self.chat.next_seq.wrapping_add(1);
-                let seq = self.chat.next_seq;
-                self.chat.stream_seq = seq;
-                self.chat.session.set_stream_buf("");
-                self.render_chat_full();
-                self.dispatch_chat_model(seq, cfg);
+                // The rig worker resumes with the next model step once every result is returned.
                 return;
             };
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);

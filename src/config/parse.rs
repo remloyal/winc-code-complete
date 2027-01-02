@@ -1,9 +1,7 @@
 use serde_json::Value;
 
 use super::provider::{normalize_acp_agent_preset, Provider};
-use super::types::{
-    AgentBackend, AgentEngine, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig,
-};
+use super::types::{AgentBackend, ApprovalPolicy, ContextSize, MultilineMode, PluginConfig};
 
 /// Normalizes a single tool name to lowercase safe ASCII (alphanumeric, `_`, `-`), 1-64 chars.
 fn normalize_tool_name(raw: &str) -> Option<String> {
@@ -126,9 +124,6 @@ impl PluginConfig {
         }
         if let Some(v) = obj.get("agentBackend").and_then(Value::as_str) {
             cfg.agent_backend = AgentBackend::parse(v);
-        }
-        if let Some(v) = obj.get("agentEngine").and_then(Value::as_str) {
-            cfg.agent_engine = AgentEngine::parse(v);
         }
         if let Some(v) = obj.get("acpAgent").and_then(Value::as_str) {
             let preset = normalize_acp_agent_preset(v);

@@ -15,10 +15,9 @@ pub use crate::config::{format_always_allow_tools, parse_always_allow_tools};
 pub use draft::SettingsDraft;
 #[allow(unused_imports)]
 pub use model::{
-    agent_backend_name, agent_engine_name, approval_policy_name, default_reasoning_levels,
-    format_tag_list, parse_tag_list, reasoning_tier_options, value_index, APPROVAL_VALUES,
-    ACP_AGENT_VALUES, BACKEND_VALUES, ENGINE_VALUES, PROVIDER_VALUES, REASONING_TIERS,
-    ReasoningLevel, ModelProfile,
+    agent_backend_name, approval_policy_name, default_reasoning_levels, format_tag_list,
+    parse_tag_list, reasoning_tier_options, value_index, APPROVAL_VALUES, ACP_AGENT_VALUES,
+    BACKEND_VALUES, PROVIDER_VALUES, REASONING_TIERS, ReasoningLevel, ModelProfile,
 };
 #[allow(unused_imports)]
 pub use profiles::{

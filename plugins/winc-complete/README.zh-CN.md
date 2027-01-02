@@ -49,7 +49,7 @@
 - 顶部为紧凑 **＋** 菜单和图标按钮：**搜索**（搜索当前对话）、**历史**（会话列表）、**齿轮**（页面内设置）、**删除**（清空当前对话），下方显示当前模型名。**＋** 菜单提供紧凑的 **Agent 后端** 分组：**内置 Agent**、当前配置的 **ACP Agent · `<预设>`**（一键切回 ACP）以及 **选择 ACP Agent…**（弹出 Winc 选择器列出全部 ACP 预设，不再把 16 个预设全部铺在菜单里，当前后端标记 `当前`）；选择 ACP 项会保存后端/预设覆盖并新建 Agent 对话。当前为 ACP 后端时还包括新建 ACP 对话、刷新/加载/恢复会话、关闭/删除当前会话与登录认证。搜索图标会打开消息过滤输入框，按内容与工具调用名称/参数筛选当前消息，并显示 `显示 N 条匹配“关键词”的消息。` / `没有匹配“关键词”的消息。`。
 - 输入区由提示条、已附加的上下文标签、多行输入框和底部工具栏组成：**＋**（附加选区/文件）、**文件**（附加打开文件）、**`模式：Chat/Agent` 切换**（Chat 为纯对话、不调用工具；Agent 可读写文件、运行命令、使用 MCP（需审批），或在 `agentBackend=acp` 时使用外部 ACP Agent；切换会重置 ACP 会话）、**推理等级下拉**（`推理：默认` + 当前模型配置的档位；选中档位会按 provider 发送 `reasoning_effort`/`think`/`output_config.effort` 并按模型持久化选择；当前模型未启用推理时隐藏）、**模型下拉**（`quick_model`，只要配置了至少一个模型就显示，按服务分组并显示 `显示名称 · 模型 ID`，末尾提供 **管理模型…** 打开“模型与服务”设置页；ACP Agent 模式下隐藏，改为显示 Agent 自己的模型/模式选项）、审批策略下拉（`每次询问` / `自动编辑` / `全部允许`，ACP Agent 模式隐藏）、**重新生成**、**发送/停止**。
 - **历史** 视图改为会话卡片：标题、最后一条消息摘要、相对时间（`刚刚`、`8 个月前` 等）、重命名/删除按钮、实时搜索以及“更多（N）”分页（首屏 8 条，每次再加载 20 条）。
-- 点击 **齿轮** 打开分页签的页面内设置：**模型与服务**（参考 deepseek-harness 的服务卡片：添加/删除/设为当前服务、服务名称、服务类型、API 地址、对话模型与 FIM 补全模型下拉、模型列表行——模型 ID、显示名称、上下文窗口、最大输出 Token、输入类型（文本/图片复选框）、推理等级开关与档位行（档位下拉 + 可编辑 API 参数值 + 删除，支持添加档位）以及支持的参数字段，**添加模型**、**获取可用模型**（请求 `/models` 或 `/api/tags` 后弹出待选模型悬浮弹窗（可搜索、全选/清空、复选框默认勾选当前已有模型，点**更新列表**用勾选的模型替换服务商模型列表，并从 `/models` 响应回填显示名称、上下文窗口、最大输出 Token、文本/图片输入支持、推理等级与支持的参数）），以及配置文件、**测试连接**、API Key 状态与指引）、**行内补全**（FIM 模板、上下文大小、多行、防抖、候选数、禁用语言、终端/剪贴板上下文，以及嵌入检索：`embeddingModel` / `embeddingBaseUrl`）、**Agent 与上下文**（Agent 后端、默认 Agent 引擎 `agentEngine`、ACP 预设/命令/启动前命令、路由配置、审批策略、始终允许的工具、`autoContext`、`autoTitle`、MCP 服务器开关/状态/工具数与 **刷新 MCP**/**编辑 mcp.json**、上下文窗口覆盖，以及项目规则 `rulesFile`）、**诊断**（日志文件路径、最近日志查看、**刷新日志**/**清空日志文件**）。当前选中的服务决定 Chat、Agent 与 FIM 使用哪套提供方/地址/模型/上下文窗口。**保存** 写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复默认** 删除该文件；**取消** 丢弃草稿。API Key 不会写入该文件，仍按提供方类型保存在 Winc 系统凭据库（自定义服务共享 `customApiKey`；Winc 插件设置页只显示四个 API Key 字段）。
+- 点击 **齿轮** 打开分页签的页面内设置：**模型与服务**（参考 deepseek-harness 的服务卡片：添加/删除/设为当前服务、服务名称、服务类型、API 地址、对话模型与 FIM 补全模型下拉、模型列表行——模型 ID、显示名称、上下文窗口、最大输出 Token、输入类型（文本/图片复选框）、推理等级开关与档位行（档位下拉 + 可编辑 API 参数值 + 删除，支持添加档位）以及支持的参数字段，**添加模型**、**获取可用模型**（请求 `/models` 或 `/api/tags` 后弹出待选模型悬浮弹窗（可搜索、全选/清空、复选框默认勾选当前已有模型，点**更新列表**用勾选的模型替换服务商模型列表，并从 `/models` 响应回填显示名称、上下文窗口、最大输出 Token、文本/图片输入支持、推理等级与支持的参数）），以及配置文件、**测试连接**、API Key 状态与指引）、**行内补全**（FIM 模板、上下文大小、多行、防抖、候选数、禁用语言、终端/剪贴板上下文，以及嵌入检索：`embeddingModel` / `embeddingBaseUrl`）、**Agent 与上下文**（Agent 后端、ACP 预设/命令/启动前命令、路由配置、审批策略、始终允许的工具、`autoContext`、`autoTitle`、MCP 服务器开关/状态/工具数与 **刷新 MCP**/**编辑 mcp.json**、上下文窗口覆盖，以及项目规则 `rulesFile`）、**诊断**（日志文件路径、最近日志查看、**刷新日志**/**清空日志文件**）。当前选中的服务决定 Chat、Agent 与 FIM 使用哪套提供方/地址/模型/上下文窗口。**保存** 写入 `%APPDATA%\winc-complete\panel-settings.json`（可用 `WINC_COMPLETE_PANEL_SETTINGS` 覆盖路径）；**恢复默认** 删除该文件；**取消** 丢弃草稿。API Key 不会写入该文件，仍按提供方类型保存在 Winc 系统凭据库（自定义服务共享 `customApiKey`；Winc 插件设置页只显示四个 API Key 字段）。
 - **测试连接** 会使用表单中当前填写的值（包括尚未保存的修改）以及从 Winc 凭据库读取的 API Key 发送一次最小对话请求（`max_tokens: 1`，内容 `ping`）。成功时显示 `连接成功：HTTP 200 · model … · N ms`；失败时用红色文字显示原因（缺少 API Key、Base URL/模型为空、URL 无效、网络/超时错误，或 HTTP 状态码 + 服务端错误信息，并对 401/403、404、429 给出提示）。修改任意设置字段或关闭页面后结果会清除。
 
 ### 自定义斜杠命令与作用域规则
@@ -70,7 +70,7 @@ globs: ["src/**/*.rs", "tests/**"]
 
 点击对话面板顶部的 **`模式：Chat`** 切换到 **`模式：Agent`**。Agent 模式下模型可以调用工具（需要支持工具调用的模型，如 `deepseek-chat`/`deepseek-flash`）：
 
-默认 Chat 与内置 Agent 回合由 **rig-agent** 循环编排（`agentEngine`，默认 `rig`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责；将 `agentEngine` 设为 `builtin`（或设置 `WINC_COMPLETE_AGENT_ENGINE=builtin`）可切回原内置回退循环。外部 ACP 会话（`agentBackend=acp`）不受影响。Agent 回合没有固定的模型/工具步骤上限：会一直执行直到模型给出最终回答或你点击停止。
+默认 Chat 与 Agent 回合由 **rig-agent** 循环编排（`AgentRun`），而模型 HTTP/流式传输、工具执行、审批、MCP、暂存写入、上下文与历史仍由插件引擎负责。外部 ACP 会话（`agentBackend=acp`）不受影响。Agent 回合没有固定的模型/工具步骤上限：会一直执行直到模型给出最终回答或你点击停止。
 
 
 | 工具 | 审批 | 说明 |
@@ -195,8 +195,7 @@ globs: ["src/**/*.rs", "tests/**"]
 | `autoContext` | `true` | 发送消息且未手动附加上下文时，自动附带当前编辑器选区（或当前文件） |
 | `autoTitle` | `true` | 首条助手回复后用对话模型自动生成简短会话标题（一次很小的额外请求；保留手动重命名；ACP 对话保持原行为） |
 | `approvalPolicy` | `ask` | Agent 审批策略：`ask` 每次询问、`edits` 自动允许文件编辑、`auto` 自动允许全部（含运行命令） |
-| `agentBackend` | `builtin` | Agent 后端：`builtin` 内置工具循环、`acp` 外部 ACP Agent |
-| `agentEngine` | `rig` | Chat 与内置 Agent 的循环引擎：`rig`（rig-agent `AgentRun`）或 `builtin`（原内置回退循环）；可用 `WINC_COMPLETE_AGENT_ENGINE` 覆盖 |
+| `agentBackend` | `builtin` | Agent 后端：`builtin`（rig-agent 循环）、`acp` 外部 ACP Agent |
 | `acpAgent` | `claude` | `agentBackend=acp` 时的 ACP 预设：`claude`、`codex`、`gemini`、`copilot`、`cursor`、`opencode`、`pi`、`cline`、`qwen`、`kimi`、`goose`、`amp`、`auggie`、`kilo`、`antigravity`、`mi`、`custom`（兼容别名；`custom` 使用 `acpCommand`） |
 | `acpCommand` | `""` | `acpAgent=custom` 时使用的自定义 ACP 命令行（会覆盖预设） |
 | `acpInitCommand` | `""` | 启动任意 ACP Agent 前执行的 Shell 指令（如 `fnm use 26`、`source ~/.nvm/nvm.sh && nvm use 22`）；支持 `{command}` 占位，`fnm use …` 会自动加载 fnm 环境 |

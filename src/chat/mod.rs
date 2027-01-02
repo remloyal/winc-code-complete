@@ -619,7 +619,6 @@ pub struct TabState {
     // Agent state
     pub agent_mode: bool,
     pub agent_turn_active: bool,
-    pub agent_steps: u32,
     pub pending_tool_calls: VecDeque<ToolCall>,
     /// Call ids of parallel read-only tool workers currently in flight.
     pub agent_in_flight: HashSet<String>,
@@ -710,7 +709,6 @@ impl Default for TabState {
             task: None,
             agent_mode: false,
             agent_turn_active: false,
-            agent_steps: 0,
             pending_tool_calls: VecDeque::new(),
             agent_in_flight: HashSet::new(),
             pending_approval: None,
@@ -754,7 +752,6 @@ impl TabState {
     /// Clears fields shared by built-in and ACP turns (streaming turn/tool/approval state).
     pub fn clear_turn_state(&mut self) {
         self.agent_turn_active = false;
-        self.agent_steps = 0;
         self.pending_tool_calls.clear();
         self.agent_in_flight.clear();
         self.pending_approval = None;

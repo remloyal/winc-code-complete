@@ -1,12 +1,9 @@
-//! Unified session orchestration facade for the built-in and ACP backends.
+//! Active turn dispatch for the rig-agent (Chat/default Agent) and external ACP backends.
 //!
-//! Backend drivers are stateless adapters: all conversation/turn state stays in `TabState` and
-//! `ChatSession`, while shared orchestration (tabs, page rendering, approvals, cleanup) remains
-//! on `Engine`. This keeps backend branching out of turn/action call sites and provides the seam
-//! for delegated ACP tasks and the rig engine.
+//! All conversation/turn state stays in `TabState` and `ChatSession`, while shared orchestration
+//! (tabs, page rendering, approvals, cleanup) remains on `Engine`.
 
 mod acp;
-mod builtin;
 mod delegation;
 mod rig;
 mod routing;
@@ -66,20 +63,6 @@ pub(super) fn acp_prompt_blocks(
     blocks
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(in crate::host) struct BackendCaps {
-    /// Follow-up messages can be queued while a turn is streaming.
-    pub can_queue: bool,
-    /// The backend owns an external child process.
-    pub owns_process: bool,
-    /// Sessions can be listed/loaded/resumed/forked.
-    pub supports_sessions: bool,
-    /// Model tool schemas/loop can run on this backend's session.
-    pub supports_tools: bool,
-    /// Prompts are sent as raw ACP prompt blocks (skip built-in model/tool pre-checks).
-    pub raw_prompt: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) enum ApprovalAction {
     AllowOnce,
@@ -87,51 +70,27 @@ pub(in crate::host) enum ApprovalAction {
     Deny,
 }
 
-pub(in crate::host) trait BackendDriver {
-    fn caps(&self) -> BackendCaps;
-    fn start_turn(&self, engine: &mut Engine, seq: u64);
-    fn cancel(&self, engine: &mut Engine);
-    fn can_queue(&self, engine: &Engine) -> bool;
-    fn enqueue_followup(&self, engine: &mut Engine);
-    fn after_turn(&self, engine: &mut Engine, cancelled: bool);
-    fn answer_approval(&self, engine: &mut Engine, action: ApprovalAction) -> bool;
+/// Whether the current tab is running Agent mode through an external ACP agent.
+pub(in crate::host) fn acp_backend_active(engine: &Engine) -> bool {
+    engine.chat.agent_mode && engine.active_acp_backend()
 }
 
-/// Whether the default Chat/built-in Agent path uses the rig-agent loop.
-pub(in crate::host) fn rig_engine_enabled(engine: &Engine) -> bool {
-    match std::env::var("WINC_COMPLETE_AGENT_ENGINE") {
-        Ok(value) if value.trim().eq_ignore_ascii_case("rig") => return true,
-        Ok(value) if value.trim().eq_ignore_ascii_case("builtin") => return false,
-        _ => {}
-    }
-    engine.config.agent_engine == crate::config::AgentEngine::Rig
-}
-
-/// Resolves the active driver. Chat mode is always served by the built-in model path even when
-/// the persisted Agent backend is ACP.
-pub(in crate::host) fn active_driver(engine: &Engine) -> Box<dyn BackendDriver> {
-    if engine.chat.agent_mode && engine.active_acp_backend() {
-        Box::new(acp::AcpDriver)
-    } else if rig_engine_enabled(engine) {
-        Box::new(rig::RigDriver)
+/// Starts a prepared turn through the active backend.
+pub(in crate::host) fn start_active_turn(engine: &mut Engine, seq: u64) {
+    if acp_backend_active(engine) {
+        acp::start_turn(engine, seq);
     } else {
-        Box::new(builtin::BuiltinDriver)
+        rig::start_turn(engine, seq);
     }
 }
 
-/// Shared approval path for the default built-in/rig backends: delegated ACP permissions first,
-/// then the built-in tool approval card.
-pub(super) fn answer_default_approval(engine: &mut Engine, action: ApprovalAction) -> bool {
-    if !engine.chat.acp_permissions.is_empty() {
-        let decision = match action {
-            ApprovalAction::AllowOnce => crate::acp::PermissionDecision::AllowOnce,
-            ApprovalAction::AllowAlways => crate::acp::PermissionDecision::AllowAlways,
-            ApprovalAction::Deny => crate::acp::PermissionDecision::Deny,
-        };
-        engine.answer_acp_permission(decision);
-        return true;
+/// Cancels the active turn through the active backend.
+pub(in crate::host) fn cancel_active_turn(engine: &mut Engine) {
+    if acp_backend_active(engine) {
+        acp::cancel(engine);
+    } else {
+        rig::cancel(engine);
     }
-    engine.answer_builtin_approval(action)
 }
 
 fn turn_was_active(engine: &Engine) -> bool {
@@ -161,13 +120,23 @@ fn stop_stream_tail(engine: &mut Engine, was_active: bool) {
 }
 
 impl Engine {
-    /// Unified approval-answer entry point used by the page actions.
+    /// Unified approval-answer entry point used by the page actions: delegated ACP permissions
+    /// first, then the tool approval card.
     pub(in crate::host) fn answer_approval_action(&mut self, action: ApprovalAction) -> bool {
-        active_driver(self).answer_approval(self, action)
+        if !self.chat.acp_permissions.is_empty() {
+            let decision = match action {
+                ApprovalAction::AllowOnce => crate::acp::PermissionDecision::AllowOnce,
+                ApprovalAction::AllowAlways => crate::acp::PermissionDecision::AllowAlways,
+                ApprovalAction::Deny => crate::acp::PermissionDecision::Deny,
+            };
+            self.answer_acp_permission(decision);
+            return true;
+        }
+        self.answer_tool_approval(action)
     }
 
     /// Unified stop/cancel entry point for the active turn.
     pub(in crate::host) fn cancel_active_turn(&mut self) {
-        active_driver(self).cancel(self);
+        cancel_active_turn(self);
     }
 }

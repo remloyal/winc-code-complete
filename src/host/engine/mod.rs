@@ -137,12 +137,6 @@ pub(in crate::host) enum PendingRpcRequest {
     },
     /// Request whose reply is not needed (e.g. `winc/watchFiles`).
     Ignore,
-    ChatGetSecret {
-        seq: u64,
-        cfg: crate::chat::llm::ChatModelConfig,
-        messages: Vec<crate::chat::session::ChatMessage>,
-        tools: Option<Value>,
-    },
     /// Secret lookup for a rig-agent default turn.
     RigGetSecret {
         seq: u64,
